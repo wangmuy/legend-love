@@ -847,8 +847,25 @@ function JYMainAdapter.pollVirtualPad()
     end)
 
     local fired = VirtualPad.update(touches, sw, sh, now, function(action, touchId)
+        -- **source 用 "key" 而不是 "touch"**（Android 移植时修正）
+        --
+        -- 虚拟手柄上的 A/B/方向键在语义上**就是按键** —— 玩家的手指按在
+        -- 「▼」上跟按物理方向键下没有区别。而框架里所有消费方
+        -- （`menu_state_machine:handleInput`、`game_states` 的地图移动、
+        -- `coroutine_scheduler` 的等键唤醒 …）读的都是 `getActionKeyOnly()`
+        -- —— 它**只接受 source=="key"**。
+        --
+        -- 用 "touch" 的后果（实测）：动作确实入队（actionQ=1），但菜单的
+        -- current 一动不动、地图上的人物也走不动 —— 虚拟手柄等于白画。
+        --
+        -- 为什么当初写成 "touch"：ADR-3 引入 source 时针对的是
+        -- **鼠标悬停注入的 SPACE**（河洛客栈冒出店小二对话那个 bug）——
+        -- 那是「悬停的副作用」，必须被主循环忽略。而虚拟手柄是
+        -- **玩家的显式点击**，与悬停是完全不同的东西，不该套同一条规则。
+        --
+        -- 保留 `index`，排障时仍能看出这是第几号触摸点。
         InputManager.enqueueAction({
-            action = action, source = "touch", index = touchId,
+            action = action, source = "key", index = touchId, fromTouchPad = true,
         })
     end)
 
