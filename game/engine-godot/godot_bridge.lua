@@ -242,13 +242,83 @@ function B.textureFromEncoded(bytes, formatHint)
     return { w = math.floor(sz.x + 0.5), h = math.floor(sz.y + 0.5), tex = tex }
 end
 
---- 用 PNG 文件路径直接创建纹理（drawPictureFile 的缓存源）
+--- 把 framework 的相对路径规范成 Godot 能解析的路径
+--
+-- framework 传进来的路径有三种形态：
+--   ① 相对路径：`pic/title.png` / `data/earth.002` / `simsun.ttf`
+--   ② 已带前缀：`res://...` / `user://...`
+--   ③ 绝对路径：`/storage/emulated/0/...`（Android）或 `E:/...`（Windows）
+--
+-- 只有 ① 需要补前缀。②③ 原样返回。
+--
+-- **为什么必须补**：`Image:load` / `FontFile:load_dynamic_font` /
+-- `AudioStream*:load_from_file` 传相对路径时按**当前工作目录**解析，
+-- 导出到 APK 后没有可用的 CWD，一律失败（实测）。
+--
 -- @param path string
--- @return table|nil handle
+-- @return string
+function B.normalizePath(path)
+    if type(path) ~= "string" or path == "" then return path end
+    local p = path:gsub("\\", "/")
+    if p:sub(1, 6) == "res://" or p:sub(1, 7) == "user://" then return p end
+    if p:sub(1, 1) == "/" then return p end
+    if p:match("^%a:/") then return p end
+    return "res://" .. p
+end
+
+--- 用图片文件路径创建纹理（drawPictureFile 的缓存源）
+--
+-- **两个都必须做，否则导出后打不开**：
+--
+-- ① **路径要补 `res://`**：`Image:load("pic/title.png")` 走**相对 CWD**。
+--    桌面直接跑（CWD = 项目目录）恰好能找到；导出后根本没有「文件系统 CWD」，
+--    实测报 `ERROR: Error opening file 'pic/title.png'.`。
+--
+-- ② **必须优先 ResourceLoader**：导出时 Godot 会把 png 导入成
+--        assets/.godot/imported/title.png-<hash>.ctex
+--        assets/pic/title.png.import
+--    **原始 .png 不在包里**（实测：APK 里 15 个 .png 全是 Android 通知图标，
+--    游戏自己的一张都没有）。所以 `Image:load()` 在导出后必然失败。
+--
+--    实测（桌面，导入后）：
+--        ResourceLoader:load("res://pic/title.png") → CompressedTexture2D ✔
+--        ResourceLoader:load("res://simsun.ttf")     → FontFile ✔
+--        ResourceLoader:load("res://sound/atk00.wav")→ AudioStreamWAV ✔
+--
+-- 所以：ResourceLoader 先试，失败再退回 Image:load（覆盖「未导入的裸文件」，
+-- 比如用户直接丢进 user:// 的自定义图片）。
+--
+-- @param path string
+-- @return table|nil handle { w, h, tex }
 function B.textureFromFile(path)
     if type(path) ~= "string" or path == "" then return nil end
+
+    local p = B.normalizePath(path)
+
+    -- ① ResourceLoader（已导入资源 → CompressedTexture2D / ImageTexture）
+    local rl = B.global("ResourceLoader")
+    if rl ~= nil then
+        local ok, tex = pcall(function() return rl:load(p, "", 1) end)
+        if ok and tex ~= nil then
+            -- 只接受纹理类（导错类型时不要把它当贴图用）
+            local okC, cls = pcall(function() return tex:get_class() end)
+            if okC and (cls == "CompressedTexture2D" or cls == "ImageTexture"
+                or cls == "AtlasTexture" or cls == "Texture2D") then
+                local okS, sz = pcall(function() return tex:get_size() end)
+                if okS and sz ~= nil then
+                    return {
+                        w = math.floor(sz.x + 0.5),
+                        h = math.floor(sz.y + 0.5),
+                        tex = tex,
+                    }
+                end
+            end
+        end
+    end
+
+    -- ② 兜底：直接解码文件字节（未导入的裸 png/jpg）
     local img = Image:new()
-    if img:load(path) ~= 0 then return nil end
+    if img:load(p) ~= 0 then return nil end
     local sz = img:get_size()
     local tex = ImageTexture:create_from_image(img)
     if tex == nil then return nil end
@@ -275,9 +345,48 @@ function B.font(fontName, size)
     if fontName == nil or fontName == "" then
         f = ThemeDB.fallback_font
     else
-        local ff = FontFile:new()
-        local err = ff:load_dynamic_font(fontName)
-        if err ~= 0 then
+        -- **字体路径同样要补 res://**（理由同 textureFromFile）：
+        -- CONFIG.FontName = "simsun.ttf" 是相对路径，导出后只有 res:// 能解析。
+        -- 不补前缀 → load_dynamic_font 失败 → 静默退回 ThemeDB.fallback_font
+        -- → **中文全变方块**（不报错，只是字形缺失，最难发现的那种）。
+        local fp = B.normalizePath(tostring(fontName))
+        -- **优先用 ResourceLoader 载入「已导入」的字体资源**，
+        -- 而不是 load_dynamic_font 直接读 ttf 原文件。
+        --
+        -- 原因（实测 APK 内容）：导出时 ttf 会被 Godot 导入成
+        --     assets/.godot/imported/simsun.ttf-<hash>.fontdata
+        --     assets/simsun.ttf.import
+        -- **原始 .ttf 不在包里**（即便 include_filter 写了解释器也只带 import 结果）。
+        -- 所以 `load_dynamic_font("res://simsun.ttf")` 在导出后读不到原文件，
+        -- 而 `ResourceLoader:load("res://simsun.ttf")` 能取到导入后的 FontFile。
+        --
+        -- 实测：
+        --   ResourceLoader:load('res://simsun.ttf') → (res://simsun.ttf):<FontFile#...>
+        --   FontFile:load_dynamic_font('res://simsun.ttf') → err=0（桌面）
+        --
+        -- 桌面两端都能用，但只有 ResourceLoader 在导出后也成立，所以它优先。
+        local ff = nil
+        do
+            local rl = B.global("ResourceLoader")
+            if rl ~= nil then
+                local okL, res = pcall(function()
+                    return rl:load(fp, "", 1)   -- 1 = CACHE_MODE_REUSE
+                end)
+                if okL and res ~= nil then
+                    local okC, cls = pcall(function() return res:get_class() end)
+                    if okC and (cls == "FontFile" or cls == "Font") then ff = res end
+                end
+            end
+        end
+
+        if ff == nil then
+            -- 兜底：直接读 ttf 原文件（未导入的裸文件、或用户放在 user:// 的字体）
+            local fresh = FontFile:new()
+            local err = fresh:load_dynamic_font(fp)
+            if err == 0 then ff = fresh end
+        end
+
+        if ff == nil then
             -- 字体文件不存在 → 退回默认字体（**不报错**：
             -- 契约要求「取不到就降级」，调用方不该因为字体缺失而崩）
             f = ThemeDB.fallback_font

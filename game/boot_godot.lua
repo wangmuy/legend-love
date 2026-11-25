@@ -84,6 +84,9 @@ local GODOT_GLOBALS = {
     -- 图形
     "Image", "ImageTexture", "FontFile", "Color", "Rect2", "Vector2",
     "RenderingServer", "ThemeDB", "CanvasItem",
+    -- 资源加载：导出后 png/ttf/wav 都被导入成 .ctex/.fontdata/.import，
+    -- 原始文件不在包里 → 必须用 ResourceLoader 才能取到
+    "ResourceLoader",
     -- 文件
     "FileAccess", "DirAccess",
     -- 输入

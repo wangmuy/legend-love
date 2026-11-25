@@ -180,7 +180,20 @@ local function build(Bridge, shared)
         return Bridge.global("FileAccess")
     end
 
+    --- 判断音频资源是否存在
+    --
+    -- **不能只看 FileAccess:file_exists**：导出后 .wav/.ogg 被导入成
+    -- `assets/sound/x.wav.import` + 二进制，**原始文件不在包里** ——
+    -- 于是 file_exists 返回 false，播放被这道门挡掉，表现是「真机上没声音，
+    -- 桌面正常」。所以先问 ResourceLoader（它能看见导入后的资源），
+    -- 再退回 FileAccess（覆盖 user:// 里用户自己放的裸文件）。
     local function fileExists(path)
+        local rl = Bridge.global("ResourceLoader")
+        if rl ~= nil then
+            local okE, exists = pcall(function() return rl:exists(path, "") end)
+            if okE and exists == true then return true end
+        end
+
         local fa = fileAccessClass()
         if fa == nil then return false end
         local ok, r = pcall(function() return fa:file_exists(path) end)
@@ -224,14 +237,38 @@ local function build(Bridge, shared)
     -- @param path string 已解析成 res:// 或 user:// 的路径
     -- @param loop boolean 是否循环
     -- @return AudioStream|nil
+    --- 先用 ResourceLoader 取「已导入」的音频资源
+    --
+    -- **导出后 .wav/.ogg 都被 Godot 导入成 .import 描述 + 二进制**，
+    -- **原始文件不在 APK 里**（实测：assets/sound/ 下只有 *.wav.import）。
+    -- 所以 `AudioStreamWAV:load_from_file(path)` 在导出后必然失败。
+    --
+    -- 实测（桌面，导入后）：
+    --     ResourceLoader:load("res://sound/atk00.wav")   → AudioStreamWAV ✔
+    --     ResourceLoader:load("res://sound/game01.ogg")  → AudioStreamOggVorbis ✔
+    --
+    -- @return AudioStream|nil
+    local function loadImported(path)
+        local rl = Bridge.global("ResourceLoader")
+        if rl == nil then return nil end
+        local ok, res = pcall(function() return rl:load(path, "", 1) end)
+        if not ok or res == nil then return nil end
+        local okC, cls = pcall(function() return res:get_class() end)
+        if okC and (cls == "AudioStreamWAV" or cls == "AudioStreamOggVorbis"
+            or cls == "AudioStreamMP3" or cls == "AudioStream") then
+            return res
+        end
+        return nil
+    end
+
     local function loadStream(path, loop)
         if type(path) ~= "string" or path == "" then return nil end
         local ext = path:match("%.(%w+)$")
         ext = ext and ext:lower() or ""
 
-        local stream = nil
+        local stream = loadImported(path)
 
-        if ext == "ogg" then
+        if stream == nil and ext == "ogg" then
             local ok, s = pcall(function() return AudioStreamOggVorbis:load_from_file(path) end)
             if ok then stream = s end
             if stream == nil then
@@ -239,7 +276,7 @@ local function build(Bridge, shared)
                 local ok2, s2 = pcall(function() return AudioStreamOggVorbis.load_from_file(path) end)
                 if ok2 then stream = s2 end
             end
-        elseif ext == "wav" then
+        elseif stream == nil and ext == "wav" then
             local ok, s = pcall(function() return AudioStreamWAV:load_from_file(path) end)
             if ok then stream = s end
             if stream == nil then
@@ -253,11 +290,11 @@ local function build(Bridge, shared)
                     if okB then stream = sB end
                 end
             end
-        elseif ext == "mp3" then
+        elseif stream == nil and ext == "mp3" then
             -- AudioStreamMP3:load_from_file 是 4.3+ 的静态方法
             local ok, s = pcall(function() return AudioStreamMP3:load_from_file(path) end)
             if ok then stream = s end
-        elseif ext == "mid" or ext == "midi" then
+        elseif stream == nil and (ext == "mid" or ext == "midi") then
             -- **已知限制**：Godot 没有内建 MIDI 合成器（不像 LÖVE 自带 libmodplug）。
             -- 项目已把 25 首 BGM 全部预渲染成 .ogg（game/sound/gameNN.ogg），
             -- 而 {ogg,mp3,mid} 的候选顺序让 .ogg 永远优先，所以本分支实际只在
@@ -266,7 +303,7 @@ local function build(Bridge, shared)
                 "audio: MIDI 不可用（Godot 无内建 MIDI 合成器）。请提供预渲染的 .ogg："
                 .. path .. "；游戏自带 sound/*.ogg 已覆盖原版 25 首曲目")
             return nil
-        else
+        elseif stream == nil then
             logOnce("unknown-ext:" .. ext,
                 "audio: 不支持的音频扩展名 ." .. tostring(ext) .. "（" .. path .. "）")
             return nil

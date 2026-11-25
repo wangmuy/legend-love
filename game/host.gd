@@ -178,7 +178,12 @@ func _run_game() -> void:
 	print("[host] boot_godot.lua loaded")
 	var ok = _lua_call_with("install", null)
 	print("[host] Boot.install -> ", ok)
-	_started = ok == true
+	# **用 typeof 对比，不要写 `ok == true`**：
+	# Lua 返回的是 Variant（可能包着 LuaError/Object），与 bool 直接 == 在
+	# Godot 4.7 会抛 "Invalid operands 'Object' and 'bool' in operator '=='"
+	# （实测：Android 上 Lua 侧 require 失败、返回 LuaError 时正好踩到，
+	#  结果是 install 明明失败了却看不到原因，只看到一条解释器报错）。
+	_started = (typeof(ok) == TYPE_BOOL and ok == true) or (typeof(ok) == TYPE_INT and ok != 0)
 
 func _process(delta: float) -> void:
 	if not _started:
