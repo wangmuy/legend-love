@@ -29,8 +29,32 @@ ModData.DATA_DIR = "data/"
 ModData.SCRIPT_DIR = "script/"
 ModData.SOUND_DIR = "sound/"        -- 音效目录（REQ-SOUND-2）
 ModData.MUSIC_DIR = "music/"        -- 音乐目录（REQ-MIDI-2，MOD 自带 .mid）
-ModData.MODS_DIR = "mods/"
 ModData.SAVE_DIR = "save/"          -- 原版（未激活 MOD）的可写存档目录
+
+-- MOD 根目录：**不再是常量**（change: mod-dir-saf）
+--
+-- 为什么要改：桌面版可以放 `mods/`（→ user://mods/），但 Android 上玩家
+-- 根本进不去 app 私有目录，「不内置 MOD、让玩家选目录」就无法实现。
+-- 现在根目录由 framework/mod_dir.lua 管理（可指向绝对路径或 SAF 树 URI），
+-- 这里保留 MODS_DIR 作为**默认值**，只为兼容 `ModData.MODS_DIR` 的读法
+-- （tools/ 与测试里可能直接读它）。
+ModData.MODS_DIR = "mods/"          -- 默认根（等价 ModDir.DEFAULT_ROOT）
+
+--- 当前 MOD 根目录（**所有路径拼接都必须走它**，不要再读 MODS_DIR）
+--
+-- 取不到 ModDir（纯 Lua 环境、或 require 失败）时回退默认根 —— 这与
+-- 改造前逐字节一致，所以未配置 MOD 目录时行为零变化。
+-- @return string 带结尾 "/" 的根目录（可能是 content:// URI）
+function ModData.modsRoot()
+    local ok, ModDir = pcall(require, "framework.mod_dir")
+    if ok and type(ModDir) == "table" and type(ModDir.get) == "function" then
+        local okGet, root = pcall(ModDir.get)
+        if okGet and type(root) == "string" and root ~= "" then
+            return root
+        end
+    end
+    return ModData.MODS_DIR
+end
 
 -- ============================================================
 -- IO 适配（可在测试中替换）
@@ -194,19 +218,39 @@ end
 -- 路径回退链
 -- ============================================================
 
--- MOD 激活时，data/ 文件优先目录：mods/<mod>/data/
+-- 拼 `<root><slug>/<sub>`。**根必须走 modsRoot()**，不能再用 MODS_DIR 常量：
+-- 根可能是绝对路径或 Android SAF 树 URI（content://...），拼法由 mod_dir 决定
+-- （URI 形态要写成 `treeUri#slug/rel`，见 framework/mod_dir.lua 的 resolveAt）。
+-- mod_dir 不可用时 resolveAt 退化为普通字符串拼接，与改造前一致。
+-- @return string
+local function modSubDir(slug, sub)
+    local ok, ModDir = pcall(require, "framework.mod_dir")
+    if ok and type(ModDir) == "table" and type(ModDir.resolveAt) == "function" then
+        local okR, path = pcall(ModDir.resolveAt, ModData.modsRoot(), slug, sub)
+        if okR and type(path) == "string" and path ~= "" then
+            -- resolveAt 不带结尾斜杠（它是给「拼文件」用的），这里补回来：
+            -- 调用点全部是 `modDataDir(slug) .. rel` 形态，缺斜杠会拼出
+            -- `.../mingdong/datakysmod.ini` 这种静默错路径。
+            if path:sub(-1) ~= "/" then path = path .. "/" end
+            return path
+        end
+    end
+    return ModData.modsRoot() .. slug .. "/" .. sub
+end
+
+-- MOD 激活时，data/ 文件优先目录：<root><mod>/data/
 local function modDataDir(slug)
-    return ModData.MODS_DIR .. slug .. "/" .. ModData.DATA_DIR
+    return modSubDir(slug, ModData.DATA_DIR)
 end
 
--- MOD 激活时，script/ 文件优先目录：mods/<mod>/script/
+-- MOD 激活时，script/ 文件优先目录：<root><mod>/script/
 local function modScriptDir(slug)
-    return ModData.MODS_DIR .. slug .. "/" .. ModData.SCRIPT_DIR
+    return modSubDir(slug, ModData.SCRIPT_DIR)
 end
 
--- MOD 激活时，可写存档目录：mods/<mod>/save/
+-- MOD 激活时，可写存档目录：<root><mod>/save/
 local function modSaveDir(slug)
-    return ModData.MODS_DIR .. slug .. "/" .. ModData.SAVE_DIR
+    return modSubDir(slug, ModData.SAVE_DIR)
 end
 
 -- ============================================================
@@ -343,7 +387,14 @@ function ModData.Resolve(filename)
     return dataPrefix .. rel
 end
 
--- 脚本回退链：mods/<mod>/script/<rel> 优先 → script/<rel>
+-- 脚本回退链：<root><mod>/script/<rel> 优先 → script/<rel>
+--
+-- **SAF 根（content://）下脚本不生效**（已知限制，见 README「MOD 目录」）：
+-- `EngineAPI.script.load` 的路径解析与 impl/file.lua 是**两份独立副本**，
+-- 那边只认 res:// / user:// / 绝对路径，`content://` 会被拼成
+-- `res://content://...` 而必然加载失败。impl/script.lua 不在本 change 的
+-- 可改范围内，所以这里主动退回原版脚本：**宁可少一个 MOD 脚本覆盖，
+-- 也不要抛一条「路径看着像对、其实永远打不开」的错** —— 后者极难定位。
 function ModData.ScriptFile(relpath)
     local slug = ModData.Active()
     if not slug then return relpath end
@@ -355,7 +406,16 @@ function ModData.ScriptFile(relpath)
     end
 
     local modPath = modScriptDir(slug) .. rel
-    if ModData.exists(modPath) then
+    if modPath:sub(1, 10) == "content://" then
+        -- 用 EngineAPI.debug.log 而不是 ModData.Log：后者在本仓从来没有被赋值过
+        -- （mod_data.lua:582 也是同一处历史遗留），写进去等于静默丢弃。
+        local api = rawget(_G, "EngineAPI")
+        if type(api) == "table" and type(api.debug) == "table"
+            and type(api.debug.log) == "function" then
+            pcall(api.debug.log,
+                "[ModData] SAF 根下 MOD 脚本不可用，回退原版: " .. tostring(relpath))
+        end
+    elseif ModData.exists(modPath) then
         return modPath
     end
     if relpath:sub(1, #scriptPrefix) == scriptPrefix then
@@ -478,7 +538,7 @@ function ModData.RewriteConstants(CC, CONFIG)
     --   20/20 MOD 的 sound/ 只有 atk*/e*/*.tit，没有 gameNN.ogg；若只查目录，
     --   MIDIFile 会被错误改写为 mods/<slug>/sound/game%02d.ogg（文件不存在）。
     local soundPrefix = (CONFIG and CONFIG.SoundPath) or ModData.SOUND_DIR
-    local modSoundDir = ModData.MODS_DIR .. slug .. "/" .. ModData.SOUND_DIR
+    local modSoundDir = modSubDir(slug, ModData.SOUND_DIR)
     -- 每个音频常量对应的文件名模式（文件名中无 % 字符，故用普通 %d）
     local audioConsts = {
         { "MIDIFile", "^game%d+%.ogg$" },
@@ -515,7 +575,7 @@ function ModData.RewriteConstants(CC, CONFIG)
     --   而 MOD 源文件是 music/<id>.mid（实测 <id> 命中 94.6% vs <id+1> 90.5%
     --   且多个 MOD 存在 music/0.mid，若按 id+1 会取到 -1.mid，不可能），
     --   于是构建期把 <id>.mid 改名为 game<id+1>.mid，运行时无需额外映射。
-    local modMusicDir = ModData.MODS_DIR .. slug .. "/" .. ModData.MUSIC_DIR
+    local modMusicDir = modSubDir(slug, ModData.MUSIC_DIR)
     local stem = nil
     if type(CC.MIDIFile) == "string" and CC.MIDIFile:sub(1, #soundPrefix) == soundPrefix then
         stem = CC.MIDIFile:sub(#soundPrefix + 1):gsub("%.ogg$", "")

@@ -203,6 +203,20 @@ local function build(Bridge, shared)
 
         -- ① 已经是 Godot 前缀或绝对路径 → 原样
         if s:sub(1, 6) == "res://" or s:sub(1, 7) == "user://" then return s end
+        -- ①b Android SAF 的 content:// 树 URI → **必须原样**
+        --
+        -- Godot 4.4+ 让 FileAccess 认两种 content:// 形态：
+        --   content://authority/tree/<treeDocId>                    （树根本身）
+        --   content://authority/tree/<treeDocId>#<相对路径>          （树内文件）
+        -- 第二种里的 `#` 是 URI 的 **fragment** 分隔符，Java 层正是靠它
+        -- 拆出「相对路径」的（SAFData.resolvePath 读 uri.fragment）。
+        --
+        -- 所以这里不仅要放行，还**不能做任何折叠/去尾**：
+        --   · 折叠斜杠会把 `content://` 变成 `content:/`，接口当场失效；
+        --   · 去掉结尾 `/` 或改写 `#` 会破坏 fragment。
+        -- 判据放在 `s:sub(1,1) == "/"` 之前也无所谓（content:// 不以 / 开头），
+        -- 但顺序上更靠近其他前缀判定，便于后来者一眼看到。
+        if s:sub(1, 10) == "content://" then return s end
         if s:sub(1, 1) == "/" then return s end          -- POSIX 绝对路径
         if s:match("^%a:/") then return s end            -- Windows 盘符（E:/...）
 
@@ -933,12 +947,23 @@ local function build(Bridge, shared)
     -- 契约没有区分文件与目录 —— 与 LÖVE 的 getDirectoryItems
     -- 行为一致（basis：framework/mod_data.lua 的 listDir 靠 pattern 过滤文件名）。
     -- 目录不存在 / 无法枚举时返回空表（不是 nil，便于 ipairs）。
+    --
+    -- **content:// 特殊**：Godot 的 DirAccess 只有「打开文件」支持 SAF，
+    -- 目录枚举没有实现（实测 `DirAccess.open("content://...")` 恒返回 null，
+    -- `dir_exists_absolute` 也恒 false —— 见 README「MOD 目录」的实测记录）。
+    -- 所以 SAF 根无法枚举，这里如实返回空表并记一条日志，
+    -- 由 framework/mod_dir.lua 用「玩家选过的 slug 记录」兜底。
     -- @param dirpath string
     -- @return table 名字数组
     function M.listDirectory(dirpath)
         local names = {}
         if type(dirpath) ~= "string" or dirpath == "" then return names end
         local path = resolvePath(dirpath)
+
+        if path:sub(1, 10) == "content://" then
+            log("listDirectory: content:// 无法枚举（Godot DirAccess 不支持 SAF 目录）: " .. path)
+            return names
+        end
 
         local D = dirAccess()
         if D ~= nil then
@@ -974,6 +999,252 @@ local function build(Bridge, shared)
             if ok and type(list) == "table" then return list end
         end
         return names
+    end
+
+    -- ---------------------------------------------------------------------------
+    -- 目录选择（MOD 根目录）
+    -- ---------------------------------------------------------------------------
+    --
+    -- 契约层没有「选目录」这个能力（engine_api.lua 里没有），但 framework 的
+    -- framework/mod_dir.lua 需要它 —— 于是作为**扩展能力**挂在这里：
+    -- 引擎不支持时该函数不存在，ModDir.pick() 会明确返回 unsupported，
+    -- 不会静默失败（这比返回空路径安全得多）。
+    --
+    -- 两个平台两条路，理由都不只是「好看」：
+    --
+    --   Android → DisplayServer:file_dialog_show(OPEN_DIR)
+    --     这是 Godot 4.4+ 内建的 SAF 入口（Java 层走 ACTION_OPEN_DOCUMENT_TREE），
+    --     返回 **树 URI**，不是文件系统路径。实测（MI MAX 2 / API 25）：
+    --       file_dialog_show 返回 0(OK)，系统拉起 com.android.documentsui，
+    --       选中后回调给 `content://<authority>/tree/<百分号编码的 document id>`。
+    --     拿到 URI 之后 FileAccess 用 `树URI#相对路径` 读写（实测可读可写），
+    --     但 DirAccess **无法枚举** content://（实测恒 null）—— 见 listDirectory。
+    --
+    --   桌面 → 内置 FileDialog（Godot 自己的 UI，不是系统原生）
+    --     为什么不也用 file_dialog_show：Windows/Linux 的原生对话框
+    --     （FEATURE_NATIVE_DIALOG_FILE=true）对 `_draw` 全屏立即模式游戏会
+    --     遮住画面且无法自定义主题；内置 FileDialog 是场景内嵌窗口，
+    --     与我们的渲染/输入栈一致（实测 add_child + popup 正常）。
+    --
+    -- 回调契约：cb(ok: boolean, path: string|nil, err: string|nil)
+    --   · 取消时 ok=false、err="cancelled"
+    --   · 平台不支持时 ok=false、err="unsupported"，**且本函数返回 false**
+
+    -- 同时只允许一个选择器（否则两次 popup 会互相抢回调）
+    local pendingDirPick = nil
+
+    --- 取回调地址（lua-gdextension 0.8.1+ 的 `Callable(function)`）
+    -- @return userdata|nil
+    local function makeCallable(fn)
+        local C = Bridge.global("Callable")
+        if C == nil then return nil end
+        local ok, c = pcall(function() return C(fn) end)
+        if ok then return c end
+        return nil
+    end
+
+    --- 取 OS 名（判平台用；取不到时按桌面处理）
+    local function osName()
+        local OS = Bridge.global("OS")
+        if OS == nil then return "" end
+        local ok, n = pcall(function() return OS:get_name() end)
+        if ok and type(n) == "string" then return n end
+        return ""
+    end
+
+    --- 拉起系统/内置目录选择器（**扩展能力**，不是 97 契约之一）
+    -- @param cb function cb(ok, path, err)
+    -- @return boolean 是否成功发起
+    function M.pickDirectory(cb)
+        if type(cb) ~= "function" then cb = function() end end
+        if pendingDirPick ~= nil then
+            log("pickDirectory: 已有选择器在等待结果，忽略重复调用")
+            return false
+        end
+
+        local function finish(ok, path, err)
+            local f = pendingDirPick
+            pendingDirPick = nil
+            if f ~= nil then pcall(f, ok, path, err) end
+        end
+
+        -- ① Android：SAF（返回 content:// 树 URI）
+        if osName() == "Android" then
+            local DS = Bridge.global("DisplayServer")
+            local PSA = Bridge.global("PackedStringArray")
+            if DS == nil or PSA == nil then
+                log("pickDirectory: 缺 DisplayServer/PackedStringArray，无法拉起 SAF")
+                cb(false, nil, "unsupported")
+                return false
+            end
+            local okPsa, psa = pcall(function() return PSA() end)
+            if not okPsa or psa == nil then
+                log("pickDirectory: PackedStringArray 构造失败")
+                cb(false, nil, "unsupported")
+                return false
+            end
+            -- filters 传空：OPEN_DIR 模式 Android 端不接受 MIME 过滤
+            local callable = makeCallable(function(okSel, paths, _filterIndex)
+                if okSel ~= true or paths == nil then
+                    finish(false, nil, "cancelled")
+                    return
+                end
+                local first = nil
+                local okGet, n = pcall(function() return paths:size() end)
+                if okGet and type(n) == "number" and n > 0 then
+                    local okAt, v = pcall(function() return paths[0] end)
+                    if okAt then first = v end
+                end
+                if type(first) ~= "string" or first == "" then
+                    finish(false, nil, "empty")
+                    return
+                end
+                finish(true, first, nil)
+            end)
+            if callable == nil then
+                log("pickDirectory: Callable 构造失败（lua-gdextension < 0.8.1？）")
+                cb(false, nil, "unsupported")
+                return false
+            end
+
+            -- 初始目录用 Documents（Android 上必有；shared=true）
+            local startDir = ""
+            local OS = Bridge.global("OS")
+            if OS ~= nil then
+                local okDir, d = pcall(function() return OS:get_system_dir(OS.SYSTEM_DIR_DOCUMENTS) end)
+                if okDir and type(d) == "string" then startDir = d end
+            end
+
+            pendingDirPick = cb
+            local mode = DS.FILE_DIALOG_MODE_OPEN_DIR or 2
+            local okShow, err = pcall(function()
+                return DS:file_dialog_show("选择 MOD 目录", startDir, "", false, mode, psa, callable)
+            end)
+            if not okShow or (type(err) == "number" and err ~= 0) then
+                log("pickDirectory: SAF 拉起失败: " .. tostring(err))
+                finish(false, nil, "show-failed")
+                return false
+            end
+            return true
+        end
+
+        -- ② 桌面：内置 FileDialog（Godot 自己的 UI）
+        local FD = Bridge.global("FileDialog")
+        local node = nil
+        local okNode, n = pcall(function() return Bridge.node() end)
+        if okNode then node = n end
+        if FD == nil or node == nil then
+            log("pickDirectory: 缺 FileDialog 或宿主节点，无法选目录")
+            cb(false, nil, "unsupported")
+            return false
+        end
+
+        local okNew, dlg = pcall(function() return FD:new() end)
+        if not okNew or dlg == nil then
+            log("pickDirectory: FileDialog 构造失败")
+            cb(false, nil, "unsupported")
+            return false
+        end
+
+        local function dispose()
+            pcall(function() dlg:queue_free() end)
+        end
+
+        pcall(function() node:add_child(dlg) end)
+        -- FILE_MODE_OPEN_DIR = 2，ACCESS_FILESYSTEM = 2（Godot 4 的枚举值）
+        pcall(function() dlg:set_file_mode(2) end)
+        pcall(function() dlg:set_access(2) end)
+        -- **显式关掉系统原生对话框**：内置 UI 才能保证与立即模式渲染共存
+        pcall(function() dlg:set_use_native_dialog(false) end)
+        pcall(function() dlg:set_title("选择 MOD 目录") end)
+        -- 尺寸给足：MOD 目录里通常一串英文 slug，窗口太窄看不全
+        local V2 = Bridge.global("Vector2")
+        if V2 ~= nil then
+            pcall(function() dlg:set_size(V2(900, 600)) end)
+        end
+
+        local okSel, selCb = pcall(function() return makeCallable(function(path)
+            dispose()
+            if type(path) ~= "string" or path == "" then
+                finish(false, nil, "empty")
+                return
+            end
+            finish(true, path, nil)
+        end) end)
+        local okCan, canCb = pcall(function() return makeCallable(function()
+            dispose()
+            finish(false, nil, "cancelled")
+        end) end)
+        if not okSel or selCb == nil then
+            log("pickDirectory: dir_selected 的 Callable 构造失败")
+            dispose()
+            cb(false, nil, "unsupported")
+            return false
+        end
+        pcall(function() dlg:connect("dir_selected", selCb) end)
+        if okCan and canCb ~= nil then
+            pcall(function() dlg:connect("canceled", canCb) end)
+        end
+
+        pendingDirPick = cb
+        local okPop, err = pcall(function() dlg:popup_centered_ratio(0.75) end)
+        if not okPop then
+            log("pickDirectory: FileDialog popup 失败: " .. tostring(err))
+            dispose()
+            finish(false, nil, "show-failed")
+            return false
+        end
+        return true
+    end
+
+    -- ---------------------------------------------------------------------------
+    -- MOD 默认根目录（平台相关）
+    -- ---------------------------------------------------------------------------
+    --
+    -- 为什么要引擎给这个答案：**只有引擎知道平台**（framework 层禁止直接问
+    -- 平台，只能走 EngineAPI）。而「默认 MOD 放哪」在桌面与 Android 上答案不同：
+    --
+    --   桌面   → "mods/"（→ user://mods/，与改造前逐字节一致）
+    --   Android → /storage/emulated/0/Android/data/<pkg>/files/mods/
+    --
+    -- Android 为什么不用 user://mods：
+    --   user:// 是 `/data/data/<pkg>/files`，**普通玩家根本进不去**（要 root）。
+    --   实测（MI MAX 2 / API 25）能「玩家放得进去 + 程序能枚举 + 能读写」的
+    --   只有应用专属外部目录（`OS.get_system_dir(..., false)` 的上级）：
+    --     PROBE|abspath .../files/mods dir_exists=true
+    --     PROBE|write .../files/mods/probe.txt: OK readback=probe-saf-ok
+    --     PROBE|list  .../files/mods: OK count=1 items=["probe.txt"]
+    --   而共享存储 `/storage/emulated/0` 在 API 25 上「能判存在但枚举 0 条、
+    --   FileAccess 读写都 File not found」—— 不能当默认。
+    --
+    -- 该函数是**扩展能力**（不在 97 契约里）：不存在时 framework/mod_dir 回落
+    -- "mods/"，所以纯 Lua 测试与 LÖVE 引擎完全不受影响。
+    --
+    -- @return string 带结尾 "/" 的默认 MOD 根（相对或绝对）
+    function M.defaultModsRoot()
+        if osName() ~= "Android" then
+            return "mods/"
+        end
+        local OS = Bridge.global("OS")
+        if OS == nil then return "mods/" end
+        -- shared_storage=false → 应用专属外部目录（.../files）
+        local ok, base = pcall(function()
+            return OS:get_system_dir(OS.SYSTEM_DIR_DOCUMENTS, false)
+        end)
+        if not ok or type(base) ~= "string" or base == "" then
+            log("defaultModsRoot: 取不到应用专属外部目录，回落 user://mods")
+            return "mods/"
+        end
+        -- base 形如 .../files/Documents → 取上一级 .../files
+        local parent = base:gsub("/+$", ""):match("^(.*)/[^/]+$")
+        if parent == nil or parent == "" then
+            return "mods/"
+        end
+        local root = parent .. "/mods/"
+        -- 首次访问时建目录：玩家 adb push 之前目录就得存在，
+        -- 否则「文件管理器里看不到这个文件夹」会让人以为放错了地方。
+        pcall(function() M.createDirectory(root) end)
+        return root
     end
 
     -- ---------------------------------------------------------------------------

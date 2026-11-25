@@ -23,6 +23,8 @@ local Settings = require("framework.settings")
 local AudioSettings = require("framework.audio_settings")
 local AudioMenu = require("framework.audio_menu")
 local MouseMenu = require("framework.mouse_menu")
+-- MOD 根目录（change: mod-dir-saf）：纯逻辑，平台差异由引擎的 pickDirectory 兜
+local ModDir = require("framework.mod_dir")
 
 -- ============================================
 -- 主菜单系统
@@ -83,10 +85,17 @@ function JyMainAsync.Menu_System()
         {"音乐音量", nil, 1},
         {"音效音量", nil, 1},
         MouseMenu.buildToggleItem(),      -- REQ-MS2-4
+        -- MOD 目录（change: mod-dir-saf）：MOD 不内置，玩家自选目录加载。
+        -- 文本里带当前根目录的末段，一眼看出「现在从哪读 MOD」，
+        -- 不必再进一层子菜单确认。
+        {"MOD 目录    " .. ModDir.rootLabel(), nil, 1},
         {"离开游戏", nil, 1},
     }
     
-    local r = MenuAsync.ShowMenuCoroutine(menu, 6, 0, CC.MainSubMenuX, CC.MainSubMenuY, 0, 0, 1, 1, CC.DefaultFont, C_ORANGE, C_WHITE)
+    -- **numItem 必须 = 菜单项个数**（7）：createMenu 只遍历前 numItem 项
+    -- （menu_state_machine.lua:117 `for i = 1, numItem`），少写一个会让
+    -- **最后一项（离开游戏）整项消失** —— 不报错，只是菜单里没有它。
+    local r = MenuAsync.ShowMenuCoroutine(menu, 7, 0, CC.MainSubMenuX, CC.MainSubMenuY, 0, 0, 1, 1, CC.DefaultFont, C_ORANGE, C_WHITE)
     
     if EngineAPI and EngineAPI.debug and EngineAPI.debug.log then EngineAPI.debug.log("Menu_System: selected r=" .. tostring(r)) end
     
@@ -112,10 +121,116 @@ function JyMainAsync.Menu_System()
         JyMainAsync.Menu_System()
         return 0
     elseif r == 6 then
+        JyMainAsync.Menu_ModDir()
+        -- 选完之后回到系统菜单：玩家通常要接着看「MOD 目录」文本有没有变
+        JyMainAsync.Menu_System()
+        return 0
+    elseif r == 7 then
         JyMainAsync.Menu_Exit()
         return 1
     end
     return 0
+end
+
+-- MOD 目录（change: mod-dir-saf）
+--
+-- 需求：MOD **不内置**，玩家自己选目录来加载；桌面与 Android 都要支持。
+-- 平台差异全部封在 framework/mod_dir.lua 与引擎的 pickDirectory 里，
+-- 这里只负责「拉起选择器 → 等回调 → 汇报结果」三件事。
+--
+-- **必须用协程等回调**，不能同步阻塞：系统对话框（Android SAF / 内置
+-- FileDialog）都是异步的，回来时已经在下一帧甚至更晚。若在这里忙等，
+-- 事件循环不跑，回调永远不触发 —— 表现是「点了没反应」。
+local function modDirLines()
+    local lines = {
+        "当前 MOD 目录：",
+        ModDir.get(),
+        "",
+        "识别到 " .. tostring(#ModDir.list()) .. " 个 MOD",
+    }
+    if ModDir.isUriRoot() then
+        -- SAF 根无法枚举（Godot 的 DirAccess 不支持 content://），
+        -- 只能列出玩家逐个选过的 MOD —— 这一点必须明说，否则玩家会以为坏了。
+        lines[#lines + 1] = "（SAF 目录无法自动枚举，只显示已选过的 MOD）"
+    end
+    return lines
+end
+
+function JyMainAsync.Menu_ModDir()
+    if EngineAPI and EngineAPI.debug and EngineAPI.debug.log then
+        EngineAPI.debug.log("Menu_ModDir: root=" .. tostring(ModDir.get()))
+    end
+
+    -- 先让玩家看清当前状态，再决定要不要改 —— 直接弹系统对话框会让人
+    -- 不知道自己刚才选的是什么。
+    AsyncMessageBox.ShowMessageCoroutine(-1, -1,
+        table.concat(modDirLines(), "\n"), C_WHITE, CC.DefaultFont)
+
+    local scheduler = CoroutineScheduler.getInstance()
+    -- 非协程上下文不能 yield（waitForTime 会 error）。此时直接放弃，
+    -- 不把「点了没反应」变成「崩一次」—— 菜单只会从协程里调，
+    -- 这个分支是给工具/测试留的安全侧。
+    if not scheduler:isInCoroutine() then
+        if EngineAPI and EngineAPI.debug and EngineAPI.debug.log then
+            EngineAPI.debug.log("Menu_ModDir: 非协程上下文，跳过目录选择")
+        end
+        return
+    end
+
+    local finished = false
+    local okPick, root, err = false, nil, nil
+
+    local started = ModDir.pick(function(ok, newRoot, pickErr, _slug)
+        okPick, root, err = ok, newRoot, pickErr
+        finished = true
+    end)
+
+    if not started then
+        AsyncMessageBox.ShowMessageCoroutine(-1, -1,
+            "当前引擎不支持目录选择，\nMOD 请手动放到：\n" .. ModDir.get(),
+            C_WHITE, CC.DefaultFont)
+        return
+    end
+
+    -- 等回调（最多 5 分钟：系统对话框可能被玩家挂在那里很久）
+    local waited = 0
+    while not finished and waited < 300 do
+        scheduler:waitForTime(0.1)
+        waited = waited + 0.1
+    end
+
+    if not finished then
+        AsyncMessageBox.ShowMessageCoroutine(-1, -1,
+            "目录选择超时（未收到系统回调）", C_WHITE, CC.DefaultFont)
+        return
+    end
+
+    if not okPick then
+        -- 取消不是错误：保持原目录不变，只提示一句
+        AsyncMessageBox.ShowMessageCoroutine(-1, -1,
+            "已取消，MOD 目录未改动", C_WHITE, CC.DefaultFont)
+        return
+    end
+
+    local lines = { "MOD 目录已更新：", tostring(root), "" }
+    local n = #ModDir.list()
+    lines[#lines + 1] = "识别到 " .. tostring(n) .. " 个 MOD"
+    if n == 0 then
+        -- 空目录是最常见的「选错了一层」：直接给出结构要求，省得反复试
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "该目录下没有找到 MOD。"
+        lines[#lines + 1] = "MOD 需按 <名字>/data/ 的结构放置。"
+    end
+    if ModDir.isUriRoot() then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "提示：请直接选中某个 MOD 目录"
+        lines[#lines + 1] = "（例如 .../mingdong），选父目录不会自动扫描。"
+    end
+    if err ~= nil then
+        lines[#lines + 1] = "（" .. tostring(err) .. "）"
+    end
+    AsyncMessageBox.ShowMessageCoroutine(-1, -1,
+        table.concat(lines, "\n"), C_WHITE, CC.DefaultFont)
 end
 
 -- 音量值调节界面（第 3 层）

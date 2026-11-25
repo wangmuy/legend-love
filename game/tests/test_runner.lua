@@ -81,6 +81,7 @@ local T = {
     nil_safety = require("tests.unit.test_nil_safety"),
     input_action_migration = require("tests.unit.test_input_action_migration"),
     render_batch = require("tests.unit.test_render_batch"),
+    mod_dir = require("tests.unit.test_mod_dir"),
 }
 
 local TestRunner = {}
@@ -840,6 +841,15 @@ function TestRunner.runAll()
     totalStats.failed = totalStats.failed + rbStats.failed
     allPassed = allPassed and rbResult
 
+    -- MOD 根目录（change: mod-dir-saf）：纯逻辑，零 IO / 零引擎依赖
+    TestHelper.resetCounts()
+    local mdResult = T.mod_dir.runAll()
+    local mdStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + mdStats.total
+    totalStats.passed = totalStats.passed + mdStats.passed
+    totalStats.failed = totalStats.failed + mdStats.failed
+    allPassed = allPassed and mdResult
+
     print("\n" .. string.rep("=", 60))
     print("总体测试结果")
     print(string.rep("=", 60))
@@ -876,7 +886,7 @@ function TestRunner.runModule(moduleName)
         return fn.runAll()
     else
         print("未知测试模块: " .. tostring(moduleName))
-        print("可用模块: state_machine, input_manager, event_bridge, coroutine_scheduler, byte_io, script_loader, item_async, war_async, engine_api, engine_test, mod_ini, mod_data, mod_encoding, mod_build, mod_resources, mod_audit, format_spec, mod_e2e, mod_boot, dialog_layout, text_box_layout, mmap_depth, cloud, version_compat, settings, settings_store, audio_settings, menu_value_item, start_menu_layout, engine_system, mouse_input, menu_hit_test, mouse_menu, pathfind, mouse_hover, auto_move, interact, item_status_mouse, battle_mouse, base_music, input_actions, input_bindings, virtual_pad, volume_menu_esc, menu_align, sprite_decoder, virtual_pad_wiring, engine_conformance, sprite_anim, battle_rules, battle_wiring, battle_flow_headless, war_coroutine_wiring, robustness, sprite_atlas_png, cal_pic_clip, battle_robustness, wait_for_time, wait_frame, archive_dual_write, map_render, map_render_missing, audio_semantics, boot, require_aliases, engine_io_portability, nil_safety, render_batch, input_action_migration")
+        print("可用模块: state_machine, input_manager, event_bridge, coroutine_scheduler, byte_io, script_loader, item_async, war_async, engine_api, engine_test, mod_ini, mod_data, mod_encoding, mod_build, mod_resources, mod_audit, format_spec, mod_e2e, mod_boot, dialog_layout, text_box_layout, mmap_depth, cloud, version_compat, settings, settings_store, audio_settings, menu_value_item, start_menu_layout, engine_system, mouse_input, menu_hit_test, mouse_menu, pathfind, mouse_hover, auto_move, interact, item_status_mouse, battle_mouse, base_music, input_actions, input_bindings, virtual_pad, volume_menu_esc, menu_align, sprite_decoder, virtual_pad_wiring, engine_conformance, sprite_anim, battle_rules, battle_wiring, battle_flow_headless, war_coroutine_wiring, robustness, sprite_atlas_png, cal_pic_clip, battle_robustness, wait_for_time, wait_frame, archive_dual_write, map_render, map_render_missing, audio_semantics, boot, require_aliases, engine_io_portability, nil_safety, render_batch, input_action_migration, mod_dir")
         return false
     end
 end
