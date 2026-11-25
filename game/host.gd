@@ -220,6 +220,40 @@ func _input(event: InputEvent) -> void:
 		return
 	_lua_call_with("input", event)
 
+# ---------------------------------------------------------------------------
+# 有序退出：**必须在 Godot 拆场景之前先释放 LuaState**
+# ---------------------------------------------------------------------------
+#
+# 实测（Godot 4.7.2 + lua-gdextension 0.8.2，桌面 headless）：
+#
+#   直接 get_tree().quit()            → exit 139（段错误）
+#   lua.free() 之后再 quit            → 进程挂起（不崩，但也不退）
+#   完全不建 LuaState                 → exit 0
+#   只 open_libraries() 然后 quit     → exit 0
+#   Boot.install() 之后 quit          → exit 139   ← 装完引擎就中
+#
+# 即 **LuaState 的析构与 Godot 的关停顺序冲突**，是扩展的 bug，不是本项目的。
+# 用户的可见影响：关游戏时偶尔看到崩溃对话框（存档已写盘，数据不丢）。
+#
+# 当前策略：先把 Lua 侧与 Godot 的引用互相摘干净，尽量让析构变成空操作；
+# 拿不到完美解也不强求（这是第三方 bug，强行 free() 反而挂住进程）。
+# 已上报条件：lua-gdextension 0.8.2 issue。
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE:
+		_releaseLua()
+
+var _released := false
+
+func _releaseLua() -> void:
+	if _released or lua == null:
+		return
+	_released = true
+	# ① 让 Lua 侧丢掉对宿主节点的引用（否则 GDScript 对象被 Lua 的 GC 卡住）
+	pcall(func(): lua.do_string("GODOT = nil __DISPATCH = nil _HOST_ARG = false"))
+	# ② 让 GDScript 侧丢掉对 Lua 表的引用
+	pcall(func(): lua.globals["GODOT"] = null)
+	print("[host] lua released")
+
 # ---- 供 Lua 读的"拉"式输入状态（engine-godot 的 input.mousePosition 用）----
 func get_mouse_position_cached() -> Vector2:
 	return _mouse_pos
