@@ -103,8 +103,26 @@ function TestVirtualPadWiring.testPollActivatesOnTouch()
         local ev = IM.getActionEvent()
         TestHelper.assertNotNil(ev, "动作队列必须有事件")
         TestHelper.assertEquals("ui.accept", ev.action, "动作应为 ui.accept")
-        TestHelper.assertEquals("touch", ev.source, "来源应为 touch")
+
+        -- **来源是 "key" 而不是 "touch"**（android 移植时修正的语义）
+        --
+        -- 虚拟手柄上的 A/B/方向键在语义上**就是按键** —— 手指按在「▼」上
+        -- 跟按物理方向键下没有区别。而框架里所有消费方
+        -- （menu_state_machine:handleInput、game_states 的地图移动、
+        -- coroutine_scheduler 的等键唤醒）读的都是 getActionKeyOnly()，
+        -- 它**只接受 source=="key"**。
+        --
+        -- 用 "touch" 的实测后果：动作入队了但没人消费 —— 菜单不动、
+        -- 人物不走，虚拟手柄等于白画。
+        --
+        -- 也**不能**让虚拟手柄走「按坐标点菜单」（鼠标那条路）：
+        -- 触摸坐标是**按钮**的位置（屏幕左下角），不是菜单项的位置，
+        -- handleMouseClick(150,678) 点不到任何菜单项。
+        TestHelper.assertEquals("key", ev.source,
+            "来源应为 key（虚拟手柄 = 按键语义，不是鼠标点击语义）")
         TestHelper.assertEquals(1, ev.index, "index 应为触摸点 id")
+        TestHelper.assertEquals(true, ev.fromTouchPad,
+            "fromTouchPad 应标记来源，便于排障时区分物理键盘")
     end)
 end
 

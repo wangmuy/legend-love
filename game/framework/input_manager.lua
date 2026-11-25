@@ -529,6 +529,10 @@ function InputManager.enqueueAction(event)
         time = event.time or getTimeSeconds(),
         -- 产生该动作的原始键码（仅键盘来源有；见 input_actions.EVENT_KEYS 注释）
         keyCode = event.keyCode,
+        -- 来自虚拟手柄（Android 无物理键盘时的主输入通道）。
+        -- 它的 source 是 "key"（语义上就是按键），这个标记用于排障时区分
+        -- 「玩家真按了键盘」与「点了屏幕按钮」。
+        fromTouchPad = event.fromTouchPad,
     }
     actionQueue[actionTail] = clean
     actionTail = nextTail
