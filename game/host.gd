@@ -199,7 +199,11 @@ func _draw() -> void:
 	# 会静默无效，不报错也不画）
 	_lua_call_with("draw", null)
 
-func _unhandled_input(event: InputEvent) -> void:
+# **用 `_input` 而不是 `_unhandled_input`**：
+#   `_unhandled_input` 只在「没人处理」时才到达。触摸事件在带 GUI/Control 的
+#   场景里容易被吃掉，虚拟手柄就永远收不到点；`_input` 是所有输入的最早入口。
+#   实测（Android 真机）：`_input` 能稳定收到 InputEventScreenTouch。
+func _input(event: InputEvent) -> void:
 	# 缓存鼠标状态（EngineAPI.input 有"拉"的语义）
 	if event is InputEventMouseMotion:
 		_mouse_pos = event.position
