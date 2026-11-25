@@ -65,3 +65,14 @@ game/.godot/
 game/build/
 # Godot 自动生成的资源 UID（每个 .lua/.gd 旁边一个，纯噪声）
 game/**/*.uid
+
+# 验证脚本的截图产物（每个 agent 跑一遍就几十 MB，不入库）
+game/verify_shots/
+# SAF 探针（验证完应删；保险起见先忽略）
+game/probe_saf.gd
+game/probe_saf.tscn
+# SAF 探针（验证中，验证完应删）
+game/probe_pick.gd
+game/probe_pick.tscn
+game/verify_desktop.gd
+game/verify_desktop.tscn
