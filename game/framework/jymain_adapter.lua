@@ -810,6 +810,9 @@ end
 -- 它们都带 source（"touch" vs "mouse"），需要区分时再判 source。
 --
 -- @return boolean 是否处理了触摸
+--- pollVirtualPad 存下的尺寸，供 drawVirtualPad 用（保证布局一致）
+local lastVirtualPadSize = nil
+
 function JYMainAdapter.pollVirtualPad()
     local okVP, VirtualPad = pcall(require, "framework.virtual_pad")
     if not okVP or not VirtualPad then return false end
@@ -849,10 +852,30 @@ function JYMainAdapter.pollVirtualPad()
         })
     end)
 
-    -- 绘制放在这里（与逻辑同帧，保证按钮显隐与命中区一致）
-    pcall(VirtualPad.draw, sw, sh)
+    -- **绘制不在这里**（这里由 EventBridge:update 调，不在绘制回调内）。
+    --
+    -- Godot 的 `draw_*` 在 `_draw()` 之外调用**不报错、不警告、什么都不画**
+    -- （IMPL_CONTRACT.md 坑 3）。而 `pollVirtualPad` 是 mousePollHook，
+    -- 挂在 EventBridge:update 的最前面 —— 在 Godot 上画不出来，
+    -- 表现是「虚拟手柄逻辑在跑，但屏幕上没有按钮」。
+    --
+    -- 绘制改由 installMouseHandling 注册的 hover overlay 钩子完成
+    -- （那个钩子在 StateMachine:draw() 之后跑，处于绘制回调内）。
+    lastVirtualPadSize = { sw = sw, sh = sh }
 
     return fired > 0 or #touches > 0
+end
+
+--- 虚拟手柄的绘制（在绘制回调内被调）
+--
+-- 尺寸用 pollVirtualPad 上一帧存下的值，保证**绘制与命中的布局完全一致**
+-- （各自读一次 render.getWidth 会因窗口 resize 在边界帧错位）。
+function JYMainAdapter.drawVirtualPad()
+    local okVP, VirtualPad = pcall(require, "framework.virtual_pad")
+    if not okVP or not VirtualPad or not VirtualPad.isEnabled() then return end
+    local sz = lastVirtualPadSize
+    if not sz then return end
+    pcall(VirtualPad.draw, sz.sw, sz.sh)
 end
 
 --- 消费一个鼠标事件（由 EventBridge 的 update 每帧调用，或在 update 内轮询）
@@ -1053,11 +1076,15 @@ function JYMainAdapter.installMouseHandling()
             end
         end)
         -- 悬停高亮（REQ-MS3-1）：位置 ①，StateMachine:draw() 之后
+        --
+        -- **虚拟手柄也画在这里**：它是「屏幕上的覆盖物」，同属位置 ①，
+        -- 且必须处于宿主的绘制回调内才画得出来（见 pollVirtualPad 的注释）。
         EventBridge.setHoverOverlay(function()
             local okHover, MouseHover = pcall(require, "framework.mouse_hover")
             if okHover and MouseHover and MouseHover.draw then
                 MouseHover.draw()
             end
+            pcall(JYMainAdapter.drawVirtualPad)
         end)
     end)
     mouseHandlingInstalled = ok
