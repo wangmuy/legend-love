@@ -58,3 +58,10 @@ game/tests/probe_*.png
 # 运行时日志落在仓库根（tools 从根目录跑时生成）
 error.txt
 perf.txt
+
+# Godot
+game/addons/
+game/.godot/
+game/build/
+# Godot 自动生成的资源 UID（每个 .lua/.gd 旁边一个，纯噪声）
+game/**/*.uid

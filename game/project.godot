@@ -1,0 +1,50 @@
+; Godot 4.7 project — 金庸群侠传 (engine-godot)
+;
+; 目标：Godot 只做「渲染 + 输入 + 音频 + 文件 + 窗口」的哑终端，
+;       游戏逻辑全部跑在 Lua（framework/ + script/ + 27808 事件脚本）。
+;
+; **为什么 project.godot 放在 game/ 而不是 game/godot/**：
+;   lua-gdextension 会把 require 的路径基准 patch 成 res://，
+;   而 game/framework/config.lua 必须以 "framework.config" 被 require。
+;   → res:// 必须 = game/
+;
+; LÖVE 版的 main.lua / conf.lua 与本文件共存，互不干扰：
+;   LÖVE  读 main.lua + conf.lua
+;   Godot 读 project.godot + main.tscn
+
+config_version=5
+
+[application]
+
+config/name="金庸群侠传"
+config/description="Lua-driven Godot port (engine-godot)"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+config/use_custom_user_dir=true
+config/custom_user_dir_name="wangmuy.godot.jygame"
+
+[display]
+
+window/size/viewport_width=1024
+window/size/viewport_height=768
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+window/handheld/orientation=1
+
+[lua_gdextension]
+
+lua_script_language/script_import_map={
+"res://engine-love2d/*": false,
+"res://engine-mud/*": false,
+"res://engine-web/*": false,
+"res://tools/*": false,
+"res://script/oldevent/*": false,
+"res://script/newevent/*": false
+}
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/vram_compression/import_etc2_astc=true
+environment/defaults/default_clear_color=Color(0, 0, 0, 1)

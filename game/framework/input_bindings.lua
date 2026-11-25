@@ -193,13 +193,52 @@ end
 --
 -- @param action string 动作名
 -- @return number|nil SDL keycode
+--- 把一个动作反查成「首选键码」
+--
+-- **必须确定性**：`ui.accept` 同时绑定 `space`(32) 与 `return`(13)，
+-- 谁被返回不能取决于 `pairs()` 的遍历顺序 —— 那随 Lua 版本/哈希种子变。
+-- 实测（同一份代码）：
+--     Lua 5.1 → keyCodeFor("ui.accept") = 32
+--     Lua 5.4 → keyCodeFor("ui.accept") = 13     ← 不同！
+-- 后果不是"看起来不对"，而是**行为随解释器变**：
+--   battle_mouse 注入空格让 `War_MoveCoroutine` 认，Lua 5.4 下注入成了回车，
+--   断言 `expected 32, got 13` 直接炸；玩家侧则是"某版本上自动战斗确认键失灵"。
+--
+-- 所以改成按**显式优先级序列**遍历（不走 pairs）：先空格后回车，
+-- 与"空格是主确认键"的既有约定一致（`baseKeyMap[" "] = 32` 在最前）。
+local KEYCODE_PRIORITY = {
+    "escape", " ", "space", "return", "backspace",
+    "up", "down", "left", "right",
+}
+
+--- 取某动作的首选 SDL keycode
+-- @param action string 动作名（"ui.accept" / "ui.up" ...）
+-- @return number|nil
 function InputBindings.keyCodeFor(action)
     if type(action) ~= "string" then return nil end
-    for name, code in pairs(_reverseKeyMap) do
-        if InputBindings.resolve("key", name) == action then
+
+    -- ① 显式优先级序列（确定性）
+    for _, name in ipairs(KEYCODE_PRIORITY) do
+        local code = _reverseKeyMap[name]
+        if code ~= nil and InputBindings.resolve("key", name) == action then
             return code
         end
     end
+
+    -- ② 兜底：表里还有别的键名（将来扩展），按名字排序保证仍然确定
+    local rest = {}
+    for name, code in pairs(_reverseKeyMap) do
+        local seen = false
+        for _, p in ipairs(KEYCODE_PRIORITY) do
+            if p == name then seen = true break end
+        end
+        if not seen and InputBindings.resolve("key", name) == action then
+            rest[#rest + 1] = { name = name, code = code }
+        end
+    end
+    table.sort(rest, function(a, b) return a.name < b.name end)
+    if rest[1] then return rest[1].code end
+
     return nil
 end
 

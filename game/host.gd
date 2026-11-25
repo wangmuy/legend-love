@@ -1,0 +1,225 @@
+extends Node2D
+
+# Godot 宿主 —— 把 Godot 的能力桥接给 Lua，并驱动 Lua 的每帧循环。
+#
+# 分层（对称于 game/engine-love2d/）：
+#
+#   game/boot_godot.lua             ← 入口装配（对称于 main.lua 的 4 个转发）
+#         │
+#         ▼
+#   engine-godot/engine_godot.lua   ← 97 个契约（Lua，逐行对照 engine_love2d）
+#         │
+#         ▼
+#   engine-godot/godot_bridge.lua   ← 原子能力（唯一碰 Godot API 的 Lua 层）
+#         │
+#         ▼
+#   host.gd（本文件）               ← 真正持有节点 / _draw / _process / 输入
+#
+# **本文件只做搬运，不做业务**：所有游戏逻辑在 Lua。
+#
+# 调用约定：
+#   godot --path game/                      正常游戏
+#   godot --path game/ -- --test            跑 4380 条单元测试（A 方案）
+#   godot --path game/ -- --test input_manager   只跑一个模块
+#
+# ---------------------------------------------------------------------------
+# ⚠️ 从 GDScript 调 LuaFunction 的坑（实测，Godot 4.7.2 + lua-gdextension 0.8.2）
+# ---------------------------------------------------------------------------
+#
+# 这些写法**全部失败**：
+#   f.call()            → Invalid call. Nonexistent function 'install (via call)'
+#   f.call(1, 2)        → Invalid call to function '1 (via call)'
+#                          Cannot convert argument 2 from int to StringName
+#   f.callv([1, 2])     → Invalid call to function 'callv'. Expected 2 argument(s)
+#
+# 也就是说 `LuaFunction` 上的 `.call` 并不是"调用这个 Lua 函数"，
+# 而是被当成 `Object.call(方法名, ...)` 一类的东西。
+#
+# 唯一稳定可用的方式是**在 Lua 侧求值**：
+#   lua.do_string("return __DISPATCH_UPDATE(1.0/60)")
+#
+# 所以本文件所有跨语言调用都走 `_lua_eval()`，且 Lua 侧只暴露一个
+# `__DISPATCH` 全局分发表（见 boot_godot.lua 的 M.dispatch 与末尾的注册）。
+
+const LUA_BOOT := "res://boot_godot.lua"
+const LUA_TESTS := "res://run_tests.lua"
+
+var lua: LuaState
+var _frame := 0
+var _started := false
+var _boot_ok := false
+
+# --- 输入缓存（Godot 的输入是"推"，而 EngineAPI.input 有"拉"的部分）---
+var _mouse_pos := Vector2.ZERO
+var _mouse_down := {}
+var _touches := {}
+
+func _ready() -> void:
+	var argv := OS.get_cmdline_user_args()
+	var want_tests := false
+	var test_module := ""
+	if argv.has("--test"):
+		want_tests = true
+		var i := argv.find("--test")
+		if i + 1 < argv.size() and not argv[i + 1].begins_with("--"):
+			test_module = argv[i + 1]
+
+	print("[host] _ready  viewport=%s  renderer=%s  tests=%s" % [
+		get_viewport_rect().size,
+		RenderingServer.get_current_rendering_method(),
+		str(want_tests)])
+
+	lua = LuaState.new()
+	lua.open_libraries()
+
+	# ---- 注入给 Lua 的 GODOT 能力表 ----
+	# LuaTable 没有 .new()（实测），只能在 Lua 侧求值出一张空表再塞字段
+	var G: LuaTable = lua.do_string("return {}")
+	G["host_node"] = self
+	G["screen_w"] = int(get_viewport_rect().size.x)
+	G["screen_h"] = int(get_viewport_rect().size.y)
+	G["renderer"] = RenderingServer.get_current_rendering_method()
+	G["run_tests"] = want_tests
+	G["test_module"] = test_module
+	lua.globals["GODOT"] = G
+
+	# Lua 的 print → Godot 的 print（Android 上会进 logcat）
+	lua.do_string("""
+		_raw_print = print
+		function print(...)
+			local n = select("#", ...)
+			local parts = {}
+			for i = 1, n do parts[i] = tostring((select(i, ...))) end
+			_raw_print("[lua] " .. table.concat(parts, " "))
+		end
+	""")
+
+	# 统一的跨语言入口：Lua 侧 dispatch 表
+	lua.do_string("""
+		-- **必须给非 nil 初值**：`_HOST_ARG = nil` 在 Lua 里等于删除该全局，
+		-- 之后写它又会 panic（"read write to undeclared variable"）。
+		-- 无参数时用 false 而不是 nil 占位。
+		_HOST_ARG = false
+		__DISPATCH = {}
+		function __DISPATCH_CALL(what, arg)
+			local f = __DISPATCH[what]
+			if f == nil then return "__NO_DISPATCH__" end
+			return f(arg)
+		end
+	""")
+
+	if want_tests:
+		_run_tests()
+		return
+
+	_run_game()
+
+# ---------------------------------------------------------------------------
+# 跨语言调用：唯一入口
+# ---------------------------------------------------------------------------
+
+# 在 Lua 侧求值（见文件头说明：LuaFunction 无法从 GDScript 直接 call）
+func _lua_eval(expr: String):
+	var r = lua.do_string(expr)
+	if r is LuaError:
+		push_error("[host] Lua error in %s: %s" % [expr, str(r)])
+		return r
+	return r
+
+# 调 Lua 侧 __DISPATCH[what](arg)
+func _lua_call(what: String, arg):
+	var r = _lua_eval("return __DISPATCH_CALL(\"%s\", _HOST_ARG)" % what)
+	# 哨兵：Lua 侧没注册这个命令
+	if typeof(r) == TYPE_STRING and r == "__NO_DISPATCH__" and not _boot_ok:
+		return null
+	return r
+
+# 带任意单参数的调用（先把参数塞进 Lua 全局 _HOST_ARG）
+func _lua_call_with(what: String, arg) -> Variant:
+	# null 会变成 Lua 的"删除全局"→ 下一次读取 panic，所以用 false 占位
+	lua.globals["_HOST_ARG"] = false if arg == null else arg
+	return _lua_call(what, arg)
+
+func _run_tests() -> void:
+	# 先补 package.path（run_tests.lua 自己也会补，但这里要先修好才 require 得动）
+	lua.do_string("package.path = 'res://?.lua;res://?/init.lua;' .. package.path")
+
+	var res = lua.do_file(LUA_TESTS)
+	if res is LuaError:
+		push_error("[host] cannot load test runner: " + str(res))
+		print("[host] test runner load FAILED: ", res)
+		get_tree().quit(1)
+		return
+	if typeof(res) != TYPE_OBJECT:
+		push_error("[host] run_tests.lua must return a table, got " + str(typeof(res)))
+		get_tree().quit(1)
+		return
+
+	# 把返回的表挂成全局 __RT，再在 Lua 侧求值调用 ——
+	# 原因见文件头：LuaFunction 无法从 GDScript 直接 call
+	lua.globals["__RT"] = res
+	var r = _lua_eval("return __RT.maybeRun()")
+	print("[host] tests done: ", r)
+	get_tree().quit(0)
+
+func _run_game() -> void:
+	var res = lua.do_file(LUA_BOOT)
+	if res is LuaError:
+		push_error("[host] Lua boot failed: " + str(res))
+		print("[host] Lua boot FAILED: ", res)
+		return
+	if typeof(res) != TYPE_OBJECT:
+		push_error("[host] boot_godot.lua must return a table")
+		print("[host] returned ", typeof(res), ": ", res)
+		return
+
+	# boot_godot.lua 末尾把 M.dispatch 注册到 __DISPATCH 表（Lua 侧完成）
+	_boot_ok = true
+	print("[host] boot_godot.lua loaded")
+	var ok = _lua_call_with("install", null)
+	print("[host] Boot.install -> ", ok)
+	_started = ok == true
+
+func _process(delta: float) -> void:
+	if not _started:
+		return
+	_frame += 1
+	_lua_call_with("update", delta)
+	queue_redraw()
+
+func _draw() -> void:
+	if not _started:
+		return
+	# 契约 render.beginFrame/endFrame 的语义（Godot 里在 _draw 外调 draw_*
+	# 会静默无效，不报错也不画）
+	_lua_call_with("draw", null)
+
+func _unhandled_input(event: InputEvent) -> void:
+	# 缓存鼠标状态（EngineAPI.input 有"拉"的语义）
+	if event is InputEventMouseMotion:
+		_mouse_pos = event.position
+	elif event is InputEventMouseButton:
+		_mouse_pos = event.position
+		_mouse_down[event.button_index] = event.pressed
+	elif event is InputEventScreenTouch:
+		if event.pressed:
+			_touches[event.index] = event.position
+		else:
+			_touches.erase(event.index)
+
+	if not _started:
+		return
+	_lua_call_with("input", event)
+
+# ---- 供 Lua 读的"拉"式输入状态（engine-godot 的 input.mousePosition 用）----
+func get_mouse_position_cached() -> Vector2:
+	return _mouse_pos
+
+func is_mouse_button_down(button: int) -> bool:
+	return _mouse_down.get(button, false) == true
+
+func get_touch_points() -> Array:
+	var out := []
+	for k in _touches:
+		out.append({"id": k, "x": _touches[k].x, "y": _touches[k].y})
+	return out

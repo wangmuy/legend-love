@@ -135,6 +135,20 @@ function InputManager:init()
     actionQueue = {}
     actionHead = 1
     actionTail = 1
+
+    -- 按键重复也要回到默认关（REQ：默认不重复）
+    --
+    -- **为什么补这一行**：`keyRepeatEnabled` 是模块级 local，`init()` 却不重置它。
+    -- 于是「某个套件开了 repeat（EventBridge:init 会开）→ 后面的套件 init() 还想
+    -- 看到默认 false」就必然失败 —— 实测在 Godot 的 Lua 5.4 里稳定复现
+    -- （`Key repeat should be disabled by default: expected false, got true`），
+    -- 纯 Lua 5.1 下因模块表缓存差异偶发不显形。
+    --
+    -- 语义上没有副作用：真正需要重复的调用方（EventBridge:init）本来就是在
+    -- init() **之后**显式 `setKeyRepeat(true)`，所以重置不会把它关掉。
+    keyRepeatEnabled = false
+    keyRepeatDelay = 0.3
+    keyRepeatInterval = 0.1
 end
 
 -- 添加事件到队列

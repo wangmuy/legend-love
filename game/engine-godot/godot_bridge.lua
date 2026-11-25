@@ -1,0 +1,404 @@
+-- godot_bridge.lua
+-- Godot 原子能力层 —— engine_godot 的**唯一** Godot 依赖点
+--
+-- 分层：
+--
+--   engine-godot/engine_godot.lua    ← 97 个契约（纯 Lua，对照 engine-love2d 移植）
+--         │ 只调本文件
+--         ▼
+--   engine-godot/godot_bridge.lua    ← 本文件：把 Lua 值 ⇄ Godot API 互相翻译
+--         │ 调 GODOT.host_node 等
+--         ▼
+--   host.gd                          ← 真正的 Godot 节点 / _draw / _process
+--
+-- **为什么要有这一层**（不是过度设计）：
+--   ① Godot 的 Lua 绑定有一批反直觉约定，集中在这里只需记一次：
+--      · 静态方法/构造函数要用 `:` 不是 `.`（`Image:create()`、`FileAccess:open()`）
+--      · `PackedByteArray` 用 `set(i,v)` / `get(i)`，索引 **0 起**，不能用 `b[i]`
+--      · 绘制只能在 `_draw()` 调用栈内，外面调**不报错也不画**
+--   ② 契约实现可以逐行对照 engine-love2d 写，不用每行都想「Godot 怎么调」
+--   ③ 将来 Godot 4→5 时只改本文件
+--
+-- 实测依据（2026-11-25，Godot 4.7.2 + lua-gdextension 0.8.2，桌面 + Android arm64）：
+--   OK|Image:create|():<Image#...>          ← 必须用冒号
+--   FAIL|Image.new (dot)|received nil for 'self' argument
+--   OK|Image:create_from_data|(0, 0)
+--   OK|ImageTexture:create_from_image|():<ImageTexture#...>
+--   OK|FontFile:new|():<FontFile#...>
+--   OK|font get_string_size|74.0x28.0
+--   FAIL|PackedByteArray from lua string|Could not set value for key '0'
+--   （所以必须用 b:set(0, v) 而不是 b[0] = v）
+
+-- **GODOT 表必须惰性获取，不能在顶层 assert**
+--
+-- 实测（Godot 4.7.2 编辑器首次扫描项目）：
+--   ERROR: [string "res://engine-godot/godot_bridge.lua"]:32:
+--          godot_bridge requires the GODOT table injected by host.gd
+--
+-- 原因：Godot 会把项目里所有 *.lua 注册成 LuaScript 资源并在**编辑器扫描阶段**
+-- 就 load 一遍 —— 那时还没有 host.gd，也就没有 GODOT 表。
+-- 顶层 assert 会让整个项目扫描失败（连编辑器都进不去）。
+--
+-- 所以顶层只定义函数，真正取 G 推迟到调用时（那时 host.gd 一定已经跑了）。
+local function G()
+    local g = rawget(_G, "GODOT")
+    if g == nil then
+        error("godot_bridge: GODOT table missing (must run under host.gd)", 3)
+    end
+    return g
+end
+
+-- 这三个字段是**纯 Lua 表**，可以顶层建（不碰 Godot API）
+local KEYMAP = {}
+local KEYMAP_REVERSE = {}
+
+local B = {}
+
+-- ---------------------------------------------------------------------------
+-- 宿主节点与屏幕
+-- ---------------------------------------------------------------------------
+
+--- 宿主 Node2D（绘制、输入、场景树都挂它上面）
+function B.node()
+    return G().host_node
+end
+
+--- 逻辑像素宽（契约 render.getWidth）
+function B.width()
+    return G().screen_w
+end
+
+--- 逻辑像素高（契约 render.getHeight）
+function B.height()
+    return G().screen_h
+end
+
+--- 取一个 Godot 全局（类 / 单例 / 常量 / 函数）
+--
+-- **为什么不能用 rawget(_G, name)**：Godot 的全局类与常量是通过 `_G` 的
+-- metatable 的 `__index` **函数**提供的，不在 `_G` 本表里。实测（Godot 4.7.2）：
+--
+--     return tostring(rawget(_G,'Image'))    -->  nil          ← 错
+--     return tostring(Image)                 -->  Image        ← 对
+--     return tostring(rawget(_G,'KEY_UP'))   -->  nil          ← 错
+--     return tostring(KEY_UP)                -->  4194320      ← 对
+--     getmetatable(_G).__index               -->  function
+--
+-- 所以只能让 Lua **求值**这个名字（求值会触发 metatable）。用 `load()` 拼一句
+-- `return <name>` 是最稳的：既触发 __index，又不会因为名字不存在而抛错
+-- （load 本身失败或 pcall 捕获都会返回 nil）。
+--
+-- **注意**：`EngineAPI` / `CC` / `GODOT` 这些是 framework 用 rawset 写进
+-- `_G` 真表的，rawget 能用；本函数对它们同样有效（load 求值先查真表）。
+--
+-- @param name string 全局名，如 "Image" / "KEY_UP" / "DisplayServer"
+-- @return any 值；不存在时 nil
+function B.global(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    -- 先查真表（快路径，且覆盖 framework 自己 rawset 的东西）
+    local direct = rawget(_G, name)
+    if direct ~= nil then return direct end
+    -- 再求值（触发 metatable __index → Godot 注册的类/常量）
+    local chunk = load("return " .. name)
+    if not chunk then return nil end
+    local ok, v = pcall(chunk)
+    if ok then return v end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- 字节 ⇄ PackedByteArray
+--
+-- **这是最容易踩坑的转换**：Lua 字符串是 1 起 byte 索引，Godot 的
+-- PackedByteArray 是 0 起且只能用方法访问。实测 b[0]=v 会报
+-- "Could not set value for key '0' with an object of type ..."。
+-- ---------------------------------------------------------------------------
+
+--- Lua string → PackedByteArray
+-- @param s string
+-- @return PackedByteArray
+function B.toPBA(s)
+    local n = #s
+    local b = PackedByteArray()
+    b:resize(n)
+    for i = 1, n do
+        b:set(i - 1, s:byte(i))
+    end
+    return b
+end
+
+--- PackedByteArray → Lua string
+-- @param b PackedByteArray
+-- @return string
+function B.fromPBA(b)
+    local n = b:size()
+    local out = {}
+    for i = 0, n - 1 do
+        out[i + 1] = string.char(b:get(i))
+    end
+    return table.concat(out)
+end
+
+-- ---------------------------------------------------------------------------
+-- 颜色
+--
+-- 契约允许两种形态（见 engine_api 的 render.fillRect 注释）：
+--   number = 打包 RGB int（C_WHITE = RGB(236,236,236)），既有调用方全用这种
+--   table  = {r=,g=,b=} 0-1 浮点
+-- 引擎实现必须两种都能处理。
+-- ---------------------------------------------------------------------------
+
+--- 契约颜色 → Godot Color
+-- @param c number|table
+-- @param alpha number|nil 0-255
+-- @return Color
+function B.color(c, alpha)
+    local a = 1.0
+    if alpha ~= nil then a = alpha / 255 end
+
+    if type(c) == "number" then
+        local r = math.floor(c / 65536) % 256
+        local g = math.floor(c / 256) % 256
+        local bl = c % 256
+        return Color(r / 255, g / 255, bl / 255, a)
+    elseif type(c) == "table" then
+        return Color(c.r or 0, c.g or 0, c.b or 0, a)
+    end
+    return Color(1, 1, 1, a)
+end
+
+--- 契约颜色的 RGB 分量（0-255），供需要整数运算的调用方用
+-- @return number r, g, b
+function B.colorRGB255(c)
+    if type(c) == "number" then
+        return math.floor(c / 65536) % 256, math.floor(c / 256) % 256, c % 256
+    elseif type(c) == "table" then
+        return math.floor((c.r or 0) * 255), math.floor((c.g or 0) * 255), math.floor((c.b or 0) * 255)
+    end
+    return 255, 255, 255
+end
+
+-- ---------------------------------------------------------------------------
+-- 贴图（contract: sprite.createFromRGBA / createFromEncoded）
+--
+-- 句柄用**纯 Lua table** 而不是 Godot 对象：
+--   契约要求句柄能被子引擎查询（sprite.getMeta），而 Lua table 可以直接
+--   携带 w/h/xoff/yoff + 底层 ImageTexture，无需额外注册表。
+-- ---------------------------------------------------------------------------
+
+--- 从 RGBA 字节创建纹理
+-- @param w, h number
+-- @param rgbaBytes string 长度 = w*h*4
+-- @return table|nil handle { w, h, tex }
+function B.textureFromRGBA(w, h, rgbaBytes)
+    if type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then return nil end
+    if type(rgbaBytes) ~= "string" or #rgbaBytes < w * h * 4 then return nil end
+
+    local img = Image:create_from_data(w, h, false, Image.FORMAT_RGBA8, B.toPBA(rgbaBytes))
+    if img == nil or img:is_empty() then return nil end
+    local tex = ImageTexture:create_from_image(img)
+    if tex == nil then return nil end
+    return { w = w, h = h, tex = tex }
+end
+
+--- 从编码图片字节创建纹理（PNG/JPG/WebP，Godot 负责解码）
+-- @param bytes string
+-- @param formatHint string|nil
+-- @return table|nil handle
+function B.textureFromEncoded(bytes, formatHint)
+    if type(bytes) ~= "string" or #bytes == 0 then return nil end
+
+    local pba = B.toPBA(bytes)
+    local img = Image:new()
+    local hint = (formatHint or ""):lower()
+    local err = -1
+
+    if hint == "png" then
+        err = img:load_png_from_buffer(pba)
+    elseif hint == "jpg" or hint == "jpeg" then
+        err = img:load_jpg_from_buffer(pba)
+    elseif hint == "webp" then
+        err = img:load_webp_from_buffer(pba)
+    end
+
+    -- hint 缺失或解码失败 → 依次嗅探三种格式
+    if err ~= 0 or img:is_empty() then
+        img = Image:new()
+        if img:load_png_from_buffer(pba) ~= 0 then
+            img = Image:new()
+            if img:load_jpg_from_buffer(pba) ~= 0 then
+                img = Image:new()
+                if img:load_webp_from_buffer(pba) ~= 0 then
+                    return nil
+                end
+            end
+        end
+    end
+
+    if img:is_empty() then return nil end
+    local sz = img:get_size()
+    local tex = ImageTexture:create_from_image(img)
+    if tex == nil then return nil end
+    return { w = math.floor(sz.x + 0.5), h = math.floor(sz.y + 0.5), tex = tex }
+end
+
+--- 用 PNG 文件路径直接创建纹理（drawPictureFile 的缓存源）
+-- @param path string
+-- @return table|nil handle
+function B.textureFromFile(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local img = Image:new()
+    if img:load(path) ~= 0 then return nil end
+    local sz = img:get_size()
+    local tex = ImageTexture:create_from_image(img)
+    if tex == nil then return nil end
+    return { w = math.floor(sz.x + 0.5), h = math.floor(sz.y + 0.5), tex = tex }
+end
+
+-- ---------------------------------------------------------------------------
+-- 字体（contract: font.get / font.measureText）
+-- ---------------------------------------------------------------------------
+
+local fontCache = {}
+
+--- 取字体对象
+-- @param fontName string|nil（nil = Godot 默认字体）
+-- @param size number
+-- @return FontFile|Font
+function B.font(fontName, size)
+    size = size or 20
+    local key = tostring(fontName or "@default") .. "|" .. tostring(size)
+    local cached = fontCache[key]
+    if cached then return cached end
+
+    local f
+    if fontName == nil or fontName == "" then
+        f = ThemeDB.fallback_font
+    else
+        local ff = FontFile:new()
+        local err = ff:load_dynamic_font(fontName)
+        if err ~= 0 then
+            -- 字体文件不存在 → 退回默认字体（**不报错**：
+            -- 契约要求「取不到就降级」，调用方不该因为字体缺失而崩）
+            f = ThemeDB.fallback_font
+        else
+            f = ff
+        end
+    end
+    fontCache[key] = f
+    return f
+end
+
+--- 清字体缓存（MOD 切换 / 字体设置变更时）
+function B.clearFontCache()
+    fontCache = {}
+end
+
+--- 测量文本尺寸
+-- @param str string
+-- @param size number
+-- @param fontName string|nil
+-- @return number w, number h
+function B.measureText(str, size, fontName)
+    local f = B.font(fontName, size)
+    local sz = f:get_string_size(tostring(str or ""), HORIZONTAL_ALIGNMENT_LEFT, -1, size or 20)
+    return sz.x, sz.y
+end
+
+-- ---------------------------------------------------------------------------
+-- 键码：Godot → SDL2
+--
+-- 契约要求 input.getKey 返回 **SDL2 keycode**（见 engine_api 的 ADR-2b 表）。
+-- Godot 的 KEY_* 值是另一套（KEY_UP=4194320，SDL=1073741906），必须查表。
+--
+-- 只映射**游戏实际用到**的键（见 framework/input_bindings.lua 的 baseKeyMap）：
+--   方向键 / 空格 / 回车 / ESC / 字母 y/n / 数字 1-3 / F1-F12 / 退格 / Tab
+-- ---------------------------------------------------------------------------
+
+-- 键码表必须**首次使用时**才建：
+--   Godot 常量（KEY_UP 等）只在运行时存在。编辑器扫描阶段它们是 nil，
+--   若在顶层 map() 会建出一张全 nil 的空表并永久缓存。
+local keymapBuilt = false
+
+local function ensureKeymap()
+    if keymapBuilt then return end
+    keymapBuilt = true
+
+    -- **不能用 rawget(_G, 名)**：Godot 的全局类与常量是通过 `_G` 的
+    -- metatable `__index` 函数提供的，不在 `_G` 本表里。实测：
+    --
+    --     return tostring(rawget(_G,'Image'))   -->  nil
+    --     return tostring(Image)                -->  Image
+    --     return tostring(rawget(_G,'KEY_UP'))  -->  nil
+    --     return tostring(KEY_UP)               -->  4194320
+    --
+    -- 所以这里用 load() 求值（能触发 metatable），并 pcall 兜住不存在的情况。
+    local function probeGlobal(name)
+        local chunk = load("return " .. name)
+        if not chunk then return nil end
+        local ok, v = pcall(chunk)
+        if ok then return v end
+        return nil
+    end
+
+    local function map(godotName, sdlCode)
+        local gk = probeGlobal(godotName)
+        if gk ~= nil then
+            KEYMAP[gk] = sdlCode
+            KEYMAP_REVERSE[sdlCode] = godotName
+        end
+    end
+
+    -- 方向键（SDL: 0x4000_0000 + 82..85）
+    map("KEY_UP",    1073741906)
+    map("KEY_DOWN",  1073741905)
+    map("KEY_LEFT",  1073741904)
+    map("KEY_RIGHT", 1073741903)
+
+    -- 控制键
+    map("KEY_SPACE",  32)
+    map("KEY_ENTER",  13)
+    map("KEY_KP_ENTER", 13)
+    map("KEY_ESCAPE", 27)
+    map("KEY_BACKSPACE", 8)
+    map("KEY_TAB", 9)
+
+    -- 数字（ASCII）
+    map("KEY_0", 48) map("KEY_1", 49) map("KEY_2", 50) map("KEY_3", 51) map("KEY_4", 52)
+    map("KEY_5", 53) map("KEY_6", 54) map("KEY_7", 55) map("KEY_8", 56) map("KEY_9", 57)
+
+    -- 字母（ASCII 小写）
+    map("KEY_A", 97)  map("KEY_B", 98)  map("KEY_C", 99)  map("KEY_D", 100)
+    map("KEY_E", 101) map("KEY_F", 102) map("KEY_G", 103) map("KEY_H", 104)
+    map("KEY_I", 105) map("KEY_J", 106) map("KEY_K", 107) map("KEY_L", 108)
+    map("KEY_M", 109) map("KEY_N", 110) map("KEY_O", 111) map("KEY_P", 112)
+    map("KEY_Q", 113) map("KEY_R", 114) map("KEY_S", 115) map("KEY_T", 116)
+    map("KEY_U", 117) map("KEY_V", 118) map("KEY_W", 119) map("KEY_X", 120)
+    map("KEY_Y", 121) map("KEY_Z", 122)
+
+    -- F1-F12（SDL: 0x4000_002A .. 0x4000_0035）
+    for i = 1, 12 do
+        map("KEY_F" .. i, 1073741882 + i)
+    end
+end
+
+B.KEYMAP = KEYMAP
+B.KEYMAP_REVERSE = KEYMAP_REVERSE
+
+--- Godot keycode → SDL2 keycode
+-- @param gk number Godot 的 event.keycode
+-- @return number|nil SDL keycode；无对应时返回 nil
+function B.godotKeyToSDL(gk)
+    ensureKeymap()
+    return KEYMAP[gk]
+end
+
+--- SDL2 keycode → Godot keycode（反向，供 is_key_pressed 用）
+-- @param sdl number
+-- @return number|nil
+function B.sdlToGodotKey(sdl)
+    ensureKeymap()
+    return KEYMAP_REVERSE[sdl]
+end
+
+return B
