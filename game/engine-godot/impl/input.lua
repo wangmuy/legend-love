@@ -389,6 +389,13 @@ local function build(Bridge, shared)
         if not (x and y) then return false end
 
         shared.touches[i] = { id = i, x = x, y = y }
+
+        -- **同时记到「本帧新增」表**（见 getTouches 的说明）。
+        -- 真机上一次快速点击是「按下 + 抬起」同一帧到达：
+        -- 按下写 touches，抬起立刻删掉 → 下次 update 读 getTouches() 时是空的
+        -- → 虚拟手柄永远收不到这次点击（实测：hitTest 能命中，但 emit 不触发）。
+        shared.touchFresh = shared.touchFresh or {}
+        shared.touchFresh[i] = { id = i, x = x, y = y }
         return true
     end
 
@@ -754,19 +761,42 @@ local function build(Bridge, shared)
     -- @return table { {id=, x=, y=}, ... }
     function M.getTouches()
         local out = {}
+        local seen = {}
         local ids = {}
-        for idx in pairs(shared.touches) do
-            ids[#ids + 1] = idx
-        end
-        table.sort(ids)
 
-        for _, idx in ipairs(ids) do
-            local t = shared.touches[idx]
+        -- **合并两个来源**：
+        --   ① shared.touches   —— 当前还按着的点（持续状态）
+        --   ② shared.touchFresh —— 自上次 getTouches 以来**新按下过**的点
+        --
+        -- 为什么需要 ②：真机上一次快速点击是「按下 + 抬起」在**同一帧**到达。
+        -- 若只看 ①，抬起时已被删掉，调用方（虚拟手柄）下次轮询看到的是空表，
+        -- 这次点击就凭空消失了 —— 实测表现为「按钮画出来了、hitTest 也能命中，
+        -- 但点了没反应」。
+        --
+        -- 语义上 ② 属于「事件」通道（读过即清），而 ① 是「状态」通道，
+        -- 与 input.getKey 的队列语义一致（一次点击只被消费一次）。
+        for idx, t in pairs(shared.touchFresh or {}) do
             if type(t) == "table"
                 and type(t.x) == "number" and type(t.y) == "number" then
                 out[#out + 1] = { id = t.id or idx, x = t.x, y = t.y }
+                seen[idx] = true
             end
         end
+        -- 事件通道读过即清（下一帧不再重复上报）
+        shared.touchFresh = {}
+
+        for idx, t in pairs(shared.touches) do
+            if not seen[idx] and type(t) == "table"
+                and type(t.x) == "number" and type(t.y) == "number" then
+                ids[#ids + 1] = idx
+            end
+        end
+        table.sort(ids)
+        for _, idx in ipairs(ids) do
+            local t = shared.touches[idx]
+            out[#out + 1] = { id = t.id or idx, x = t.x, y = t.y }
+        end
+
         return out
     end
 
