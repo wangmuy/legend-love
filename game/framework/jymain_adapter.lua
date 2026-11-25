@@ -134,8 +134,37 @@ function JYMainAdapter.initCoroutine()
             -- 鼠标消费入口（REQ-MS2-1 / REQ-MS2-2）
             JYMainAdapter.installMouseHandling()
 
+            -- **虚拟手柄必须显式 init + 推初值**（android 移植时发现漏了）
+            --
+            -- `VirtualPad.init()` 之前**从未被调用**：enabled 恒为 false，
+            -- 于是 `pollVirtualPad()` 第一行 `isEnabled()` 就 return false，
+            -- 整条触摸链路静默不生效 —— Android 上表现为「点了屏幕完全没反应」。
+            -- 4380 条单测没抓到，因为测试自己在用例里手动 init + setEnabled。
+            --
+            -- 顺序要求：必须在 `Settings.load()` **之后**推初值，
+            -- 否则拿到的是 define 的默认值而不是用户存档里的值。
+            pcall(function()
+                local VP = require("framework.virtual_pad")
+                if not VP then return end
+                VP.init()
+                -- 注册 onChange：设置菜单里切换开关能立刻生效（不用重启）
+                if Settings.onChange and VP.SETTINGS_KEY then
+                    Settings.onChange(VP.SETTINGS_KEY, function(value)
+                        VP.setEnabled(value == true)
+                    end)
+                end
+            end)
+
             Settings.setStore(SettingsStore, SettingsStore.FILENAME)
             Settings.load()
+
+            -- 推虚拟手柄初值（load 之后，确保读的是 user/mod 层的值）
+            pcall(function()
+                local VP = require("framework.virtual_pad")
+                if VP and VP.SETTINGS_KEY then
+                    VP.setEnabled(Settings.get(VP.SETTINGS_KEY) == true)
+                end
+            end)
         end)
         if not okSet then
             EngineAPI.debug.log("Settings 初始化失败（不影响启动）")
