@@ -93,7 +93,12 @@ local GODOT_GLOBALS = {
     "Input", "InputEventKey", "InputEventMouseButton", "InputEventMouseMotion",
     "InputEventScreenTouch",
     -- 系统 / 时间
-    "Time", "OS", "Engine", "DisplayServer", "Window", "ProjectSettings",
+    --
+    -- **"Time" 必须排除**（实测：Lua 侧一旦持有它，进程退出必段错误 exit 139）。
+    -- 逐个全局二分确认 Time 是唯一一个退缩崩溃的；根因是 Time 是 autoload
+    -- 单例，Lua 的 sol2 引用比它活得久。时间改由宿主注入 Callable
+    -- （GODOT.ticks_msec / GODOT.datetime_dict），见 godot_bridge.lua 的「时间」段。
+    "OS", "Engine", "DisplayServer", "Window", "ProjectSettings",
     -- 音频
     "AudioStreamWAV", "AudioStreamOggVorbis", "AudioStreamPlayer", "AudioServer",
     -- 容器

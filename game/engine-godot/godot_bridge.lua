@@ -107,6 +107,58 @@ function B.global(name)
 end
 
 -- ---------------------------------------------------------------------------
+-- 时间（**不能从 Lua 直接摸 `Time` 单例**）
+--
+-- 实测（Godot 4.7.2 + lua-gdextension 0.8.2）：只要 Lua 侧持有 `Time` 单例的
+-- 引用（哪怕只是 `local t = Time; t:get_ticks_msec()` 读过一次），**进程退出时
+-- 必然段错误**：
+--
+--     install + 调一次 EngineAPI.time.getTime()  →  exit 139
+--     install + 从不调时间                        →  exit 139（别的原因）
+--     只建 LuaState + 每帧 do_string              →  exit 0
+--
+-- 逐个全局变量二分：Time 是**唯一**会在退出时崩的（Image / Color / Rect2 /
+-- Input / Engine / OS / DisplayServer / ResourceLoader / FileAccess … 全部 exit 0）。
+--
+-- 根因是 `Time` 是 autoload 单例，Lua 的 sol2 引用比它活得久 —— 扩展的缺陷。
+--
+-- **规避方式**：让宿主（GDScript）调 `Time`，只把 **number / 字典** 递给 Lua。
+-- 宿主在 `_ready` 里注入两个 Callable：
+--     GODOT.ticks_msec     -> number   （Time.get_ticks_msec()）
+--     GODOT.datetime_dict  -> table    （Time.get_datetime_dict_from_system()）
+-- Lua 侧经这两个函数拿值，**永不保存 Time 本身**。
+--
+-- 拿不到 Callable 时（离线单测 / 极简宿主）返回 nil，调用方退到 os.clock。
+-- ---------------------------------------------------------------------------
+
+--- 进程启动至今的毫秒数（单调）
+-- @return number|nil
+function B.ticksMsec()
+    local g = G()
+    local f = g and g.ticks_msec
+    if f == nil then return nil end
+    local ok, v = pcall(function() return f:call() end)
+    if ok and type(v) == "number" then return v end
+    -- Lua 侧 Callable 也支持直接调用写法（部分绑定版本）
+    local ok2, v2 = pcall(f)
+    if ok2 and type(v2) == "number" then return v2 end
+    return nil
+end
+
+--- 系统本地时间的字典（{year=,month=,day=,hour=,minute=,second=}）
+-- @return table|nil
+function B.datetimeDict()
+    local g = G()
+    local f = g and g.datetime_dict
+    if f == nil then return nil end
+    local ok, v = pcall(function() return f:call() end)
+    if ok and type(v) == "table" then return v end
+    local ok2, v2 = pcall(f)
+    if ok2 and type(v2) == "table" then return v2 end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
 -- 字节 ⇄ PackedByteArray
 --
 -- **这是最容易踩坑的转换**：Lua 字符串是 1 起 byte 索引，Godot 的

@@ -79,6 +79,17 @@ func _ready() -> void:
 	G["screen_w"] = int(get_viewport_rect().size.x)
 	G["screen_h"] = int(get_viewport_rect().size.y)
 	G["renderer"] = RenderingServer.get_current_rendering_method()
+
+	# ---- 时间：**只给 Callable，绝不把 Time 单例交给 Lua** ----
+	#
+	# 实测：Lua 侧只要持有 `Time` 单例的引用（读过一次 get_ticks_msec），
+	# 进程退出时必然段错误（exit 139）。逐全局二分确认 Time 是唯一一个。
+	# 根因是 Time 是 autoload 单例，Lua 的 sol2 引用比它活得久。
+	#
+	# 解法：让 GDScript 调 Time，只把 number / 字典递给 Lua。
+	G["ticks_msec"] = func(): return Time.get_ticks_msec()
+	G["datetime_dict"] = func(): return Time.get_datetime_dict_from_system()
+
 	G["run_tests"] = want_tests
 	G["test_module"] = test_module
 	lua.globals["GODOT"] = G
@@ -239,7 +250,12 @@ func _input(event: InputEvent) -> void:
 # 拿不到完美解也不强求（这是第三方 bug，强行 free() 反而挂住进程）。
 # 已上报条件：lua-gdextension 0.8.2 issue。
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE:
+	# **只在「用户关窗口」时清理，不要挂在 PREDELETE 上**
+	#
+	# PREDELETE 发生在场景拆解阶段，那一刻调进 Lua（`do_string`）会让进程
+	# **挂死而不是退出**（实测：verify 脚本的 `--quick` 模式从 exit 0 变成超时）。
+	# WM_CLOSE_REQUEST 是「真的要关了」的明确信号，安全得多。
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_releaseLua()
 
 var _released := false
@@ -249,9 +265,14 @@ func _releaseLua() -> void:
 		return
 	_released = true
 	# ① 让 Lua 侧丢掉对宿主节点的引用（否则 GDScript 对象被 Lua 的 GC 卡住）
-	pcall(func(): lua.do_string("GODOT = nil __DISPATCH = nil _HOST_ARG = false"))
+	#
+	# **GDScript 没有 pcall** —— 我第一版误用了它，导致 host.gd 整个文件
+	# parse error、压根没加载（于是「退出码变成 0」是假象：什么都没跑）。
+	# LuaState.do_string 本身不抛异常（错误包在返回的 LuaError 里），
+	# 所以直接调用即可。
+	lua.do_string("GODOT = nil __DISPATCH = nil _HOST_ARG = false")
 	# ② 让 GDScript 侧丢掉对 Lua 表的引用
-	pcall(func(): lua.globals["GODOT"] = null)
+	lua.globals["GODOT"] = null
 	print("[host] lua released")
 
 # ---- 供 Lua 读的"拉"式输入状态（engine-godot 的 input.mousePosition 用）----

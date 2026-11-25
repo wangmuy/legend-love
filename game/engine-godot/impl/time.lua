@@ -117,16 +117,12 @@ local function build(Bridge, shared)
     --- 取 Godot 的进程启动毫秒数；绑定缺失时退回 os.clock
     -- @return number
     local function monotonicMs()
-        local t = Bridge.global("Time")
-        if t then
-            -- **静态/单例方法必须用 `:`**：实测 `Image.create_from_data(...)`
-            -- 这种点调用会报 "received nil for 'self' argument"。
-            local ok, ms = pcall(function()
-                return t:get_ticks_msec()
-            end)
-            if ok and type(ms) == "number" then
-                return ms
-            end
+        -- **不能碰 `Time` 单例**：Lua 持有它会导致进程退出必段错误
+        -- （见 godot_bridge.lua 的「时间」段落，含二分实测）。
+        -- 宿主把 `Time.get_ticks_msec()` 包成 Callable 注入，Lua 只拿 number。
+        if type(Bridge.ticksMsec) == "function" then
+            local ms = Bridge.ticksMsec()
+            if type(ms) == "number" then return ms end
         end
 
         -- 离线单测 / 无 Time 绑定的极简宿主：os.clock 也是单调的（进程 CPU 时间），
@@ -256,12 +252,10 @@ local function build(Bridge, shared)
         -- ② os 库被裁剪（移动端精简构建）时走 Godot 的 Time 单例。
         --    这是「引擎能力」，比拿单调毫秒硬算 Y-M-D 正确得多
         --    （后者会得到 1970-01-01 这种假日期）。
-        local t = Bridge.global("Time")
-        if t then
-            local ok, d = pcall(function()
-                return t:get_datetime_dict_from_system()
-            end)
-            if ok and type(d) == "table" then
+        -- 同样不碰 `Time` 单例（理由见 monotonicMs）
+        if type(Bridge.datetimeDict) == "function" then
+            local d = Bridge.datetimeDict()
+            if type(d) == "table" then
                 local s = formatFromDict(d, fmt)
                 if s ~= "" then
                     return s
