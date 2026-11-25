@@ -846,30 +846,10 @@ function JYMainAdapter.pollVirtualPad()
         if okTime and type(t) == "number" then now = t end
     end)
 
-    local fired = VirtualPad.update(touches, sw, sh, now, function(action, touchId, x, y)
+    local fired = VirtualPad.update(touches, sw, sh, now, function(action, touchId)
         InputManager.enqueueAction({
             action = action, source = "touch", index = touchId,
         })
-        -- **同时做一次「按坐标的菜单命中」**（与鼠标点击同一条路径）。
-        --
-        -- 为什么光靠动作队列不够：菜单的 `handleInput` 只吃
-        -- `getActionKeyOnly()`（source=="key"），而触摸产出的是 source=="touch"
-        -- —— 这是**故意的**（ADR-3：鼠标/触摸注入的动作不该被当成玩家敲键盘，
-        -- 否则河洛客栈悬停会冒出店小二对话）。
-        --
-        -- 但虚拟手柄的 A/B/方向键语义上就是「按键」，得让它能操作菜单。
-        -- 鼠标的做法是「直接调 menu:handleMouseClick(x, y)」，这里照抄：
-        -- 触摸点带坐标，命中菜单项就等价于点它。
-        if x and y then
-            pcall(function()
-                local MSM = require("framework.menu_state_machine")
-                local msm = MSM.getInstance()
-                if msm.activeMenu and msm.activeMenu.state ~= "executing"
-                    and msm.activeMenu.animationState == "open" then
-                    msm:handleMouseClick(x, y)
-                end
-            end)
-        end
     end)
 
     -- **绘制不在这里**（这里由 EventBridge:update 调，不在绘制回调内）。

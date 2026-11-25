@@ -237,11 +237,7 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 if hit and not hit.pressed then
                     hit.pressed = true
                     hit.touchId = t.id
-                    -- 第三个参数给**触摸点本身**的坐标：
-                    -- 调用方（jymain_adapter）需要用它做「按坐标的菜单命中」。
-                    -- 传触摸点而不是按钮中心，是因为玩家可能点在按钮边缘，
-                    -- 那一下在语义上就是"点了屏幕上这个位置"。
-                    emit(hit.action, t.id, t.x, t.y)
+                    emit(hit.action, t.id)
                     fired = fired + 1
                 elseif hit and hit.pressed and hit.touchId == nil then
                     hit.touchId = t.id
