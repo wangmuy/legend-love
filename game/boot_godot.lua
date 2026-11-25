@@ -268,6 +268,7 @@ end
 -- 所以这里把 M.dispatch 挂到那张表上，arg 是 host 通过 _HOST_ARG 传进来的。
 local DISP = rawget(_G, "__DISPATCH")
 if type(DISP) == "table" then
+    DISP["prep"]    = function() ensureEngine() return true end
     DISP["install"] = function() return M.install() end
     DISP["update"]  = function(arg) return M.update(arg or 0) end
     DISP["draw"]    = function() return M.draw() end

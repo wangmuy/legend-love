@@ -87,7 +87,10 @@ local function build(Bridge, shared)
     -- @param typeName string "Vector2" | "Rect2"
     -- @return userdata|table|nil
     local function construct(typeName, ...)
-        local T = rawget(_G, typeName)
+        -- **用 Bridge.global 取，不用 rawget**：
+        -- Godot 的全局类挂在 `_G` 的 metatable 上，rawget 一律返回 nil
+        -- （godot_bridge.lua 的 B.global 注释记了实测）。
+        local T = Bridge.global(typeName)
         if T == nil then return nil end
 
         local function attempt(fn, ...)
@@ -96,6 +99,21 @@ local function build(Bridge, shared)
             return nil
         end
 
+        -- **判据是「有没有 __call」，不是「是不是 table/function」**
+        --
+        -- 实测（Godot 4.7.2）：`Rect2` / `Color` 都是 **userdata**：
+        --     type(Rect2)                → "userdata"
+        --     getmetatable(Rect2).__call → function
+        --     Rect2(1,2,3,4)             → Rect2(P1, S3)
+        --
+        -- 只判 table/function 会让它们一路落到 `return nil`，于是所有
+        -- fillRect / rectOutline / text 都失败且**不报错**——
+        -- 整屏纯黑，这是移植期最难定位的一个坑。
+        local mt = getmetatable(T)
+        if mt ~= nil and type(mt.__call) == "function" then
+            local v = attempt(T, ...)
+            if v ~= nil then return v end
+        end
         if type(T) == "function" then
             return attempt(T, ...)
         end
@@ -106,11 +124,6 @@ local function build(Bridge, shared)
                 -- 绑定把 new 注册成「方法」时，第一个参数得是 T 自己
                 v = attempt(T.new, T, ...)
                 if v ~= nil then return v end
-            end
-            -- getmetatable 可能返回受保护的类型名（字符串）而不是表，先判类型再取键
-            local mt = getmetatable(T)
-            if type(mt) == "table" and type(mt.__call) == "function" then
-                return attempt(T, ...)
             end
         end
         return nil

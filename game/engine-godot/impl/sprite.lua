@@ -110,6 +110,21 @@ local function build(Bridge, shared)
             return nil
         end
 
+        -- **实测（Godot 4.7.2 + lua-gdextension 0.8.2）：`Rect2` 是 userdata**
+        --       type(Rect2)              → "userdata"     ← 既不是 function 也不是 table
+        --       getmetatable(Rect2).__call → function
+        --       Rect2(1,2,3,4)           → Rect2(P1,S3)
+        --
+        -- 第一版只判了 function / table，于是 userdata 一路落到 `return nil`，
+        -- 而 drawTexture 拿 nil 就 `return false` —— **一切贴图和文字都画不出来，
+        -- 表现为纯黑屏，且没有任何报错**（这是整次移植里最贵的坑）。
+        --
+        -- 所以判据改成「有没有 __call」：userdata / table / function 三种形态统一处理。
+        local mt = getmetatable(T)
+        if mt ~= nil and type(mt.__call) == "function" then
+            local r = attempt(T, x, y, w, h)
+            if r ~= nil then return r end
+        end
         if type(T) == "function" then
             return attempt(T, x, y, w, h)
         end
@@ -120,10 +135,6 @@ local function build(Bridge, shared)
                 -- 绑定把 new 注册成「方法」时，第一个参数得是 T 自己
                 r = attempt(T.new, T, x, y, w, h)
                 if r ~= nil then return r end
-            end
-            local mt = getmetatable(T)
-            if mt ~= nil and type(mt.__call) == "function" then
-                return attempt(T, x, y, w, h)
             end
         end
         return nil
