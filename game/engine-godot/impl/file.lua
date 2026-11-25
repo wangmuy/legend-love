@@ -211,6 +211,31 @@ local function build(Bridge, shared)
             return "user://" .. s
         end
 
+        -- ③b **根目录的运行时状态文件** → user://
+        --
+        -- 这些是游戏运行时写下、下次启动要读回来的状态，**不是**随包发的资源：
+        --   settings.ini     玩家音量/鼠标开关（framework/settings_store.lua FILENAME）
+        --   active_mod.txt   当前激活哪个 MOD（framework/mod_data.lua）
+        --   debug.txt        JY_Error 日志（CONFIG.Debug=1 时）
+        --   error.txt        JY_Error 错误汇总
+        --   perf.txt         性能日志（framework/perf_log.lua）
+        --
+        -- 不特判的后果（实测）：`res://` 在导出包上**只读**，
+        --   · 读：设置永远是默认值 —— 玩家在菜单里调的音量、鼠标开关，
+        --         重启后全部丢失；
+        --   · 写：静默失败（FileAccess 打开写模式返回 nil），日志一条不落。
+        -- 桌面未导出时可写，所以这个 bug 只在导出后/Android 上显形 —— 正是最难发现的形态。
+        local RUNTIME_ROOT_FILES = {
+            ["settings.ini"] = true,
+            ["active_mod.txt"] = true,
+            ["debug.txt"] = true,
+            ["error.txt"] = true,
+            ["perf.txt"] = true,
+        }
+        if RUNTIME_ROOT_FILES[s:lower()] then
+            return "user://" .. s
+        end
+
         -- ④ 其余（基础游戏资源）→ res://
         return "res://" .. s
     end
