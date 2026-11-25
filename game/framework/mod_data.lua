@@ -584,8 +584,12 @@ function ModData.RewriteConstants(CC, CONFIG)
         and #ModData.listDir(modMusicDir, "^game%d+%.mid$") > 0
     then
         CC.MIDIFile = modMusicDir .. stem
-        if ModData.Log then
-            ModData.Log(string.format("[ModData] MIDIFile -> %s{ogg,mid,mp3}", CC.MIDIFile))
+        -- **同上：ModData.Log 全仓从未被赋值**，`if ModData.Log then` 等于静默丢弃。
+        -- 这处是同一类遗留（另一处在 :410 已修），一并改成契约日志。
+        local ea = rawget(_G, "EngineAPI")
+        if ea and ea.debug and type(ea.debug.log) == "function" then
+            pcall(ea.debug.log, string.format("[ModData] MIDIFile -> %s{ogg,mid,mp3}",
+                tostring(CC.MIDIFile)))
         end
     end
 end
