@@ -3,6 +3,62 @@
 开发辅助脚本（不属于游戏运行时，不被 game/ 代码 require）。
 解码逻辑均与 `game/engine-love2d/lib_love.lua` 的对应实现保持一致，调查期一次性脚本已清理。
 
+## Godot 桌面版
+
+### run-godot-desktop.sh — 直接运行（**不编译**）
+
+Godot 是解释执行的，`godot --path game` 就能跑，不产生可执行文件。
+
+```bash
+./tools/run-godot-desktop.sh                  # 有窗口
+./tools/run-godot-desktop.sh --headless       # 无窗口（CI / 只跑逻辑）
+./tools/run-godot-desktop.sh -- --test        # 跑完整框架测试套件
+./tools/run-godot-desktop.sh -- --quit-after 60   # 60 帧后自动退出（冒烟）
+./tools/run-godot-desktop.sh --log            # 输出同时写 build/godot-run.log
+```
+
+`--` 之后的一切原样传给 Godot（所以 `-- --test` 的 `--test` 是**游戏参数**）。
+
+自动找 Godot：`GODOT` 环境变量 → PATH 里的 `godot`/`godot4` →
+`E:\Godot\Godot_v*-stable_mono_win64*.exe`（版本号最高者）。
+首次运行会自动 `--import`（生成 `game/.godot/`，否则贴图加载不出来）。
+
+Windows 上 Godot 有两组二进制：`*_console.exe` 会把 `print()` 同步到终端，
+不带的是纯 GUI。脚本按模式自动挑（headless 必须 console，有窗口默认 GUI）。
+
+### build-godot-desktop.sh — 导出独立可执行文件
+
+**只有发布才需要**（给别人玩 / 不带编辑器）。
+
+```bash
+./tools/build-godot-desktop.sh              # 当前平台，release
+./tools/build-godot-desktop.sh --debug      # debug（带崩溃堆栈）
+./tools/build-godot-desktop.sh --all        # Windows + Linux + macOS
+./tools/build-godot-desktop.sh --no-import  # 复用 .godot 缓存
+```
+
+产物（`build/` 已 gitignore，可随时重建）：
+
+```
+build/godot-desktop/windows/jygame.exe                        105 MB
+build/godot-desktop/windows/jygame.pck                         71 MB
+build/godot-desktop/windows/libluagdextension.windows.*.dll   2.1 MB
+```
+
+**分发时整个平台目录一起拷** —— exe / pck / dll 三者缺一不可。
+
+前置条件（脚本逐条检查，缺了直接报错并说明怎么补）：
+
+1. Godot 4.7.x **mono** 版（`project.godot` 的 features 要求 mono）
+2. export templates 已安装（`%APPDATA%\Godot\export_templates\<版本>\`）
+3. `game/addons/lua-gdextension/` 已安装（203 MB，未入库，见
+   `game/addons_install.md`）
+
+> **踩过的坑**：`export_presets.cfg` 里 **preset 编号必须从 0 连续**。
+> 我先写了个 `[preset.10]`，Godot 只认 `preset.0`，然后报
+> `Invalid export preset name: Desktop-Windows` —— 报错信息完全没提编号跳号，
+> 排查了很久。现在用 `preset.1`（Windows）/ `preset.2`（Linux）并已入库。
+
 ## 通用工具
 
 ### smap_tool.lua — grp 贴图提取与排查（纯 Lua）

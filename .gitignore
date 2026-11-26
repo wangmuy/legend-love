@@ -5,6 +5,9 @@ game/debug.txt
 game/error.txt
 game/perf.txt
 builds/
+# Godot 桌面导出的产物（tools/build-godot-desktop.sh）
+# 单个平台 100+ MB，且完全可由脚本重建，不入库
+build/
 
 # opencode
 opencode.json
