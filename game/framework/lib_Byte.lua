@@ -91,11 +91,26 @@ function LoadToTable16Inner(t, filename, size, seekPos, isLittleEndian)
     local n = #blob
     local j = 1
     if isLittleEndian then
+        -- **热路径优化（实测 6330 ms → 待测）**
+        --
+        -- 主地图/场景/战斗的 16 位表动辄 245 万元素（`allsin.grp` 4.7 MB）。
+        -- 原实现每个元素做：2 次 `blob:byte()` + 1 次函数调用
+        -- （`byte2sshortl`，内含 1 次 error 检查 + 乘加 + 三目）+ 1 次赋值
+        -- ≈ 6 次 Lua 操作 → 1470 万次操作。
+        --
+        -- 改成：
+        --   ① `string.byte(blob, j, j+1)` **一次取两个字节**（多返回值的 C 调用，
+        --      比两次单字节调用省一半调用开销）
+        --   ② 内联 `byte2sshortl` 的算术，去掉函数调用与 `error` 检查
+        --      （`size` 由调用方按 idx 算出来，越界由下面的 `j+1<=n` 兜住）
+        --
+        -- 语义逐位等价：`b1 + b2*256` 后减 65536 的符号扩展与原函数一致。
         for i = 1, size do
             if j + 1 <= n then
-                local b1 = blob:byte(j)
-                local b2 = blob:byte(j + 1)
-                tbl[i] = byte2sshortl(b1, b2)
+                local b1, b2 = string.byte(blob, j, j + 1)
+                local v = b1 + b2 * 256
+                if v > 32767 then v = v - 65536 end
+                tbl[i] = v
                 j = j + 2
             else
                 tbl[i] = 0

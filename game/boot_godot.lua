@@ -103,6 +103,11 @@ local GODOT_GLOBALS = {
     "AudioStreamWAV", "AudioStreamOggVorbis", "AudioStreamPlayer", "AudioServer",
     -- 容器
     "PackedByteArray", "PackedStringArray", "PackedInt32Array",
+    -- 序列化：`Marshalls.raw_to_base64` 是 PackedByteArray → base64 的 C++ 实现。
+    -- **这是二进制跨 VM 传输的唯一可行方案**（见 godot_bridge.lua 的 fromPBA）：
+    -- Godot 的 String 是 NUL 结尾的，`get_string_from_ascii()` 遇 0x00 就截断
+    -- （实测 65,0,66 → 只回 1 字节），所以二进制不能直接当 String 传。
+    "Marshalls",
     -- 全局函数
     "linear_to_db", "db_to_linear", "lerp", "clamp",
     -- 键盘常量（godot_bridge 的键码表要用）

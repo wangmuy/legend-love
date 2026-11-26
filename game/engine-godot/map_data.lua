@@ -206,6 +206,27 @@ local function loadTable16(filename, size, seekPos)
             tostring(filename), tostring(size))
         return {}
     end
+    -- **优先走 Bridge 的一遍过快路径**（big5 大文件专用）
+    --
+    -- `Byte.LoadToTable16` 的链路是「文件 → PBA → Lua string → 再扫一遍解 u16」，
+    -- 对 4.9 MB 的 `allsin.grp` 要多建一个 4.9 MB 中间串、多扫一遍。
+    -- `Bridge.loadU16Table` 把它合成一遍（base64 解出 3 字节就当场组装 u16）。
+    --
+    -- 不可用时（离线单测 / 极简宿主）静默退回旧链路 —— 语义完全一致。
+    local Bridge = nil
+    do
+        local okB, b = pcall(require, "engine-godot.godot_bridge")
+        if okB and type(b) == "table" and type(b.loadU16Table) == "function" then
+            Bridge = b
+        end
+    end
+    if Bridge ~= nil then
+        local okFast, fast = pcall(Bridge.loadU16Table, filename, n, seekPos or 0)
+        if okFast and type(fast) == "table" then
+            return fast
+        end
+    end
+
     local B = Byte()
     if not B or type(B.LoadToTable16) ~= "function" then
         logf("map_data: Byte.LoadToTable16 不可用，%s 以全 0 载入", tostring(filename))

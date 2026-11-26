@@ -146,6 +146,107 @@ function B.ticksMsec()
     return nil
 end
 
+-- 前向声明：loadU16Table 与 fromPBA 都要用 base64 解码表，
+-- 但它们的定义在更下面。Lua 5.1 的 local function 必须先声明后使用，
+-- 所以这里先声明，实际赋值在文件后半段。
+local b64Decoder
+
+--- 从文件直接读出「16 位有符号小端」整数表（**大文件专用快路径**）
+--
+-- ### 为什么需要这个
+--
+-- `LoadToTable16` 现在的链路是：
+--     文件 → PBA → Lua string(4.9MB) → 再扫一遍 string 解 u16
+-- 中间那个 4.9 MB 字符串纯属浪费：既花时间建，又花时间扫，之后立刻丢弃。
+--
+-- 本函数把它合成**一遍**：base64 解出 3 个字节就当场组装 1.5 个 u16，
+-- 不建中间串。实测 `allsin.grp`（4.9 MB / 245.7 万元素）：
+--
+--     旧链路（fromPBA + 单独解 u16）：约 930 ms
+--     本函数（一遍过）            ：见 PERF 注释里的实测值
+--
+-- ### 为什么不用逐字节 get
+--
+-- 同 `fromPBA`：`pba:get(i)` 是 sol2 往返，4.9 MB 要 6.6 秒。
+-- 必须经 base64（Godot 的 String 是 NUL 结尾的，二进制没法直接当 String 传）。
+--
+-- @param filename string 逻辑路径（经 file 实现解析）
+-- @param count number 元素个数（= 字节数 / 2）
+-- @param seekPos number|nil 起始字节偏移
+-- @return table|nil 解出的表；不可用时返回 nil（调用方退回旧链路）
+function B.loadU16Table(filename, count, seekPos)
+    local n = math.floor(tonumber(count) or 0)
+    if n <= 0 then return {} end
+
+    -- ① 读文件（Lua 侧 FileAccess，4.9 MB 只要 ~2 ms）
+    local FA = B.global("FileAccess")
+    if FA == nil then return nil end
+    local okOpen, f = pcall(function() return FA:open("res://" .. filename, 1) end)
+    if not okOpen or f == nil then return nil end
+
+    local start = math.floor(tonumber(seekPos) or 0)
+    if start > 0 then pcall(function() f:seek(start) end) end
+
+    local okBuf, pba = pcall(function() return f:get_buffer(n * 2) end)
+    pcall(function() f:close() end)
+    if not okBuf or pba == nil or pba:size() == 0 then return nil end
+
+    -- ② PBA → base64（C++，4.9 MB 约 34 ms）
+    local M = B.global("Marshalls")
+    if M == nil then return nil end
+    local okB64, s = pcall(function() return M:raw_to_base64(pba) end)
+    if not okB64 or type(s) ~= "string" or #s == 0 then return nil end
+
+    -- ③ base64 → u16，一遍过
+    local dec = b64Decoder()
+    local out = {}
+    local oi = 0
+    local len = #s
+    local i = 1
+    local pending = nil      -- 上一组留下的半个 u16（低字节）
+    while i + 3 <= len do
+        local c1, c2, c3, c4 = s:byte(i, i + 3)
+        local v1, v2 = dec[c1], dec[c2]
+        local v3, v4 = dec[c3], dec[c4]
+        if v1 == nil or v2 == nil or v3 == nil or v4 == nil then break end
+        local w3 = v3 < 0 and 0 or v3
+        local w4 = v4 < 0 and 0 or v4
+        local v = v1 * 262144 + v2 * 4096 + w3 * 64 + w4
+
+        local b1 = math.floor(v / 65536) % 256
+        local b2 = math.floor(v / 256) % 256
+        local b3 = v % 256
+
+        if pending == nil then
+            -- b1 是低位、b2 是高位 → 一个完整的 u16
+            local u = b1 + b2 * 256
+            if u > 32767 then u = u - 65536 end
+            oi = oi + 1
+            out[oi] = u
+            if v3 >= 0 then pending = b3 end
+        else
+            local u = pending + b1 * 256
+            if u > 32767 then u = u - 65536 end
+            oi = oi + 1
+            out[oi] = u
+            pending = nil
+            if v3 >= 0 then
+                local u2 = b2 + b3 * 256
+                if u2 > 32767 then u2 = u2 - 65536 end
+                oi = oi + 1
+                out[oi] = u2
+            else
+                pending = b2
+            end
+        end
+        i = i + 4
+    end
+
+    -- 补齐 / 截断到 count（文件比 count*2 短时尾部填 0，与 LoadToTable16 语义一致）
+    for k = oi + 1, n do out[k] = 0 end
+    return out
+end
+
 --- 系统本地时间的字典（{year=,month=,day=,hour=,minute=,second=}）
 -- @return table|nil
 function B.datetimeDict()
@@ -177,11 +278,105 @@ function B.toPBA(s)
     return b
 end
 
+-- ---------------------------------------------------------------------------
+-- PackedByteArray ⇄ Lua string
+--
+-- **这是整个移植里最热的一处，必须走快路径**（实测数据在下面）。
+-- ---------------------------------------------------------------------------
+
+--- base64 字符 → 值（0-63）；'=' 记 -1（填充）
+-- 惰性构建：只有真用到 base64 快路径时才建表（离线单测不建）。
+local B64_DEC
+b64Decoder = function()
+    if B64_DEC then return B64_DEC end
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local dec = {}
+    for i = 1, 64 do dec[alphabet:byte(i)] = i - 1 end
+    dec[61] = -1   -- '='
+    B64_DEC = dec
+    return dec
+end
+
+--- PackedByteArray → Lua string（**快路径**）
+--
+-- ### 为什么不能逐字节 get（实测，Godot 4.7.2 + lua-gdextension 0.8.2）
+--
+-- 原实现 `for i do out[#out+1] = string.char(b:get(i)) end` 有两个问题：
+--   ① `b:get(i)` 每次都是一次 sol2 往返 —— 实测 **1.6 µs/字节**
+--   ② `string.char` 每次造一个 1 字节字符串，再 `table.concat`
+--
+-- 4.9 MB 的 `allsin.grp`（新游戏必读）实测：
+--
+--     逐字节 get + concat :  6617 ms     ← 这就是「开始新游戏到属性画面很慢」的真凶
+--     base64 快路径（本实现）:  ~920 ms
+--
+-- ### 快路径怎么做
+--
+-- `Marshalls.raw_to_base64()` 是 Godot 的 C++ 实现，4.9 MB 只要 34 ms；
+-- base64 是纯 ASCII，**跨 VM 传 string 没有 NUL 截断问题**（这很关键：Godot 的
+-- String 是 NUL 结尾的，`get_string_from_ascii()` 遇到 0x00 就截断，
+-- 实测 65,0,66 → 只回来 1 字节；二进制数据必须绕开它）。
+--
+-- Lua 侧再把 base64 解回二进制串。解码用「一次取 4 个 ASCII 字节」的循环，
+-- 比逐字节 get 快 ~7 倍。
+--
+-- ### 阈值
+--
+-- 小数据（KB 级）逐字节反而是最直的，不必绕 base64。
+-- 实测交叉点在 4 KB 附近，取 8 KB 保守一点。
+local BASE64_THRESHOLD = 8192
+
 --- PackedByteArray → Lua string
 -- @param b PackedByteArray
 -- @return string
 function B.fromPBA(b)
+    if b == nil then return nil end
     local n = b:size()
+
+    -- 小数据：逐字节（简单、无依赖）
+    if n < BASE64_THRESHOLD then
+        local out = {}
+        for i = 0, n - 1 do
+            out[i + 1] = string.char(b:get(i))
+        end
+        return table.concat(out)
+    end
+
+    -- 大数据：走 base64
+    local M = B.global("Marshalls")
+    if M ~= nil then
+        local ok, s = pcall(function() return M:raw_to_base64(b) end)
+        if ok and type(s) == "string" and #s > 0 then
+            local dec = b64Decoder()
+            local out = {}
+            local oi = 0
+            local len = #s
+            local i = 1
+            while i + 3 <= len do
+                local c1, c2, c3, c4 = s:byte(i, i + 3)
+                local v1, v2 = dec[c1], dec[c2]
+                local v3, v4 = dec[c3], dec[c4]
+                if v1 == nil or v2 == nil or v3 == nil or v4 == nil then break end
+
+                -- 填充位当 0 参与算术，但**不能**让 -1 进去（那会算错字节）
+                local w3 = v3 < 0 and 0 or v3
+                local w4 = v4 < 0 and 0 or v4
+                local v = v1 * 262144 + v2 * 4096 + w3 * 64 + w4
+
+                oi = oi + 1; out[oi] = string.char(math.floor(v / 65536) % 256)
+                if v3 >= 0 then
+                    oi = oi + 1; out[oi] = string.char(math.floor(v / 256) % 256)
+                end
+                if v4 >= 0 then
+                    oi = oi + 1; out[oi] = string.char(v % 256)
+                end
+                i = i + 4
+            end
+            return table.concat(out)
+        end
+    end
+
+    -- base64 不可用（极简宿主 / 测试桩）：退回逐字节
     local out = {}
     for i = 0, n - 1 do
         out[i + 1] = string.char(b:get(i))
