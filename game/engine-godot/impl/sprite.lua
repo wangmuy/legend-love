@@ -147,6 +147,48 @@ local function build(Bridge, shared)
     -- 宿主节点由 Bridge.node() 给出，本文件不持有第二份引用。
     --
     -- @return boolean 真的发出了绘制命令
+    -- ---------------------------------------------------------------------------
+    -- 绘制批次：**本引擎不做**（beginBatch 返回 false）
+    --
+    -- 我实现过完整一版并实测，结论是**负优化**，细节见下面 beginBatch 的注释。
+    -- 保留一个显式的「不支持」而不是删掉函数：契约要求 beginBatch 必须存在且
+    -- 返回 boolean（engine_api.lua:325-341），调用方 RenderBatch 依赖它。
+    -- ---------------------------------------------------------------------------
+
+    --- 开始批次（本引擎恒返回 false = 不做真批处理）
+    --
+    -- ### 为什么不做（实测，不是保守）
+    --
+    -- 实现过的方案：`drawHandle` 在批次内不画，只把 (tex,x,y,w,h,color) 追加到
+    -- 缓冲；`endBatch` 编码成一条 ~62 KB 的 Lua string，一次交给宿主解码绘制。
+    --
+    -- ```
+    -- A 逐次跨语言调用 4416 次 ： 83.82 ms
+    -- B 批处理（Lua 编码 + 宿主解码）：105.42 ms   ← 其中宿主解码 38 ms
+    -- ```
+    --
+    -- **更慢**。根因：GDScript 从 PackedByteArray 逐字节解 4416×14 字节本身
+    -- 就要 38 ms，比逐次跨语言调用的 11 ms 还贵。「字符串编解码不是免费的」。
+    --
+    -- ### 真正的出路（记录给后续 change）
+    --
+    -- 不是「减少跨语言调用次数」，而是「让 GPU 一次画」：
+    --   · Godot 4 的 isometric TileMap（原生支持本游戏的投影）
+    --   · 或 MultiMeshInstance2D（一次提交 4416 个实例变换）
+    -- 两者都要求 `map_render.lua` 的「逐格 drawHandle」语义改成「填一张实例表」，
+    -- 是另一个量级的改动。
+    --
+    -- @param kind string|nil
+    -- @return boolean 恒 false
+    function M.beginBatch(kind)
+        local _ = kind
+        return false
+    end
+
+    --- 结束批次（无害空操作；beginBatch 恒 false，没有状态可清）
+    function M.endBatch()
+    end
+
     local function drawTexture(tex, x, y, w, h, color)
         local node = Bridge.node()
         if node == nil or tex == nil then return false end

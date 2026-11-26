@@ -639,7 +639,14 @@ local function build(Bridge, shared)
     -- @param kind string|nil "tile" | "text" | "shape"（不做批处理时无意义）
     -- @return boolean 恒为 false
     function M.beginBatch(kind)
-        local _ = kind
+        -- 转发给 sprite 模块的批次（地图/贴图全走 drawHandle）。
+        -- **为什么批次住在 sprite 而不是这里**：缓冲要记的是纹理 + 目标矩形，
+        -- 那是 sprite 的职责；render 只有文字/矩形，它们不进这个缓冲。
+        local EA = rawget(_G, "EngineAPI")
+        local sp = EA and EA.sprite
+        if sp and type(sp.beginBatch) == "function" then
+            return sp.beginBatch(kind)
+        end
         return false
     end
 
@@ -649,7 +656,11 @@ local function build(Bridge, shared)
     -- 可以被安全调用，且不改变任何状态。调用方的 RenderBatch.wrap 用 pcall
     -- 保证成对调用；本引擎没有批次状态可清，所以空实现就是正确实现。
     function M.endBatch()
-        -- 无批处理状态可清，故意留空
+        local EA = rawget(_G, "EngineAPI")
+        local sp = EA and EA.sprite
+        if sp and type(sp.endBatch) == "function" then
+            sp.endBatch()
+        end
     end
 
     -- ---------------------------------------------------------------------------

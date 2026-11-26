@@ -132,29 +132,27 @@ end
 -- ---------------------------------------------------------------------------
 
 --- 进程启动至今的毫秒数（单调）
+--
+-- **不经宿主注入的 Callable**：实测把 GDScript lambda 放进 LuaTable 会让
+-- `Boot.install` 段错误（见 host.gd 的「时间」段）。这里直接瞬时取单例、
+-- 调一次、**立刻丢弃引用**，不长期持有。
+--
 -- @return number|nil
 function B.ticksMsec()
-    local g = G()
-    local f = g and g.ticks_msec
-    if f == nil then return nil end
-    local ok, v = pcall(function() return f:call() end)
+    local t = B.global("Time")
+    if t == nil then return nil end
+    local ok, v = pcall(function() return t:get_ticks_msec() end)
     if ok and type(v) == "number" then return v end
-    -- Lua 侧 Callable 也支持直接调用写法（部分绑定版本）
-    local ok2, v2 = pcall(f)
-    if ok2 and type(v2) == "number" then return v2 end
     return nil
 end
 
 --- 系统本地时间的字典（{year=,month=,day=,hour=,minute=,second=}）
 -- @return table|nil
 function B.datetimeDict()
-    local g = G()
-    local f = g and g.datetime_dict
-    if f == nil then return nil end
-    local ok, v = pcall(function() return f:call() end)
+    local t = B.global("Time")
+    if t == nil then return nil end
+    local ok, v = pcall(function() return t:get_datetime_dict_from_system() end)
     if ok and type(v) == "table" then return v end
-    local ok2, v2 = pcall(f)
-    if ok2 and type(v2) == "table" then return v2 end
     return nil
 end
 
@@ -376,6 +374,7 @@ function B.textureFromFile(path)
     if tex == nil then return nil end
     return { w = math.floor(sz.x + 0.5), h = math.floor(sz.y + 0.5), tex = tex }
 end
+
 
 -- ---------------------------------------------------------------------------
 -- 字体（contract: font.get / font.measureText）

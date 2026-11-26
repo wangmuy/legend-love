@@ -316,14 +316,49 @@ end
 -- @param flags number|nil（0x1 忽略锚点 / 0x2 alpha / 0x4 全黑 / 0x8 全白）
 -- @param alpha number|nil
 -- @return boolean 是否真的画了
+--- 取 EngineAPI.sprite（**热路径专用，缓存失效前不重复 rawget**）
+--
+-- 主地图每帧调用 4416 次 `SpriteAtlas.draw`，原来每次都：
+--   rawget(_G,"EngineAPI")  → 判 .sprite → 判 .drawHandle → 再取一次
+-- 共 3 次表查找。而 EngineAPI 在 Boot.install 之后**不会换表**
+-- （换引擎 = 换 LuaState = 整个 VM 重来），所以可以安全缓存。
+--
+-- 缓存失效手段：`SpriteAtlas.resetApiCache()`（测试里 mock EngineAPI 时调）。
+local cachedApi = nil
+function SpriteAtlas.resetApiCache()
+    cachedApi = nil
+end
+
+local function getApi()
+    -- **必须每次都核对 `_G.EngineAPI` 还是不是缓存的那个表**
+    --
+    -- 只做一次 `rawget` + 一次指针比较（比原来 3 次表查找便宜得多），
+    -- 但能正确处理「测试里 mock 掉了 EngineAPI」与「宿主换了引擎实例」。
+    -- 第一版只判 `cachedApi ~= nil`，导致鼠标悬停测试的 mock 被旧缓存挡掉
+    -- （`drawHandleTinted 被调用` 失败）—— 这正是必须核对的原因。
+    local EA = rawget(_G, "EngineAPI")
+    if EA == cachedApi and EA ~= nil then return EA end
+
+    -- 判据是「有 sprite 表」，**不是「有 drawHandle」**：
+    -- 测试可能只 mock drawHandleTinted（例如 test_mouse_hover 的悬停描边），
+    -- 要求 drawHandle 存在会把合法 mock 挡掉。具体某个方法缺不缺，
+    -- 由各调用点自己判（draw 判 drawHandle、drawTinted 判 drawHandleTinted）。
+    if EA and EA.sprite then
+        cachedApi = EA
+        return EA
+    end
+    cachedApi = nil
+    return nil
+end
+
 function SpriteAtlas.draw(atlasId, frameId, x, y, flags, alpha)
     local handle = SpriteAtlas.getHandle(atlasId, frameId)
     if not handle then return false end
-    local EngineAPI = rawget(_G, "EngineAPI")
-    if not EngineAPI or not EngineAPI.sprite then return false end
-    if not EngineAPI.sprite.drawHandle then return false end
-    local ok, _ = pcall(EngineAPI.sprite.drawHandle, handle, x, y, flags, alpha)
-    return ok
+    local EA = getApi()
+    if not EA then return false end
+    -- **不再套 pcall**：drawHandle 内部自己 pcall，这里是纯转发。
+    -- 每帧 4416 次 pcall 的闭包开销 ~1.5 µs × 4416 ≈ 6.6 ms/帧（白扔的）。
+    return EA.sprite.drawHandle(handle, x, y, flags, alpha) ~= false
 end
 
 --- 绘制一帧（染色版）
@@ -331,8 +366,8 @@ end
 function SpriteAtlas.drawTinted(atlasId, frameId, x, y, color, alpha)
     local handle = SpriteAtlas.getHandle(atlasId, frameId)
     if not handle then return false end
-    local EngineAPI = rawget(_G, "EngineAPI")
-    if not EngineAPI or not EngineAPI.sprite then return false end
+    local EngineAPI = getApi()
+    if not EngineAPI then return false end
     if not EngineAPI.sprite.drawHandleTinted then return false end
     local ok, _ = pcall(EngineAPI.sprite.drawHandleTinted, handle, x, y, color, alpha)
     return ok

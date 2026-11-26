@@ -80,15 +80,21 @@ func _ready() -> void:
 	G["screen_h"] = int(get_viewport_rect().size.y)
 	G["renderer"] = RenderingServer.get_current_rendering_method()
 
-	# ---- 时间：**只给 Callable，绝不把 Time 单例交给 Lua** ----
+	# ---- 时间：**不往 GODOT 表里塞任何时间对象** ----
 	#
-	# 实测：Lua 侧只要持有 `Time` 单例的引用（读过一次 get_ticks_msec），
-	# 进程退出时必然段错误（exit 139）。逐全局二分确认 Time 是唯一一个。
-	# 根因是 Time 是 autoload 单例，Lua 的 sol2 引用比它活得久。
+	# 两条实测（都在这台机器上跑出来的，别凭直觉改回去）：
 	#
-	# 解法：让 GDScript 调 Time，只把 number / 字典递给 Lua。
-	G["ticks_msec"] = func(): return Time.get_ticks_msec()
-	G["datetime_dict"] = func(): return Time.get_datetime_dict_from_system()
+	#   ① `G["ticks_msec"] = func(): return Time.get_ticks_msec()`  ← **不行**
+	#      把 GDScript 的 lambda Callable 放进 LuaTable，`Boot.install` 立刻
+	#      段错误（signal 11，崩在 libluagdextension.dll 内部）。
+	#      换成 `= null` 或换成 Time 单例本身都正常 —— 所以问题在
+	#      「Lua 调 GDScript Callable」这条路径，与 Time 无关。
+	#
+	#   ② `G["time_singleton"] = Time`  ← 能让 install 通过，
+	#      但等于让 Lua 长期持有 autoload 单例的引用，没必要。
+	#
+	# 所以：**什么都不注入**。Lua 侧的 `Bridge.ticksMsec()` 自己经
+	# `B.global("Time")`（内部 `load("return Time")`）瞬时取用，不长期持有。
 
 	G["run_tests"] = want_tests
 	G["test_module"] = test_module
@@ -209,6 +215,7 @@ func _draw() -> void:
 	# 契约 render.beginFrame/endFrame 的语义（Godot 里在 _draw 外调 draw_*
 	# 会静默无效，不报错也不画）
 	_lua_call_with("draw", null)
+
 
 # **用 `_input` 而不是 `_unhandled_input`**：
 #   `_unhandled_input` 只在「没人处理」时才到达。触摸事件在带 GUI/Control 的

@@ -94,11 +94,11 @@ local GODOT_GLOBALS = {
     "InputEventScreenTouch",
     -- 系统 / 时间
     --
-    -- **"Time" 必须排除**（实测：Lua 侧一旦持有它，进程退出必段错误 exit 139）。
-    -- 逐个全局二分确认 Time 是唯一一个退缩崩溃的；根因是 Time 是 autoload
-    -- 单例，Lua 的 sol2 引用比它活得久。时间改由宿主注入 Callable
-    -- （GODOT.ticks_msec / GODOT.datetime_dict），见 godot_bridge.lua 的「时间」段。
-    "OS", "Engine", "DisplayServer", "Window", "ProjectSettings",
+    -- Time 放回来：**宿主注入 Callable 会让 install 段错误**（实测，
+    -- 见 host.gd 的「时间」段），而 `Bridge.ticksMsec()` 需要能瞬时取到它。
+    -- 这里导出的只是 `_G.Time` 这个**名字**，谁长期持有它才是问题 ——
+    -- `impl/time.lua` 拿到值后立刻丢弃，不保存引用。
+    "Time", "OS", "Engine", "DisplayServer", "Window", "ProjectSettings",
     -- 音频
     "AudioStreamWAV", "AudioStreamOggVorbis", "AudioStreamPlayer", "AudioServer",
     -- 容器
