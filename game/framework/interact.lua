@@ -48,6 +48,89 @@ function Interact.directionOf(dx, dy)
     return DIRECT_OF[dx .. "," .. dy]
 end
 
+-- ---------------------------------------------------------------------------
+-- 「这个 D* 记录真的能被触发吗」——与 EventExecute 的分派逻辑**逐条对齐**
+-- ---------------------------------------------------------------------------
+
+--- newevent 脚本是否存在（`script/newevent/scene_<scene>_event_<d>.lua`）
+--
+-- 为什么必须查这一层：`script/jymodify.lua:236 newCallEvent` 的判据是
+-- `eventnum >= 0`，然后就 `ScriptLoader.load(CONFIG.NewEventPath ..
+-- "scene_%d_event_%d.lua")`。**没有文件时它不做存在性检查**，直接走
+-- 「加载失败 → JY_Error」这条路。对玩家来说那等于「什么都没发生 + 报错」，
+-- 不能算「可交互」。
+--
+-- @return boolean
+local function newEventScriptExists(sceneId, d)
+    local CONFIG = rawget(_G, "CONFIG")
+    local EngineAPI = rawget(_G, "EngineAPI")
+    local path = CONFIG and CONFIG.NewEventPath
+    if type(path) ~= "string" then return false end
+    if not (EngineAPI and EngineAPI.file and EngineAPI.file.exists) then
+        -- 引擎没有 exists 契约（MUD/Web 可能没有）→ 无法确认，按「没有」处理。
+        -- 保守方向是「不亮青色」而不是「亮了却点不动」。
+        return false
+    end
+    local name = string.format("%sscene_%d_event_%d.lua", path, sceneId, d)
+    local ok, exists = pcall(EngineAPI.file.exists, name)
+    return ok and exists == true
+end
+
+--- 该 D* 记录能否被玩家行为触发（空格 / 用物品）
+--
+-- # 为什么需要这一层（verify_report.md 问题 #3）
+--
+-- `Interact.probe` 原来只判「这一格有 D 记录」，于是把
+-- `GetD(70, 11, 2) = -1`（空格事件 = 无）的 NPC 也判成可交互：
+-- 鼠标悬停亮青色、走过去按空格什么都不发生 —— 看起来像「NPC 坏了」。
+--
+-- # 判据从哪来（不是我自己编的）
+--
+-- 键盘空格路径：`GAME_SMAP.update` 取 `GetS(...,3)` → `EventExecuteSync(d, 1)`；
+-- `EventExecutor.oldEventExecuteCoroutine` 再把 `GetD(scene, d, 2)` 当事件号，
+-- **`eventnum > 0` 才真的执行**（`framework/event_executor.lua:64`）。
+-- 用物品是同一条路，只是看 `GetD(d, 3)`（`item_async.UseThing_Type0Async`）。
+--
+-- 唯一分叉：`script/jymodify.lua` 给场景 1（河洛客栈）注册了
+-- `SceneNewEventFunction[1] = newSceneEvent_1`，它对 **D* > 18** 的记录改走
+-- `newCallEvent`，判据放宽成 `eventnum >= 0` **并且要加载 newevent 脚本**。
+-- 所以这一层必须区分「旧表」与「新式」两条路，否则会把
+-- 「D19 有 newevent 脚本」误判成不可交互、把「D20 没脚本」误判成可交互。
+--
+-- 路过事件（D4 / flag=3）**不算**：走过触发的前提是「人能站上去」，
+-- 而本模块只处理「站不上去的格子」（能站上去的格子走位就触发了）。
+--
+-- @param sceneId number
+-- @param d number D* 编号
+-- @return boolean
+function Interact.eventTriggerable(sceneId, d)
+    if type(sceneId) ~= "number" or sceneId < 0 then return false end
+    if type(d) ~= "number" or d < 0 then return false end
+
+    local function getD(i)
+        local ok, v = pcall(function() return GetD(sceneId, d, i) end)
+        if not ok or type(v) ~= "number" then return -1 end
+        return v
+    end
+
+    local spaceEvent = getD(2)      -- flag=1（空格）
+    local itemEvent  = getD(3)      -- flag=2（用物品）
+
+    -- 新式分派：只有注册了 SceneNewEventFunction 的场景、且 D* > 18
+    local JY = rawget(_G, "JY")
+    local newFn = JY and JY.SceneNewEventFunction
+    local useNewPath = (newFn ~= nil and newFn[sceneId] ~= nil and d > 18)
+
+    if useNewPath then
+        -- newCallEvent 的判据是 `>= 0`（0 也算有事件），但还要脚本存在
+        if spaceEvent < 0 and itemEvent < 0 then return false end
+        return newEventScriptExists(sceneId, d)
+    end
+
+    -- 旧表：`eventnum > 0` 才执行（0 / -1 都不执行）
+    return spaceEvent > 0 or itemEvent > 0
+end
+
 --- 判定某格是否是「可交互但不可站立」的目标
 --
 -- @param mapKind string "MMAP" | "SMAP"
@@ -75,21 +158,23 @@ function Interact.probe(mapKind, x, y)
         return nil, nil
     end
 
-    -- **只判断「有没有事件」，不判断「能不能通行」**
+    -- **先过「有没有事件」，再过「这个事件能不能被触发」**
     --
-    -- 这一条我最初写错过（用户实测：箱子打不开、软体娃娃不对话）。
-    -- 当时的错误逻辑是：
-    --     if GetD(JY.SubScene, d, 0) ~= 0 then return nil end
-    -- 认为「不可通行 = 纯障碍」。
+    -- 第一条曾写错（用户实测：箱子打不开、软体娃娃不对话）：
+    -- 当时的错误逻辑是 `if GetD(JY.SubScene, d, 0) ~= 0 then return nil end`，
+    -- 认为「不可通行 = 纯障碍」。事实恰好相反：GetD(d,0) ~= 0 正是
+    -- 「这个事件是实体（NPC/箱子/招牌）」—— 站不上去，所以才需要站旁边交互。
+    -- 纯装饰性障碍才没有事件层数据。**这一条保持不变**。
     --
-    -- 事实恰好相反：GetD(d,0) ~= 0 正是「这个事件是实体（NPC/箱子/招牌）」，
-    -- 所以站不上去 —— 也正是它需要用「站旁边交互」的原因。
-    -- 纯装饰性障碍才没有事件层数据。
-    --
-    -- 判据就是键盘 SPACE 分支的判据，一个字都不多：
-    --     local d_num = GetS(JY.SubScene, targetX, targetY, 3)
-    --     if d_num >= 0 then EventExecuteSync(d_num, 1) end
-    -- 键盘不在 D 数据上做任何过滤，鼠标也不该做。
+    -- 第二条是本轮补的（verify_report.md 问题 #3）：
+    -- 原来只判「有 D 记录」，于是 `GetD(70,11,2) = -1`（空格事件为无）的
+    -- NPC 也会亮青色、走过去按空格没反应。判据改为
+    -- `Interact.eventTriggerable`，它逐条镜像 `EventExecute` 的真实分派
+    -- （旧表 `> 0` / scene 1 的 D*>18 走 newCallEvent 且要脚本存在）。
+    if not Interact.eventTriggerable(JY.SubScene, d) then
+        return nil, nil
+    end
+
     return "event", d
 end
 

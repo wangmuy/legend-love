@@ -202,6 +202,65 @@ func _run_game() -> void:
 	#  结果是 install 明明失败了却看不到原因，只看到一条解释器报错）。
 	_started = (typeof(ok) == TYPE_BOOL and ok == true) or (typeof(ok) == TYPE_INT and ok != 0)
 
+	# ---- 批量绘制能力：**必须在 install 之后注入** ----
+	#
+	# 实测：在 `install` **之前**往 GODOT 表里塞 GDScript lambda，`Boot.install`
+	# 会段错误（signal 11，崩在 libluagdextension 内部）；install 之后塞完全正常。
+	# 这是 sol2 的一个时序缺陷，与「塞什么」无关（Time 单例也一样）。
+	#
+	# 主地图每帧 4616 次绘制，逐次跨语言调用 38 ms，批量后 9.3 ms
+	# （数据见 engine-godot/impl/sprite.lua 的 beginBatch 注释）。
+	if _started:
+		var g = lua.globals["GODOT"]
+		if g != null:
+			g["batch_flush"] = _batch_flush
+			print("[host] batch_flush installed")
+
+# ---------------------------------------------------------------------------
+# 批量绘制（Lua 侧攒好一批，这里一次画完）
+# ---------------------------------------------------------------------------
+#
+# 载荷编码（每条 14 字节，小端）：
+#     u16 x, u16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
+#
+# 为什么传 base64 而不是 PackedByteArray：
+#   Lua 侧的二进制串含 0x00，而 Godot 的 String 是 NUL 结尾的 ——
+#   `to_ascii_buffer()` 见 0x00 就截断（实测 65,0,66 → size 1）。
+#   base64 是纯 ASCII，安全；宿主侧 `Marshalls.base64_to_raw()` 是 C++ 实现。
+#
+# 为什么必须由 Lua 在 `_draw()` 调用栈内**同步**调用本函数：
+#   Godot 只允许在 `_draw()` 内画。地图批次结束后紧接着要画 UI 文字，
+#   所以 endBatch 必须当场 flush（见 sprite.lua 的 beginBatch 注释）。
+#
+# @param b64 String base64 载荷
+# @param texArr Array Godot 原生数组（下标 0-based），Lua 侧已转好
+# @return bool 画了 = true
+func _batch_flush(b64: String, texArr: Array) -> bool:
+	if b64.is_empty():
+		return false
+	var bytes: PackedByteArray = Marshalls.base64_to_raw(b64)
+	var total: int = bytes.size()
+	var n: int = total / 14
+	if n <= 0:
+		return false
+
+	var texCount: int = texArr.size()
+	for i in range(n):
+		var o: int = i * 14
+		var x: int = bytes[o] | (bytes[o + 1] << 8)
+		var y: int = bytes[o + 2] | (bytes[o + 3] << 8)
+		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
+		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
+		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
+		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) - 1
+		if slot < 0 or slot >= texCount:
+			continue
+		var tex = texArr[slot]
+		if tex == null:
+			continue
+		draw_texture_rect(tex, Rect2(x, y, w, h), false, col)
+	return true
+
 func _process(delta: float) -> void:
 	if not _started:
 		return

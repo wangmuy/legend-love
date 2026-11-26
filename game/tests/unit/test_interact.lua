@@ -24,6 +24,8 @@ local function installGlobals(opts)
         EventExecuteSync = rawget(_G, "EventExecuteSync"),
         GetMyPic = rawget(_G, "GetMyPic"),
         lib = rawget(_G, "lib"),
+        CONFIG = rawget(_G, "CONFIG"),
+        EngineAPI = rawget(_G, "EngineAPI"),
     }
     rawset(_G, "JY", {
         SubScene = opts.subScene or 1,
@@ -100,8 +102,11 @@ function TestInteract.testProbeEvent()
         if layer == 3 and x == 20 and y == 21 then return 5 end
         return -1
     end)
+    -- D 记录：可通行（i=0 → 0）且**空格事件 > 0**（i=2 → 71）。
+    -- i=2 必须 > 0 —— `EventExecute` 的旧表判据是 `eventnum > 0` 才执行，
+    -- 只判「有 D 记录」会把「空格事件为 0/-1」的 NPC 也当成可交互（Bug B）。
     rawset(_G, "GetD", function(scene, d, i)
-        if i == 0 then return 0 end     -- 0 = 可通行（非障碍）
+        if i == 2 then return 71 end
         return 0
     end)
 
@@ -125,7 +130,8 @@ function TestInteract.testProbeEventBlockedByD()
     -- 我曾把它误判成「纯障碍」而过滤掉，导致箱子打不开、NPC 不对话。
     -- 键盘 SPACE 分支不在 D 数据上做任何过滤，鼠标也不能做。
     rawset(_G, "GetD", function(scene, d, i)
-        if i == 0 then return 1 end
+        if i == 0 then return 1 end     -- 不可通行（实体）
+        if i == 2 then return 88 end    -- 空格事件 > 0 → 真的能触发
         return 0
     end)
 
@@ -133,6 +139,122 @@ function TestInteract.testProbeEventBlockedByD()
     TestHelper.assertEquals("event", kind,
         "D* 不可通行的事件（箱子/NPC）必须能被识别为交互目标")
     TestHelper.assertEquals(12, payload, "事件 id 透传")
+    restoreGlobals(saved)
+end
+
+-- ============================================================
+-- Bug B：空格事件为 -1 的 NPC 不得被判为可交互
+-- （verify_report.md 问题 #3；场景 70 的 D11 = (0, 11, -1, -1, -1)）
+-- ============================================================
+
+function TestInteract.testProbeRejectsNonTriggerableEvent()
+    print("\n=== Test: 空格/物品事件都是 -1 的 NPC 不是交互目标（Bug B）===")
+    local saved = installGlobals({ subScene = 70 })
+    local I = freshInteract()
+
+    -- 真实数据（verify_report.md 问题 #3）：场景 70 的 D11 ——
+    -- 有 D 记录、可通行，但三种触发方式（空格/物品/路过）全是 -1
+    rawset(_G, "GetS", function(scene, x, y, layer)
+        if layer == 3 and x == 18 and y == 21 then return 11 end
+        return -1
+    end)
+    rawset(_G, "GetD", function(scene, d, i)
+        if d ~= 11 then return 0 end
+        if i == 0 then return 0 end     -- 可通行
+        if i == 1 then return 11 end
+        return -1                        -- i=2 空格、i=3 物品、i=4 路过：全是 -1
+    end)
+
+    local kind, payload = I.probe("SMAP", 18, 21)
+    TestHelper.assertEquals(nil, kind,
+        "空格事件为 -1 → 不亮青色、不作为交互目标（修复前这里是 event，正是它骗过验证脚本）")
+    TestHelper.assertEquals(nil, payload, "payload 也是 nil")
+
+    -- 反向对照：同一格只要空格事件 > 0 就立刻变成可交互
+    rawset(_G, "GetD", function(scene, d, i)
+        if i == 2 then return 42 end
+        return 0
+    end)
+    local kind2, payload2 = I.probe("SMAP", 18, 21)
+    TestHelper.assertEquals("event", kind2, "空格事件 > 0 → 恢复为可交互")
+    TestHelper.assertEquals(11, payload2, "事件 id 透传")
+
+    restoreGlobals(saved)
+end
+
+function TestInteract.testProbeRejectsZeroEvent()
+    print("\n=== Test: 空格事件为 0 也算「无事件」（旧表判据 > 0）===")
+    local saved = installGlobals({ subScene = 70 })
+    local I = freshInteract()
+    rawset(_G, "GetS", function(scene, x, y, layer)
+        if layer == 3 then return 3 end
+        return -1
+    end)
+    -- `event_executor.lua:64` 是 `eventnum > 0`，所以 0 不执行
+    rawset(_G, "GetD", function(scene, d, i)
+        if i == 2 then return 0 end
+        return 0
+    end)
+    TestHelper.assertEquals(nil, I.probe("SMAP", 5, 5),
+        "空格事件 = 0 → 不执行 → 不是交互目标")
+    restoreGlobals(saved)
+end
+
+function TestInteract.testProbeAcceptsItemTriggerOnly()
+    print("\n=== Test: 只有物品事件（空格为 -1）仍算可交互 ===")
+    local saved = installGlobals({ subScene = 70 })
+    local I = freshInteract()
+    rawset(_G, "GetS", function(scene, x, y, layer)
+        if layer == 3 then return 7 end
+        return -1
+    end)
+    -- 用物品能触发（GetD(d,3) > 0），空格不能
+    rawset(_G, "GetD", function(scene, d, i)
+        if i == 2 then return -1 end
+        if i == 3 then return 30 end
+        return 0
+    end)
+    local kind = I.probe("SMAP", 5, 5)
+    TestHelper.assertEquals("event", kind,
+        "物品可触发的实体也是交互目标（走过去至少能按空格试物品）")
+    restoreGlobals(saved)
+end
+
+function TestInteract.testEventTriggerableNewPath()
+    print("\n=== Test: scene 1 的 D*>18 走 newCallEvent 判据（>=0 且脚本存在）===")
+    local saved = installGlobals({ subScene = 1 })
+    local I = freshInteract()
+    local JY = rawget(_G, "JY")
+
+    -- 注册成「新式场景」（与 jymodify.lua 对 scene 1 的做法一致）
+    JY.SceneNewEventFunction = { [1] = function() end }
+
+    -- 空格事件 0：旧表判据下不执行，但新式判据 `>= 0` 成立
+    rawset(_G, "GetD", function(scene, d, i)
+        if i == 2 then return 0 end
+        return 0
+    end)
+
+    -- ① 脚本不存在 → 不算可交互（newCallEvent 会走到加载失败）
+    local exists = {}
+    rawset(_G, "EngineAPI", {
+        file = { exists = function(p) return exists[p] == true end },
+    })
+    local CONFIG = rawget(_G, "CONFIG")
+    rawset(_G, "CONFIG", { NewEventPath = "script/newevent/" })
+    TestHelper.assertFalse(I.eventTriggerable(1, 19),
+        "D19 没有 newevent 脚本 → 不可交互（否则鼠标亮了却加载失败）")
+
+    -- ② 脚本存在 → 可交互
+    exists["script/newevent/scene_1_event_19.lua"] = true
+    TestHelper.assertTrue(I.eventTriggerable(1, 19),
+        "scene_1_event_19.lua 真实存在 → 可交互")
+
+    -- ③ D* <= 18 仍走旧表判据（同一条 D 数据，空格事件 0 → 不可交互）
+    TestHelper.assertFalse(I.eventTriggerable(1, 18),
+        "D18 走旧表判据：空格事件 0 → 不可交互")
+
+    rawset(_G, "CONFIG", CONFIG)
     restoreGlobals(saved)
 end
 
@@ -259,7 +381,10 @@ function TestInteract.testTriggerEvent()
         if layer == 3 and x == 20 and y == 21 then return 9 end
         return -1
     end)
-    rawset(_G, "GetD", function() return 0 end)
+    rawset(_G, "GetD", function(scene, d, i)
+        if i == 2 then return 9 end     -- 空格事件存在（否则 probe 会拒绝）
+        return 0
+    end)
 
     local executed = nil
     rawset(_G, "EventExecuteSync", function(id, flag)
@@ -317,6 +442,10 @@ function TestInteract.runAll()
     TestInteract.testProbeEventBlockedByD()
     TestInteract.testProbePureObstacleNotTarget()
     TestInteract.testProbeNoEvent()
+    TestInteract.testProbeRejectsNonTriggerableEvent()
+    TestInteract.testProbeRejectsZeroEvent()
+    TestInteract.testProbeAcceptsItemTriggerOnly()
+    TestInteract.testEventTriggerableNewPath()
 
     TestInteract.testFindApproachSingle()
     TestInteract.testFindApproachPrefersNearOrigin()

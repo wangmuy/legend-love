@@ -272,6 +272,15 @@ end
 --- 五层的键序（= lib_love 的 `mmap_keys`），**顺序是数据格式的一部分**
 local MAIN_KEYS = { "earth", "surface", "building", "buildx", "buildy" }
 
+--- getTile 热路径用的 0-based 层数组（下标 0..4）
+--
+-- 为什么不用 `mainLayer(layer)`：那条路要 `MAIN_KEYS[layer+1]` 再 `mmap[key]`，
+-- 两次表查找 + 一次字符串键哈希；主地图一帧 31905 次 getTile，省下的就是
+-- 十几毫秒。数组下标是 O(1) 直接寻址。
+--
+-- 与 `mmap` 保持同步：loadMain 里赋值、unload 里清空（见那两处）。
+local MAIN_LAYERS = {}
+
 local mmap = {
     earth = nil, surface = nil, building = nil, buildx = nil, buildy = nil,
 }
@@ -309,6 +318,13 @@ function M.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile
     mmap.buildx   = loadTable16(buildXFile,   size)
     mmap.buildy   = loadTable16(buildYFile,   size)
 
+    -- 同步热路径数组（0-based = flag 值）
+    MAIN_LAYERS[0] = mmap.earth
+    MAIN_LAYERS[1] = mmap.surface
+    MAIN_LAYERS[2] = mmap.building
+    MAIN_LAYERS[3] = mmap.buildx
+    MAIN_LAYERS[4] = mmap.buildy
+
     mainWarned = false
     logf("LoadMMap: %dx%d（每层 %d 元素）", mainW, mainH, size)
 end
@@ -332,6 +348,24 @@ end
 -- @param layer number 0..4
 -- @return number
 function M.getTile(x, y, layer)
+    -- **热路径**：主地图一帧调 31905 次（4416 次绘制 × 平均 7 次查表），
+    -- 实测这一处占一帧的 13 ms。原实现在每次调用里做了：
+    --   · `type(layer) ~= "number"` 与三层比较
+    --   · `mainLayer(layer)` 又一次查 `MAIN_KEYS` 表再查 `mmap`
+    --   · 越界时 `logf`（内部 `pcall(string.format)` + `tostring` ×3 + 再 pcall 转发）
+    --
+    -- 优化：**把合法路径压到最少的表操作**，异常路径保持原样（日志照打）。
+    --
+    -- 语义逐条对齐原实现：
+    --   越界 → 0 + 日志；layer 非法 → 0 + 日志；未载入 → 0 + 一次性日志。
+    local tbl = MAIN_LAYERS[layer]        -- 预建的 0-based 数组，非法 layer 直接 nil
+    if tbl ~= nil and x >= 0 and x < mainW and y >= 0 and y < mainH then
+        local v = tbl[y * mainW + x + 1]
+        if v == nil then return 0 end
+        return v
+    end
+
+    -- ---- 以下是异常路径（保持与原实现完全一致的日志与返回值）----
     if x < 0 or x >= mainW or y < 0 or y >= mainH then
         -- 与原版同一条判据（`GetMMapOffset`）；日志里的 flag 是 **1 基**
         -- （原版先把 flag 加 1 再打日志），照搬以免日志对不上号。
@@ -345,22 +379,12 @@ function M.getTile(x, y, layer)
             tostring(x), tostring(y), flagText(layer))
         return 0
     end
-
-    local tbl = mainLayer(layer)
-    if tbl == nil then
-        -- 加固：原版载入前调用会 `attempt to index a nil value`。
-        -- 退化为 0（= 空地图）比崩更符合「越界/无效 → 0」的既有约定。
-        if not mainWarned then
-            mainWarned = true
-            logLine("GetMMap: 主地图尚未载入（loadMain 之前被调用），按 0 返回")
-        end
-        return 0
+    -- 走到这里说明 layer 合法但 tbl 是 nil = 主地图尚未载入
+    if not mainWarned then
+        mainWarned = true
+        logLine("GetMMap: 主地图尚未载入（loadMain 之前被调用），按 0 返回")
     end
-
-    -- 索引公式与 `GetMMapOffset` 一致：offset = y*W + x（再 +1 转 1 基）
-    local v = tbl[y * mainW + x + 1]
-    if v == nil then return 0 end
-    return v
+    return 0
 end
 
 --- 写主地图瓦片（= `lib.SetMMap`，经 JY_SetMMap 暴露）
@@ -408,6 +432,8 @@ function M.unload()
     for i = 1, #MAIN_KEYS do
         mmap[MAIN_KEYS[i]] = nil
     end
+    -- 热路径数组也要清：否则 getTile 会继续读已卸载的旧表
+    for i = 0, 4 do MAIN_LAYERS[i] = nil end
     mainWarned = false
 end
 

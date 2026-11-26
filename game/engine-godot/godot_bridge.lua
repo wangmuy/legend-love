@@ -247,6 +247,91 @@ function B.loadU16Table(filename, count, seekPos)
     return out
 end
 
+--- 把一个绘制批次同步交给宿主画完
+--
+-- ### 为什么必须「同步」
+--
+-- `endBatch()` 不能在帧末统一 flush：地图批次之后还有 UI 文字（对话框、
+-- 属性面板、菜单高亮）。拖后就变成「文字在下、瓦片在上」——画错了但不报错。
+--
+-- ### 为什么走 base64
+--
+-- Godot 的 `String` 是 NUL 结尾的，含 0x00 的二进制会被截断
+-- （实测 `PackedByteArray([65,0,66]).get_string_from_ascii()` 只回 1 字节）。
+-- 所以 Lua 侧先 base64 编码（纯 ASCII），宿主用
+-- `Marshalls.base64_to_raw()`（C++）解码。
+--
+-- ### 纹理表为什么必须是 Array
+--
+-- 直接把 LuaTable 交给宿主，宿主每 `texes[i]` 一次就是一次跨 VM 调用 ——
+-- 实测光这一项就 37 ms。转成 Godot 原生 `Array` 后宿主索引零成本。
+--
+-- @param payload string 二进制（见 sprite.lua 的编码说明）
+-- @param texArr Array Godot 原生数组，下标 0-based
+-- @return boolean 宿主是否画了
+function B.batchFlush(payload, texArr)
+    -- 宿主在 `Boot.install` **之后**注入这个 Callable（install 之前注入会让
+    -- install 段错误 —— 见 host.gd 的「时间」段，同一个 sol2 缺陷）。
+    local g = G()
+    local flush = g and g.batch_flush
+    if flush == nil then return false end
+    if type(payload) ~= "string" or #payload == 0 then return false end
+    local b64 = B.b64encode(payload)
+    if b64 == "" then return false end
+    local ok, r = pcall(function() return flush:call(b64, texArr) end)
+    if ok then return r == true end
+    local ok2, r2 = pcall(flush, b64, texArr)
+    if ok2 then return r2 == true end
+    return false
+end
+
+--- Lua string → base64
+--
+-- 为什么不用 `Marshalls.raw_to_base64`：它要 PackedByteArray，而从 Lua string
+-- 转 PBA（`to_ascii_buffer`）遇 0x00 会截断。所以在 Lua 侧自己编码。
+--
+-- @param s string
+-- @return string
+function B.b64encode(s)
+    if type(s) ~= "string" or #s == 0 then return "" end
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local enc = B64_ENC
+    if enc == nil then
+        enc = {}
+        for i = 1, 64 do enc[i - 1] = alphabet:sub(i, i) end
+        B64_ENC = enc
+    end
+
+    local out, oi = {}, 0
+    local n = #s
+    local i = 1
+    while i + 2 <= n do
+        local b1, b2, b3 = s:byte(i, i + 2)
+        local v = b1 * 65536 + b2 * 256 + b3
+        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
+        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
+        oi = oi + 1; out[oi] = enc[math.floor(v / 64) % 64]
+        oi = oi + 1; out[oi] = enc[v % 64]
+        i = i + 3
+    end
+    local rem = n - i + 1
+    if rem == 1 then
+        local v = s:byte(i) * 65536
+        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
+        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
+        oi = oi + 1; out[oi] = "="
+        oi = oi + 1; out[oi] = "="
+    elseif rem == 2 then
+        local b1, b2 = s:byte(i, i + 1)
+        local v = b1 * 65536 + b2 * 256
+        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
+        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
+        oi = oi + 1; out[oi] = enc[math.floor(v / 64) % 64]
+        oi = oi + 1; out[oi] = "="
+    end
+    return table.concat(out)
+end
+
 --- 系统本地时间的字典（{year=,month=,day=,hour=,minute=,second=}）
 -- @return table|nil
 function B.datetimeDict()
@@ -287,6 +372,7 @@ end
 --- base64 字符 → 值（0-63）；'=' 记 -1（填充）
 -- 惰性构建：只有真用到 base64 快路径时才建表（离线单测不建）。
 local B64_DEC
+local B64_ENC
 b64Decoder = function()
     if B64_DEC then return B64_DEC end
     local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

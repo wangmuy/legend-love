@@ -82,6 +82,7 @@ local T = {
     input_action_migration = require("tests.unit.test_input_action_migration"),
     render_batch = require("tests.unit.test_render_batch"),
     mod_dir = require("tests.unit.test_mod_dir"),
+    dialog_accept_guard = require("tests.unit.test_dialog_accept_guard"),
 }
 
 local TestRunner = {}
@@ -840,6 +841,15 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + rbStats.passed
     totalStats.failed = totalStats.failed + rbStats.failed
     allPassed = allPassed and rbResult
+
+    -- 对话结束后的陈旧按键（verify_report.md 问题 #2）：纯逻辑
+    TestHelper.resetCounts()
+    local dagResult = T.dialog_accept_guard.runAll()
+    local dagStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + dagStats.total
+    totalStats.passed = totalStats.passed + dagStats.passed
+    totalStats.failed = totalStats.failed + dagStats.failed
+    allPassed = allPassed and dagResult
 
     -- MOD 根目录（change: mod-dir-saf）：纯逻辑，零 IO / 零引擎依赖
     TestHelper.resetCounts()

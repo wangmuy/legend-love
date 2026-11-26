@@ -31,6 +31,23 @@ local Clock = require("framework.clock")
 -- 游戏状态处理器表
 local handlers = {}
 
+--- 上一帧 `JY.CurrentD >= 0` 的观测值（Bug A 的修复依据）
+--
+-- 事件刚从「在跑」变成「结束」的那一帧，动作队列里会残留**同一次物理按键**
+-- 产生的那条 `ui.accept`。本帧必须把它当成已被事件消费掉的按键（忽略一次），
+-- 否则它会被当成新按下的空格，重新触发同一个 NPC。
+--
+-- **为什么只需要忽略「一次」**：事件执行期间 `GAME_SMAP.update` 每帧都会
+-- 走到 `getActionEventKeyOnly()`（闸门只拦住「响应」，不拦「取」），所以
+-- 之前每一页留下的 accept 早已被取走丢弃；唯一残留的就是与「事件结束」
+-- 同帧的那一条。
+--
+-- 为什么是模块级 local 而不是 JY 字段：这是 framework 的帧间观测缓存，
+-- 不属于存档/游戏状态；塞进 JY 会被存档序列化盯上（历史踩过）。
+local prevEventRunning = false
+--- 本帧是否要吃一次「陈旧 accept」（由上面那条边沿置位，用完立刻清零）
+local staleAcceptThisFrame = false
+
 -- 前向声明：getStateId 在后面才定义，但 enterSubScene 等更早的函数要用它。
 -- 若不加这行，`local function getStateId` 在 275 行才生效，
 -- 之前引用的会被解析成**全局** getStateId（nil）→ 运行时 attempt to call a nil value。
@@ -555,6 +572,10 @@ handlers["GAME_SMAP"] = {
             rawset(_G, "ShowSceneNameAsyncImpl", SceneNameAsync.Show)
         end
 
+        -- 边沿状态的初值取「当前是否在事件中」：从主地图进场景时若正有事件在跑，
+        -- 不能把 prevEventRunning 留成 false，否则事件结束那一帧的边沿会漏掉。
+        prevEventRunning = JY.CurrentD ~= nil and JY.CurrentD >= 0
+
         local t = PerfLog.begin("GAME_SMAP.enter.Init_SMap(" .. tostring(showname) .. ")")
         Init_SMap(showname)
         PerfLog.finish(t)
@@ -579,6 +600,8 @@ handlers["GAME_SMAP"] = {
 
         -- 顺带清掉自动移动（场景已离开，旧路径无意义）
         AutoMove.reset()
+        -- 离开场景时清掉边沿状态：回来时 enter 会重新取初值
+        prevEventRunning = false
         pcall(function()
             if MouseHover and MouseHover.clearFlash then MouseHover.clearFlash() end
         end)
@@ -741,10 +764,43 @@ handlers["GAME_SMAP"] = {
         local x, y
         local direct = -1
 
+        -- **Bug A 修复：事件刚结束的这一帧，忽略它自己留下的那条键盘 accept**
+        --
+        -- 一次物理按键会同时进两条队列（键队列 + 动作队列）：事件协程消费
+        -- 键队列，地图主循环消费动作队列。
+        --
+        -- 一帧内的顺序（framework/event_bridge.lua:168-176）是
+        --   CoroutineScheduler:update   ← 事件协程在这里被唤醒、推进、甚至结束
+        --   StateMachine:update         ← GAME_SMAP.update 在这里才取动作队列
+        -- 于是「把对话翻完的最后一下」在 scheduler 里被消费、协程同帧结束并把
+        -- `JY.CurrentD` 复位 -1；等到本函数运行时闸门 `CurrentD >= 0` 已经变假，
+        -- 那条**同一次按键**留下的 accept 就被当成新按下的空格 →
+        -- 取面前一格事件 → 同一个 NPC 再触发一遍，表现为「刚说完立刻又说一遍」。
+        --
+        -- 判据用「上一帧在跑、这一帧不在跑」的边沿，而且**只吞一次**：
+        -- 每帧都吞会把玩家结束对话后真的又按一次也吃掉（负向对照见
+        -- tests/unit/test_dialog_accept_guard.lua 的三个用例）。
+        local eventRunningNow = JY.CurrentD ~= nil and JY.CurrentD >= 0
+        staleAcceptThisFrame = prevEventRunning and not eventRunningNow
+        prevEventRunning = eventRunningNow
+
         -- 取一个**键盘来源**的完整动作事件（带 keyCode，AutoMove drain 需要）
         -- 用 KeyOnly 变体：地图主循环不能吃鼠标注入的动作（河洛客栈 bug）
         local ev = InputManager.getActionEventKeyOnly()
         local action = ev and ev.action or nil
+
+        -- 吃完这一帧的「陈旧 accept」就把标记清掉：标记只在边沿那一帧有效，
+        -- 否则（事件不是因为按键结束的，例如动画自然播完）它会把玩家下一帧
+        -- 真正的按键一起吞掉。
+        if staleAcceptThisFrame then
+            staleAcceptThisFrame = false
+            if action == InputActions.ACCEPT then
+                EngineAPI.debug.log(
+                    "GAME_SMAP.update: dropped stale key ui.accept from the frame the event ended")
+                action = nil
+                ev = nil
+            end
+        end
 
         -- REQ-MS3-3 / REQ-MS3-5：自动移动优先于按键（与 MMAP 同构）
         -- 同样必须先确认玩家可以行动（见 MMAP 分支的注释）

@@ -366,8 +366,25 @@ local function build(Bridge, shared)
     -- **基线换算**：LÖVE 的 print 把 y 当文字顶边，Godot 的 draw_string 把 y
     -- 当基线（文字底部再往下一小段 descent 才是行底）。不补 ascent 的话，
     -- 整帧文字会偏上约一个字高 —— 表现是「文字压住上边框」而不是报错。
+    --- 若当前在绘制批次内，先结束它（保证绘制顺序）
+    --
+    -- **为什么文字/矩形必须先 flush**：`map_render` 把瓦片包在
+    -- `RenderBatch.wrap("tile", ...)` 里；批次结束后紧接着画 IU 文字。
+    -- 如果文字进了同一个批次缓冲（或批次没同步提交），
+    -- 屏幕上就是「文字在下、瓦片在上」—— 画错但不报错。
+    --
+    -- 代价：地图批次里没有文字（实测），所以这里绝大多数情况是空操作。
+    local function flushBatchIfNeeded()
+        local EA = rawget(_G, "EngineAPI")
+        local sp = EA and EA.sprite
+        if sp and type(sp.isBatching) == "function" and sp.isBatching() then
+            if type(sp.endBatch) == "function" then sp.endBatch() end
+        end
+    end
+
     function M.text(x, y, str, color, size, fontname)
         warnOutsideDraw("text")
+        flushBatchIfNeeded()
         local node = Bridge.node()
         if node == nil then return end
 
@@ -449,6 +466,7 @@ local function build(Bridge, shared)
     -- @param color number|table packed int 或 {r=,g=,b=}
     function M.fillRect(x1, y1, x2, y2, color)
         warnOutsideDraw("fillRect")
+        flushBatchIfNeeded()
         local node = Bridge.node()
         if node == nil then return end
 

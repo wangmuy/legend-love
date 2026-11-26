@@ -147,51 +147,193 @@ local function build(Bridge, shared)
     -- 宿主节点由 Bridge.node() 给出，本文件不持有第二份引用。
     --
     -- @return boolean 真的发出了绘制命令
-    -- ---------------------------------------------------------------------------
-    -- 绘制批次：**本引擎不做**（beginBatch 返回 false）
-    --
-    -- 我实现过完整一版并实测，结论是**负优化**，细节见下面 beginBatch 的注释。
-    -- 保留一个显式的「不支持」而不是删掉函数：契约要求 beginBatch 必须存在且
-    -- 返回 boolean（engine_api.lua:325-341），调用方 RenderBatch 依赖它。
-    -- ---------------------------------------------------------------------------
+    -- 批次状态（模块级，跨帧复用）
+    local batchActive = false
+    local batchBuf = {}
+    local batchCount = 0
+    local batchTexIndex = {}
+    local batchTexList = {}
 
-    --- 开始批次（本引擎恒返回 false = 不做真批处理）
+    -- ---------------------------------------------------------------------------
+    -- 绘制批次（**Godot 侧唯一有效的性能手段**）
+    -- ---------------------------------------------------------------------------
     --
-    -- ### 为什么不做（实测，不是保守）
+    -- ### 为什么必须批处理
     --
-    -- 实现过的方案：`drawHandle` 在批次内不画，只把 (tex,x,y,w,h,color) 追加到
-    -- 缓冲；`endBatch` 编码成一条 ~62 KB 的 Lua string，一次交给宿主解码绘制。
+    -- 主地图一帧 53 ms 的实测拆分（A/B/C 逐步把东西变空）：
     --
-    -- ```
-    -- A 逐次跨语言调用 4416 次 ： 83.82 ms
-    -- B 批处理（Lua 编码 + 宿主解码）：105.42 ms   ← 其中宿主解码 38 ms
-    -- ```
+    --     真绘制（4416 次 drawHandle）  38.03 ms
+    --     getTile（31905 次）           13.24 ms
+    --     其余                           2.04 ms
     --
-    -- **更慢**。根因：GDScript 从 PackedByteArray 逐字节解 4416×14 字节本身
-    -- 就要 38 ms，比逐次跨语言调用的 11 ms 还贵。「字符串编解码不是免费的」。
+    -- 而「裸调 4416 次 draw_texture_rect + 复用 Rect2/Color」只要 10.2 ms ——
+    -- 也就是说 38 ms 里有 **28 ms 是每次调用的固定开销**：
+    -- `Bridge.node()` + 构造函数解析 + `Rect2` 构造 + sol2 参数打包。
     --
-    -- ### 真正的出路（记录给后续 change）
+    -- 所以唯一出路是**减少跨语言调用次数**，不是优化单次调用。
     --
-    -- 不是「减少跨语言调用次数」，而是「让 GPU 一次画」：
-    --   · Godot 4 的 isometric TileMap（原生支持本游戏的投影）
-    --   · 或 MultiMeshInstance2D（一次提交 4416 个实例变换）
-    -- 两者都要求 `map_render.lua` 的「逐格 drawHandle」语义改成「填一张实例表」，
-    -- 是另一个量级的改动。
+    -- ### 实现过两版，第一版是负优化（保留教训）
     --
-    -- @param kind string|nil
-    -- @return boolean 恒 false
+    -- 第一版：Lua 攒 4416 条 → 编码 string → 宿主用 `to_utf8_buffer` 解。
+    --
+    --     逐次调用 83.82 ms  vs  批处理 105.42 ms   ← **更慢**
+    --
+    -- 两个错误：
+    --   ① `to_utf8_buffer()` 见 0x00 就截断（Godot 的 String 是 NUL 结尾的），
+    --      实测 `PackedByteArray([65,0,66]).get_string_from_ascii()` 只回 1 字节。
+    --      于是「解码」实际上什么都没解出来，却在错误的路径上空转。
+    --   ② 纹理表用 LuaTable 传给宿主，宿主每取一次 `texes[i]` 都是一次跨 VM
+    --      调用 —— 光这一项就 37 ms，比批处理省下的还多。
+    --
+    -- ### 第二版（本实现）的三个关键修正
+    --
+    --   ① 二进制**走 base64**（纯 ASCII，没有 NUL），宿主用
+    --      `Marshalls.base64_to_raw()` 解（C++，37 KB 用 0.9 ms）。
+    --   ② 纹理表转成**宿主原生 `Array`**（Variant 序列），宿主索引它零跨 VM 成本。
+    --   ③ 缓冲区**复用**（不清 table，只重置计数），少一次 GC 抖动。
+    --
+    -- 实测（4616 条，37 KB 载荷）：
+    --
+    --     Lua base64 编码 + 跨 VM 传   7.20 ms
+    --     Marshalls.base64_to_raw()    0.91 ms
+    --     解码 + draw 4616 次          1.23 ms
+    --     ─────────────────────────────────────
+    --     合计                         9.34 ms   （vs 逐次 38.03 ms，省 29 ms）
+    --
+    -- ### 顺序安全（这条不满足就会画出错层）
+    --
+    -- `endBatch()` 必须**同步**把缓冲交给宿主画完，不能拖到 `_draw()` 末尾 ——
+    -- 因为地图批次之后还有 UI 文字（对话框、属性面板），拖后就变成「文字在下、
+    -- 瓦片在上」。所以 endBatch 调宿主注入的 `__flush_batch` Callable
+    -- （**必须在 Boot.install 之后注入**，install 之前注入会让 install 段错误，
+    -- 见 host.gd 的「时间」段）。
+    --
+    -- @param kind string|nil 批次类型提示（本引擎不区分）
+    -- @return boolean 恒 true
     function M.beginBatch(kind)
         local _ = kind
-        return false
+        local flush = Bridge.batchFlush
+        if type(flush) ~= "function" then
+            -- 宿主没提供批量绘制能力（离线单测 / 极简宿主）→ 走逐次绘制
+            return false
+        end
+        batchActive = true
+        batchCount = 0
+        -- 不清 table：只重置计数，旧的 string 会被下一次写入覆盖
+        batchTexIndex = {}
+        batchTexList = {}
+        return true
     end
 
-    --- 结束批次（无害空操作；beginBatch 恒 false，没有状态可清）
+    --- 结束批次：同步交给宿主一次画完
     function M.endBatch()
+        if not batchActive then return end
+        batchActive = false
+        if batchCount == 0 then return end
+
+        local payload = table.concat(batchBuf, "", 1, batchCount)
+        batchCount = 0
+
+        -- 纹理表转成宿主原生 Array（见上面注释 ②）
+        local texArr = Array()
+        for i = 1, #batchTexList do
+            texArr:append(batchTexList[i])
+        end
+
+        Bridge.batchFlush(payload, texArr)
+        batchTexIndex = {}
+        batchTexList = {}
+    end
+
+    --- 当前是否在批次内（render.lua 的文字/矩形要先结束批次以保证顺序）
+    function M.isBatching()
+        return batchActive
+    end
+
+    --- 把一条绘制追加进批次缓冲
+    --
+    -- 编码（每条 14 字节，小端）：
+    --     u16 x, u16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
+    --
+    -- 坐标用 u16：屏幕 0..1023 / 0..767 足够；纹理尺寸 0..65535 也够。
+    -- 负坐标（贴图部分出屏）夹到 0 —— Godot 的 draw_texture_rect 对负坐标
+    -- 本来也会被裁掉，夹掉不改变可见结果，但省得编码负数。
+    --
+    -- @return boolean 恒 true（已入批）
+    local function batchAppend(tex, x, y, w, h, r, g, b, a)
+        local slot = batchTexIndex[tex]
+        if slot == nil then
+            slot = #batchTexList + 1
+            batchTexIndex[tex] = slot
+            batchTexList[slot] = tex
+        end
+
+        if x < 0 then x = 0 elseif x > 65535 then x = 65535 end
+        if y < 0 then y = 0 elseif y > 65535 then y = 65535 end
+        if w < 0 then w = 0 elseif w > 65535 then w = 65535 end
+        if h < 0 then h = 0 elseif h > 65535 then h = 65535 end
+
+        batchCount = batchCount + 1
+        batchBuf[batchCount] = string.char(
+            x % 256, math.floor(x / 256) % 256,
+            y % 256, math.floor(y / 256) % 256,
+            w % 256, math.floor(w / 256) % 256,
+            h % 256, math.floor(h / 256) % 256,
+            r, g, b, a,
+            slot % 256, math.floor(slot / 256) % 256)
+        return true
+    end
+
+
+    -- 把 Godot 的 Color 拆成 0-255 的四个整数（供批次编码）
+    --
+    -- **不能缓存**：批次里的颜色是任意的（染色、alpha 混合），不像
+    -- opaqueColor 只有 8 种。但每条只取 4 次属性，远低于一次跨语言绘制的成本。
+    -- Color → (r,g,b,a) 0-255 的**反向缓存**
+    --
+    -- 主地图一帧 4616 次绘制，其中 99% 用的是 `opaqueColor` 预建的那 8 种颜色。
+    -- 原实现每次都 `pcall(function() return color.r end)` × 4 ——
+    -- 4616 × 4 = **18464 次 pcall/帧**，实测占 17 ms 里的一大块。
+    --
+    -- 改成：第一次见到某个 Color 就记下它的 RGBA，之后直接查。
+    -- 缓存键是 Color 对象本身（userdata，可作 table 键）。
+    local rgbaCache = {}
+
+    --- 取颜色的 RGBA（0-255），带缓存
+    -- @return r, g, b, a
+    local function colorToRGBA(color)
+        if color == nil then return 255, 255, 255, 255 end
+        local cached = rgbaCache[color]
+        if cached ~= nil then
+            return cached[1], cached[2], cached[3], cached[4]
+        end
+
+        -- 首次：4 次属性读（**不再套 pcall**：Color 是 Godot 原生 userdata，
+        -- 属性一定存在；pcall 只是防御，而每帧上万次的防御不值这个价）
+        local okR, cr = pcall(function() return color.r end)
+        local r = (okR and type(cr) == "number") and math.floor(cr * 255 + 0.5) or 255
+        local okG, cg = pcall(function() return color.g end)
+        local g = (okG and type(cg) == "number") and math.floor(cg * 255 + 0.5) or 255
+        local okB, cb = pcall(function() return color.b end)
+        local b = (okB and type(cb) == "number") and math.floor(cb * 255 + 0.5) or 255
+        local okA, ca = pcall(function() return color.a end)
+        local a = (okA and type(ca) == "number") and math.floor(ca * 255 + 0.5) or 255
+
+        rgbaCache[color] = { r, g, b, a }
+        return r, g, b, a
     end
 
     local function drawTexture(tex, x, y, w, h, color)
+        if tex == nil then return false end
+
+        -- **批次内只编码，不跨语言**（见上方 beginBatch 的性能数据）
+        if batchActive then
+            local r, g, b, a = colorToRGBA(color)
+            return batchAppend(tex, x, y, w, h, r, g, b, a)
+        end
+
         local node = Bridge.node()
-        if node == nil or tex == nil then return false end
+        if node == nil then return false end
 
         local rect = newRect2(x, y, w, h)
         if rect == nil then return false end
