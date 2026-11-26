@@ -168,6 +168,69 @@ update + 引擎其它              ~1.5 ms
 
 ---
 
+### 2.6 「开始新游戏」到属性画面很慢 —— **已修（7829 ms → 449 ms）**
+
+用户反馈：「桌面版在主菜单开始新游戏，到属性选择很慢」。
+
+`JYMainAdapter.startNewGame` 里本来就有 `PerfLog` 埋点，实测：
+
+```
+[0.854] startNewGame begin
+[8.731] startNewGame.LoadRecord(0) took 7829.0 ms | ok=true   ← 7.8 秒空白
+```
+
+**7829 ms 全在 `LoadRecord(0)`**，之后的 `generateRandomAttributes` +
+`showAttributeSelection` 都是毫秒级。逐层拆：
+
+```
+Byte.loadfile(idx, 24B)                  0 ms
+Byte.LoadToTable16(allsin, 2457600)   7494 ms   ← 真凶
+Byte.LoadToTable16(d1, 130000)         287 ms
+collectgarbage()                       253 ms
+```
+
+再拆 `LoadToTable16`（链路：`Handle:read` → `FileAccess:get_buffer` → `Bridge.fromPBA`）：
+
+```
+FileAccess:get_buffer(4.9MB)             2 ms   ← 不是 I/O
+Bridge.fromPBA(4.9MB)                 7546 ms   ← 是这里
+逐字节 pba:get(i) + string.char       7772 ms
+纯 u16 解码（已有 string）              176 ms   ← 也不是解码
+```
+
+**根因**：`pba:get(i)` 每次都是一次 sol2 往返，4.9 MB = 490 万次 = 7.5 秒
+（1.6 µs/次）。
+
+**修法**：二进制不能直接当 Godot String 传（Godot 的 String 是 NUL 结尾的，
+实测 `PackedByteArray([65,0,66]).get_string_from_ascii()` 只回来 1 字节），
+所以走 base64：
+
+1. `Marshalls.raw_to_base64()`（C++，4.9 MB → 34 ms）+ Lua 侧
+   「一次 `string.byte(s, i, i+3)` 取 4 个」的解码循环 → `Bridge.fromPBA`
+2. 新增 `Bridge.loadU16Table`：base64 解出 3 字节就当场组装 u16，
+   **不建中间 4.9 MB 字符串** → `map_data.loadTable16` 优先用它
+
+**验证**（二进制解错会静默改坏游戏数据，所以保真度必须逐字节验）：
+
+```
+256 个字节值 × 100 重复（25600 字节）                     : OK
+全 0 字节 20000 个                                        : OK
+边界长度 8191/8192/8193/8194/8195/8196/16383/16384/16385  : 全 OK
+allsin.grp 前 100000 个 u16 与旧链路逐项对比               : 全等
+allsin.grp 全量 2064384 个 u16 与旧链路逐项对比            : 全等
+```
+
+**结果**：
+
+```
+LoadRecord(0)   7829 ms  →  449 ms      （17 倍）
+用户可见：按「重新开始」到属性画面，7.8 秒空白 → 0.45 秒
+```
+
+全量测试 **4882 PASS / 0 FAIL**。
+
+---
+
 ## 3. 发现的问题
 
 ### 问题 #1（严重，引擎侧）：进程退出必段错误，退出码 139
