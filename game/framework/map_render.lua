@@ -522,7 +522,7 @@ end
 --   旧实现（`PicLoadCache`）里 black(0x4) 和 alpha(0x2) **独立**判断
 --   → a = 255/255 = 1；新实现（`drawHandle`）里 black 优先、alpha 忽略
 --   → 默认 a = 1。**两者像素结果相同**，所以迁移后不会变。
-function MapRender.drawBattle(flag, x, y, v1, v2, v3)
+local function drawBattlePart(flag, x, y, v1, v2, v3, part)
     local EngineAPI = api()
     if not EngineAPI or not EngineAPI.map or not EngineAPI.render then return end
 
@@ -544,7 +544,9 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
     local jstart = cdiv(rect.y - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) - 1
     local jend = cdiv(rect.y + rect.h - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) + 1
 
-    EngineAPI.render.fillRect(0, 0, 0, 0, 0)
+    if part ~= "overlay" then
+        EngineAPI.render.fillRect(0, 0, 0, 0, 0)
+    end
 
     -- 三个循环包进**一个瓦片批次**（2026-11-28，战斗 11.9fps → 修）：
     -- drawBattle 此前未批处理，Godot 上每瓦片一次独立 draw_texture_rect
@@ -554,6 +556,7 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
     -- 引擎不支持批处理时 wrap 直接执行 fn，渲染输出逐字节不变。
     RenderBatch.wrap("tile", function()
     -- 绘战斗地面
+    if part ~= "overlay" then
     for j = 0, 2 * jend - 2 * jstart + CONFIG.WMapAddY do
         for i = istart, iend do
             local i1 = i + math.floor(j / 2) + jstart
@@ -571,8 +574,10 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
             end
         end
     end
+    end
 
     -- 移动/攻击范围（flag 1/2）：只画「可走格」(level 3 < 128)
+    if part ~= "ground" then
     if (flag == 1) or (flag == 2) then
         if EngineAPI.debug and EngineAPI.debug.log then
             EngineAPI.debug.log(string.format(
@@ -613,59 +618,95 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
     end
 
     -- 绘战斗建筑和人
-    for j = 0, 2 * jend - 2 * jstart + CONFIG.WMapAddY do
-        for i = istart, iend do
-            local i1 = i + math.floor(j / 2) + jstart
-            local j1 = -i + math.floor(j / 2) + j % 2 + jstart
+    local function drawBattleCell(xx, yy, x1, y1, cell)
+        local num = cell and cell.building or EngineAPI.map.getBattleTile(xx, yy, 1)
+        if num > 0 then
+            drawTile(num, x1, y1)
+        end
 
-            local x1 = CONFIG.XScale * (i1 - j1) + math.floor(CONFIG.Width / 2)
-            local y1 = CONFIG.YScale * (i1 + j1) + math.floor(CONFIG.Height / 2)
-            local xx = x + i1
-            local yy = y + j1
-            if (xx >= 0) and (xx < WarXMax) and (yy >= 0) and (yy < WarYMax) then
-                local num = EngineAPI.map.getBattleTile(xx, yy, 1)     -- 建筑
-                if num > 0 then
-                    drawTile(num, x1, y1)
-                end
-
-                num = EngineAPI.map.getBattleTile(xx, yy, 2)           -- 战斗人
-                if num >= 0 then
-                    local pic = EngineAPI.map.getBattleTile(xx, yy, 5)  -- 人贴图
-                    if pic >= 0 then
-                        if flag == 0 or flag == 1 or flag == 2 or flag == 5 then
-                            -- 人物常规显示
-                            drawTile(pic, x1, y1)
-                        elseif flag == 3 then
-                            if EngineAPI.map.getBattleTile(xx, yy, 4) > 1 then    -- 命中
-                                drawTile(pic, x1, y1, 4 + 2, 255)                  -- 变黑
-                            else
-                                drawTile(pic, x1, y1)
-                            end
-                        elseif flag == 4 then
-                            if (xx == x) and (yy == y) then
-                                if v2 == 0 then
-                                    drawTile(pic, x1, y1)
-                                else
-                                    -- 替身贴图：archive=v2, frameId=v1
-                                    drawTileFrom(v2, v1, x1, y1)
-                                end
-                            else
-                                drawTile(pic, x1, y1)
-                            end
-                        end
+        num = cell and cell.fighter or EngineAPI.map.getBattleTile(xx, yy, 2)
+        if num >= 0 then
+            local pic = cell and cell.picture or EngineAPI.map.getBattleTile(xx, yy, 5)
+            if pic >= 0 then
+                if flag == 0 or flag == 1 or flag == 2 or flag == 5 then
+                    -- 人物常规显示
+                    drawTile(pic, x1, y1)
+                elseif flag == 3 then
+                    local hit = cell and cell.effect or EngineAPI.map.getBattleTile(xx, yy, 4)
+                    if hit > 1 then    -- 命中
+                        drawTile(pic, x1, y1, 4 + 2, 255)                  -- 变黑
+                    else
+                        drawTile(pic, x1, y1)
                     end
-                end
-
-                if flag == 4 and v3 >= 0 then       -- 武功效果
-                    local effect = EngineAPI.map.getBattleTile(xx, yy, 4)
-                    if effect > 0 then
-                        drawTileFrom(3, v3, x1, y1)
+                elseif flag == 4 then
+                    if (xx == x) and (yy == y) then
+                        if v2 == 0 then
+                            drawTile(pic, x1, y1)
+                        else
+                            -- 替身贴图：archive=v2, frameId=v1
+                            drawTileFrom(v2, v1, x1, y1)
+                        end
+                    else
+                        drawTile(pic, x1, y1)
                     end
                 end
             end
         end
+
+        if flag == 4 and v3 >= 0 then       -- 武功效果
+            local effect = cell and cell.effect or EngineAPI.map.getBattleTile(xx, yy, 4)
+            if effect > 0 then
+                drawTileFrom(3, v3, x1, y1)
+            end
+        end
+    end
+
+    if EngineAPI.map.getBattleDrawCells then
+        for _, cell in ipairs(EngineAPI.map.getBattleDrawCells()) do
+            local xx, yy = cell.x, cell.y
+            local sum = xx + yy
+            local i = (xx - yy + sum % 2) / 2
+            local depth = sum - x - y
+            local visible = cell.building > 0
+                or (cell.fighter >= 0 and cell.picture >= 0)
+                or (flag == 4 and v3 >= 0 and cell.effect > 0)
+            if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
+                and i >= istart and i <= iend then
+                local x1 = CONFIG.XScale * ((xx - x) - (yy - y)) + math.floor(CONFIG.Width / 2)
+                local y1 = CONFIG.YScale * depth + math.floor(CONFIG.Height / 2)
+                drawBattleCell(xx, yy, x1, y1, cell)
+            end
+        end
+    else
+        for j = 0, 2 * jend - 2 * jstart + CONFIG.WMapAddY do
+            for i = istart, iend do
+                local i1 = i + math.floor(j / 2) + jstart
+                local j1 = -i + math.floor(j / 2) + j % 2 + jstart
+
+                local x1 = CONFIG.XScale * (i1 - j1) + math.floor(CONFIG.Width / 2)
+                local y1 = CONFIG.YScale * (i1 + j1) + math.floor(CONFIG.Height / 2)
+                local xx = x + i1
+                local yy = y + j1
+                if (xx >= 0) and (xx < WarXMax) and (yy >= 0) and (yy < WarYMax) then
+                    drawBattleCell(xx, yy, x1, y1)
+                end
+            end
+        end
+    end
     end
     end)  -- RenderBatch.wrap("tile")
+end
+
+function MapRender.drawBattle(flag, x, y, v1, v2, v3)
+    drawBattlePart(flag, x, y, v1, v2, v3, "all")
+end
+
+function MapRender.drawBattleGround(x, y)
+    drawBattlePart(0, x, y, 0, 0, -1, "ground")
+end
+
+function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3)
+    drawBattlePart(flag, x, y, v1, v2, v3, "overlay")
 end
 
 --- 重置排序状态（测试用）

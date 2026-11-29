@@ -305,6 +305,25 @@ function B.batchFlush(payload, texArr)
     return false
 end
 
+function B.cacheBlend(dest, payload, sources, firstIndex, lastIndex, cx1, cy1, cx2, cy2, maskBinary)
+    local g = G()
+    local blend = g and g.cache_blend
+    if blend == nil or type(payload) ~= "string" or #payload == 0 then return false end
+    local n = math.floor(#payload / 22)
+    local first = firstIndex or 0
+    local last = lastIndex or (n - 1)
+    if first > 0 or last < n - 1 then
+        payload = string.sub(payload, first * 22 + 1, (last + 1) * 22)
+        first = 0
+        last = math.floor(#payload / 22) - 1
+    end
+    local b64 = B.b64encode(payload)
+    if b64 == "" then return false end
+    local ok, r = pcall(blend, dest, b64, sources, first, last, cx1, cy1, cx2, cy2, maskBinary == true)
+    if ok then return r == true end
+    return false
+end
+
 --- Lua string → base64
 --
 -- 为什么不用 `Marshalls.raw_to_base64`：它要 PackedByteArray，而从 Lua string

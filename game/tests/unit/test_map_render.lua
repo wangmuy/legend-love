@@ -447,6 +447,112 @@ function TestMapRender.testDrawBattleRangeFlags()
         .. foundCount .. " 格")
     TestHelper.assertNil(badAlpha,
         "高亮格的 alpha 只能是 128 或 64，实测出现 " .. tostring(badAlpha))
+
+    local allCalls = calls
+    calls = {}
+    MR.drawBattleGround(10, 10)
+    MR.drawBattleOverlay(1, 10, 10, 11, 10, -1)
+    local mismatch = #allCalls ~= #calls and 1 or 0
+    if mismatch == 0 then
+        for i = 1, #allCalls do
+            local a, b = allCalls[i], calls[i]
+            if a.x ~= b.x or a.y ~= b.y or a.flags ~= b.flags or a.alpha ~= b.alpha then
+                mismatch = i
+                break
+            end
+        end
+    end
+    TestHelper.assertEquals(0, mismatch,
+        "地面+实时覆盖层必须与完整 drawBattle 的绘制序列一致")
+end
+
+function TestMapRender.testSparseBattleMatchesFullLoopWithOffsetCamera()
+    print("\n=== Test: 非零镜头差下战斗稀疏格与全格循环绘制序列一致 ===")
+    installEnv()
+    local EA = rawget(_G, "EngineAPI")
+    EA.map._battleTiles = {}
+    EA.map.getBattleSize = function() return { w = 40, h = 40 } end
+    for y = 0, 39 do
+        for x = 0, 39 do
+            EA.map.setBattleTile(x, y, 0, 1)
+            EA.map.setBattleTile(x, y, 2, -1)
+            EA.map.setBattleTile(x, y, 5, -1)
+        end
+    end
+    for _, p in ipairs({ { 8, 9 }, { 12, 14 }, { 25, 7 }, { 31, 30 } }) do
+        EA.map.setBattleTile(p[1], p[2], 1, 100 + p[1])
+    end
+    for _, p in ipairs({ { 10, 10 }, { 20, 20 }, { 30, 22 } }) do
+        EA.map.setBattleTile(p[1], p[2], 2, 1)
+        EA.map.setBattleTile(p[1], p[2], 5, 200 + p[1])
+    end
+    for _, p in ipairs({ { 11, 10 }, { 20, 21 }, { 29, 22 } }) do
+        EA.map.setBattleTile(p[1], p[2], 4, 2)
+    end
+
+    package.loaded["framework.sprite_atlas"] = nil
+    local SA = require("framework.sprite_atlas")
+    SA.clear()
+    if SA._injectForTest then
+        local fake = { frameCount = 300, cache = {}, meta = {}, usage = "map" }
+        for slot = 1, 300 do
+            fake.cache[slot] = { img = true, xoff = 0, yoff = 0 }
+            fake.meta[slot] = { w = 16, h = 16, xoff = 0, yoff = 0 }
+        end
+        SA._injectForTest(0, fake)
+        SA._injectForTest(3, fake)
+    end
+
+    local cells = {}
+    for y = 0, 39 do
+        for x = 0, 39 do
+            local building = EA.map.getBattleTile(x, y, 1)
+            local fighter = EA.map.getBattleTile(x, y, 2)
+            local picture = EA.map.getBattleTile(x, y, 5)
+            local effect = EA.map.getBattleTile(x, y, 4)
+            if building > 0 or (fighter >= 0 and picture >= 0) or effect > 0 then
+                cells[#cells + 1] = { x = x, y = y, building = building,
+                    fighter = fighter, picture = picture, effect = effect }
+            end
+        end
+    end
+    table.sort(cells, function(a, b)
+        if a.x + a.y == b.x + b.y then return a.x - a.y < b.x - b.y end
+        return a.x + a.y < b.x + b.y
+    end)
+    EA.map.getBattleDrawCells = function() return cells end
+
+    local MR = require("framework.map_render")
+    for _, flag in ipairs({ 0, 3, 4, 5 }) do
+        local function capture(sparse)
+            local calls = {}
+            EA.sprite.drawHandle = function(handle, x, y, flags, alpha)
+                calls[#calls + 1] = { handle, x, y, flags, alpha }
+                return true
+            end
+            EA.map.getBattleDrawCells = sparse and function() return cells end or nil
+            MR.drawBattle(flag, 25, 12, 7, 2, 9)
+            return calls
+        end
+        local full, sparse = capture(false), capture(true)
+        TestHelper.assertEquals(#full, #sparse, "flag=" .. flag .. " 绘制条数应一致")
+        local mismatch
+        for i = 1, #full do
+            local a, b = full[i], sparse[i]
+            if a[1] ~= b[1] or a[2] ~= b[2] or a[3] ~= b[3]
+                or a[4] ~= b[4] or a[5] ~= b[5] then
+                mismatch = i
+                break
+            end
+        end
+        TestHelper.assertNil(mismatch,
+            "flag=" .. flag .. " 首个差异=" .. tostring(mismatch)
+            .. (mismatch and string.format(" full=%s,%s,%s,%s,%s sparse=%s,%s,%s,%s,%s",
+                tostring(full[mismatch][1]), tostring(full[mismatch][2]), tostring(full[mismatch][3]),
+                tostring(full[mismatch][4]), tostring(full[mismatch][5]),
+                tostring(sparse[mismatch][1]), tostring(sparse[mismatch][2]), tostring(sparse[mismatch][3]),
+                tostring(sparse[mismatch][4]), tostring(sparse[mismatch][5])) or ""))
+    end
 end
 
 -- ------------------------------------------------------------ ③ 零引擎依赖
@@ -498,6 +604,7 @@ function TestMapRender.runAll()
     TestMapRender.testDrawMainUsesHandleNotPicCache()
     TestMapRender.testDrawHandleFlagBitsIndependent()
     TestMapRender.testDrawBattleRangeFlags()
+    TestMapRender.testSparseBattleMatchesFullLoopWithOffsetCamera()
     TestMapRender.testNoLoveCalls()
     TestMapRender.testRespectsJSYState()
 

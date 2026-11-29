@@ -627,6 +627,8 @@ end
 local battleW, battleH = 0, 0
 local battleNum = 0   -- 原 War_Num（应为 6）
 local warmap = {}
+local battleDrawCells
+local battleDrawCellsDirty = true
 
 --- 读 .idx 里第 mapId 张地图的起始字节偏移
 --
@@ -693,6 +695,7 @@ function M.loadBattle(idxFile, grpFile, mapId, num, width, height)
     end
 
     warmap = loadTable16(grpFile, size, offset)
+    battleDrawCellsDirty = true
     logf("LoadWarMap: mapid=%s %dx%d x %d 层（%d 元素，偏移 %d）",
         tostring(mapId), battleW, battleH, battleNum, size, offset)
 end
@@ -721,6 +724,36 @@ function M.getBattleTile(x, y, layer)
     return v
 end
 
+--- 返回建筑、人物和武功效果的非空格，按原等距循环顺序排列。
+-- 调用方只读；瓦片变化后下一次调用会重建。
+function M.getBattleDrawCells()
+    if not battleDrawCellsDirty then return battleDrawCells or {} end
+    local cells = {}
+    local area = battleW * battleH
+    for y = 0, battleH - 1 do
+        for x = 0, battleW - 1 do
+            local base = y * battleW + x + 1
+            local building = warmap[area + base] or 0
+            local fighter = warmap[area * 2 + base] or 0
+            local effect = warmap[area * 4 + base] or 0
+            local picture = warmap[area * 5 + base] or 0
+            local person = fighter >= 0 and picture >= 0
+            if building > 0 or person or effect > 0 then
+                cells[#cells + 1] = { x = x, y = y, building = building,
+                    fighter = fighter, picture = picture, effect = effect }
+            end
+        end
+    end
+    table.sort(cells, function(a, b)
+        local asum, bsum = a.x + a.y, b.x + b.y
+        if asum == bsum then return a.x - a.y < b.x - b.y end
+        return asum < bsum
+    end)
+    battleDrawCells = cells
+    battleDrawCellsDirty = false
+    return cells
+end
+
 --- 写战斗地图瓦片（= `lib.SetWarMap`）
 --
 -- 日志文案沿用原版的 "GetWarMap error"（`lib_love.lua:864` 就是这么写的），
@@ -740,6 +773,9 @@ function M.setBattleTile(x, y, layer, value)
 
     local idx = battleW * battleH * layer + y * battleW + x + 1
     warmap[idx] = value
+    if layer == 1 or layer == 2 or layer == 4 or layer == 5 then
+        battleDrawCellsDirty = true
+    end
 end
 
 --- 把战斗地图某一层整层填成给定值（= `lib.CleanWarMap`）
@@ -756,6 +792,9 @@ function M.clearBattleTile(layer, value)
     for _ = 1, battleW * battleH do
         warmap[idx] = value
         idx = idx + 1
+    end
+    if layer == 1 or layer == 2 or layer == 4 or layer == 5 then
+        battleDrawCellsDirty = true
     end
 end
 

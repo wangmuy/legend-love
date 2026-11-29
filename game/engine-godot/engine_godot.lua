@@ -72,6 +72,7 @@ local EA = {}
 -- 否则两个模块可能用同名键互相踩。
 EA._shared = {
     drawLoop = false,     -- 是否在帧绘制回调内（render.beginFrame/endFrame 维护）
+    drawSerial = 0,       -- 帧绘制序号（离屏缓存延迟一帧就绪）
     clip = nil,           -- 当前裁剪区 {x=,y=,w=,h=}
     pictureCache = {},    -- drawPictureFile 的 filename → handle
     mouse = { x = -1, y = -1 },   -- 鼠标位置缓存（input 维护）

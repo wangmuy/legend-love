@@ -192,13 +192,24 @@ local function build(bridge, sh)
 
     local M = {}
 
+    local function gpuCall(name, ...)
+        local g = rawget(_G, "GODOT")
+        local fn = g and g[name]
+        if fn == nil then return nil end
+        local ok, result = pcall(fn, ...)
+        if ok then return result end
+        print("[map-cache] host call failed: " .. name .. ": " .. tostring(result))
+        return nil
+    end
+
     -- **前向声明**：MapCache 定义在文件后段（build 内 ~408 行），但前面的
     -- loadMain/loadScene/unload/reset 调用点就要 `MapCache:reset()`。
     -- 不先声明的话这里编译成全局读，严格全局模式（jymain_adapter 给 _G
     -- 装的元表）抛 "attempt read read to undeclared variable MapCache"
     -- （2026-11-28 实测：--inputdiag 冻结在 init 协程，boot 即死）。
     -- 定义处必须写 `MapCache = {...}` 而不是 `local MapCache = {...}`。
-    local MapCache
+    local MapCache, BattleCache, BattleGroundCache
+    local battleMapVersion, battleGroundVersion = 0, 0
 
     -- **云抑制开关**（capture 专用）：true 时 M.drawClouds 直通返回，
     -- 让 MR.drawMain 的云绘制不进瓦片缓存的 CPU 合成（半透明像素在
@@ -256,6 +267,10 @@ local function build(bridge, sh)
     --- 载入战斗地图
     function M.loadBattle(idxFile, grpFile, mapId, num, width, height)
         MapCache:reset()
+        BattleCache:reset()
+        BattleGroundCache:reset()
+        battleMapVersion = 0
+        battleGroundVersion = 0
         local D = data()
         D.loadBattle(idxFile, grpFile, mapId, num, width, height)
         recordSize("battle", D.getBattleSize and D.getBattleSize())
@@ -264,6 +279,8 @@ local function build(bridge, sh)
     --- 卸载主地图（释放 5 层数组）
     function M.unload()
         MapCache:reset()
+        BattleCache:reset()
+        BattleGroundCache:reset()
         data().unload()
     end
 
@@ -311,13 +328,29 @@ local function build(bridge, sh)
         return data().getBattleTile(x, y, layer)
     end
 
+    --- 建筑/人物/效果稀疏格（Godot 绘制加速用）
+    function M.getBattleDrawCells()
+        return data().getBattleDrawCells()
+    end
+
     --- 写战斗地图瓦片（layer 0..5）
     function M.setBattleTile(x, y, layer, value)
-        return data().setBattleTile(x, y, layer, value)
+        local D = data()
+        if D.getBattleTile(x, y, layer) ~= value then
+            battleMapVersion = battleMapVersion + 1
+            if layer == 0 then
+                battleGroundVersion = battleGroundVersion + 1
+            end
+        end
+        return D.setBattleTile(x, y, layer, value)
     end
 
     --- 把战斗地图某层整层填成给定值（回合开始清移动范围/命中效果）
     function M.clearBattleTile(layer, value)
+        battleMapVersion = battleMapVersion + 1
+        if layer == 0 then
+            battleGroundVersion = battleGroundVersion + 1
+        end
         return data().clearBattleTile(layer, value)
     end
 
@@ -445,11 +478,30 @@ local function build(bridge, sh)
         self.lastX, self.lastY, self.lastPic = nil, nil, nil
         self.lastScene, self.lastOffX, self.lastOffY = nil, nil, nil
         self.dirty = false
+        self.deferCapture = false
+        self.gpuActive = false
+        self.gpuReady = false
+        self.gpuCaptured = false
+        self.gpuRetries = 0
+        self.pendingPayload = nil
+        self.pendingTexList = nil
+        self.pendingKey = nil
+        self.pendingNext = nil
     end
 
     --- 确保缓存表面（屏幕尺寸变化时重建）
     function MapCache:ensureSurface()
         local w, h = bridge.width(), bridge.height()
+        if self.nativeGpu then
+            local texture = gpuCall("cache_surface", self.gpuKey, w, h)
+            if texture ~= nil then
+                self.w, self.h = w, h
+                self.texture = texture
+                self.gpuActive = true
+                return true
+            end
+        end
+        self.gpuActive = false
         if self.image == nil or self.w ~= w or self.h ~= h then
             self.w, self.h = w, h
             self.image = Image:create(w, h, false, Image.FORMAT_RGBA8)
@@ -472,13 +524,31 @@ local function build(bridge, sh)
     -- 里，不剪裁就会把区域外的建筑像素也 blend 进缓存。那些像素与上次全量
     -- 捕获「看起来相同」，但**瓦片接缝处的归属**随窗口起点变化 —— 实测表现为
     -- 缓存画面沿等距对角线整体错半格（B(x,y)=A(x+2,y-1)），877 个接缝像素。
-    function MapCache:consume(payload, texList)
+    function MapCache:consume(payload, texList, firstIndex, lastIndex)
         local img = self.image
-        if img == nil then return end
+        if self.gpuActive and self.texture ~= nil and payload ~= nil then
+            local textures = Array()
+            for i = 1, #texList do textures:append(texList[i]) end
+            if gpuCall("cache_render", self.gpuKey, bridge.b64encode(payload), textures, self.opaque ~= false) == true then
+                return
+            end
+            self.gpuActive = false
+            self.nativeGpu = false
+            self:ensureSurface()
+            img = self.image
+        end
+        if img == nil or payload == nil then return end
+        if self.deferCapture then
+            self.pendingPayload = payload
+            self.pendingTexList = texList
+            return
+        end
+        local n = math.floor(#payload / 22)
+        local first = firstIndex or 0
+        local last = lastIndex or (n - 1)
         local byte = string.byte
         -- **排障 dump**（#3 条带取证）：载荷摘要存 shared，harness 可读
-        if shared.consumeDumpHook then
-            local n = math.floor(#payload / 22)
+        if shared.consumeDumpHook and first == 0 and last == n - 1 then
             local minx, maxx, miny, maxy = 999999, -999999, 999999, -999999
             local near = {}
             for i = 0, n - 1 do
@@ -529,21 +599,37 @@ local function build(bridge, sh)
             self.clipX2 or 0, self.clipY2 or 0
         -- 22B/条：14B 旧格式 + 8B 子区域 u16 sx, sy, sw, sh（0xFFFF = 无 src）。
         -- 图集句柄的 tex 是**整张 sheet 纹理**，CPU 合成必须用 src 子区域，
-        -- 否则会把整张 4096² 图集糊进缓存（frameImageOf 返回的是 sheet Image）。
-        local n = math.floor(#payload / 22)
-        for i = 0, n - 1 do
+        -- 否则会把整张图集糊进缓存（frameImageOf 返回的是 sheet Image）。
+        local frameImageOf = shared.frameImageOf
+        local frameImages = {}
+        if self.nativeBlend and type(Bridge.cacheBlend) == "function" then
+            local sources = {}
+            for slot, tex in pairs(texList) do
+                sources[slot + 1] = frameImageOf(tex)
+            end
+            -- 整批留在 GDScript 合成，避免每个瓦片跨 Lua/C++ 边界。
+            if Bridge.cacheBlend(img, payload, sources, first, last, cx1, cy1, cx2, cy2, self.maskBinary == true) then
+                return
+            end
+        end
+        for i = first, last do
             local o = i * 22
-            local x = byte(payload, o + 1) + byte(payload, o + 2) * 256
+            -- 一次 C 调用取完 22 字节，避免每条精灵 22 次 string.byte 调用。
+            local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12,
+                b13, b14, b15, b16, b17, b18, b19, b20, b21, b22 =
+                string.byte(payload, o + 1, o + 22)
+            local x = b1 + b2 * 256
             if x >= 32768 then x = x - 65536 end
-            local y = byte(payload, o + 3) + byte(payload, o + 4) * 256
+            local y = b3 + b4 * 256
             if y >= 32768 then y = y - 65536 end
-            local w = byte(payload, o + 5) + byte(payload, o + 6) * 256
-            local h = byte(payload, o + 7) + byte(payload, o + 8) * 256
-            local slot = byte(payload, o + 13) + byte(payload, o + 14) * 256
-            local sx = byte(payload, o + 15) + byte(payload, o + 16) * 256
-            local sy = byte(payload, o + 17) + byte(payload, o + 18) * 256
-            local sw = byte(payload, o + 19) + byte(payload, o + 20) * 256
-            local sh = byte(payload, o + 21) + byte(payload, o + 22) * 256
+            local w = b5 + b6 * 256
+            local h = b7 + b8 * 256
+            local r, g, b, a = b9, b10, b11, b12
+            local slot = b13 + b14 * 256
+            local sx = b15 + b16 * 256
+            local sy = b17 + b18 * 256
+            local sw = b19 + b20 * 256
+            local sh = b21 + b22 * 256
             if sw == 0xFFFF or sh == 0xFFFF then
                 sx, sy, sw, sh = 0, 0, w, h
             end
@@ -560,13 +646,29 @@ local function build(bridge, sh)
                 local dy2 = y + h
                 if dy2 > cy2 then dy2 = cy2 end
                 if dx2 > dx1 and dy2 > dy1 then
-                    local frameImg = shared.frameImageOf(tex)
+                    local frameImg = frameImages[slot]
+                    if frameImg == nil then
+                        frameImg = frameImageOf(tex)
+                        frameImages[slot] = frameImg
+                    end
                     if frameImg then
                         local offx = dx1 - x
                         local offy = dy1 - y
-                        img:blend_rect(frameImg,
-                            Rect2i(sx + offx, sy + offy, dx2 - dx1, dy2 - dy1),
-                            Vector2i(dx1, dy1))
+                        local srcRect = Rect2i(sx + offx, sy + offy, dx2 - dx1, dy2 - dy1)
+                        local source = frameImg
+                        if r ~= 255 or g ~= 255 or b ~= 255 or a ~= 255 then
+                            source = frameImg:get_region(srcRect)
+                            for py = 0, source.get_height() - 1 do
+                                for px = 0, source.get_width() - 1 do
+                                    local p = source.get_pixel(px, py)
+                                    source.set_pixel(px, py, Color(
+                                        p.r * r / 255, p.g * g / 255, p.b * b / 255,
+                                        p.a * a / 255))
+                                end
+                            end
+                            srcRect = Rect2i(0, 0, source.get_width(), source.get_height())
+                        end
+                        img:blend_rect(source, srcRect, Vector2i(dx1, dy1))
                     end
                 end
             end
@@ -580,6 +682,7 @@ local function build(bridge, sh)
         local EA = rawget(_G, "EngineAPI")
         if not EA or not EA.render then return false end
         if not self:ensureSurface() then return false end
+        self.gpuReady = false
         -- 记下本次捕获的 clip（consume 按它剪裁 —— 见 consume 的注释）
         self.clipX1 = clip[1]
         self.clipY1 = clip[2]
@@ -592,10 +695,19 @@ local function build(bridge, sh)
         -- —— 场景切换后首次捕获（sceneId 变化触发全量）就是旧图+新图混贴，
         -- 表现为旧地形行以横带状重复。部分重建（主角区域）同理：只清本次
         -- clip 区域，区域外保留。
-        self.image:fill_rect(
-            Rect2i(self.clipX1, self.clipY1,
-                self.clipX2 - self.clipX1, self.clipY2 - self.clipY1),
-            Color(0, 0, 0, 1))
+        if not self.gpuActive then
+            if self.opaque ~= false then
+                self.image:fill_rect(
+                    Rect2i(self.clipX1, self.clipY1,
+                        self.clipX2 - self.clipX1, self.clipY2 - self.clipY1),
+                    Color(0, 0, 0, 1))
+            else
+                self.image:fill_rect(
+                    Rect2i(self.clipX1, self.clipY1,
+                        self.clipX2 - self.clipX1, self.clipY2 - self.clipY1),
+                    Color(0, 0, 0, 0))
+            end
+        end
         shared.batchCapture = self
         local oldClip = EA.render.getClip()
         EA.render.setClip(clip[1], clip[2], clip[3], clip[4])
@@ -608,6 +720,15 @@ local function build(bridge, sh)
             EA.render.setClip(0, 0, 0, 0)
         end
         shared.batchCapture = nil
+        if self.gpuActive then
+            self.gpuCaptured = true
+            self.gpuFrame = shared.drawSerial or 0
+            return true
+        end
+        if self.deferCapture and self.pendingPayload ~= nil then
+            self.pendingNext = 0
+            return false
+        end
         self.texture:update(self.image)
         -- **排障**：落盘缓存 Image 本体（区分「合成错」与「上屏错」）
         if shared.cacheDumpHook then
@@ -622,6 +743,50 @@ local function build(bridge, sh)
             node:draw_texture_rect(self.texture, Rect2(0, 0, self.w, self.h),
                 false, Color(1, 1, 1, 1))
         end
+    end
+
+    BattleGroundCache = setmetatable({
+        nativeGpu = true, gpuKey = "battle_ground",
+        nativeBlend = true,
+        maskBinary = true,
+        lastVersion = nil, lastW = nil, lastH = nil,
+    }, { __index = MapCache })
+
+    BattleCache = setmetatable({
+        opaque = false,
+        nativeGpu = true, gpuKey = "battle_overlay",
+        nativeBlend = true,
+        maskBinary = true,
+        lastFlag = nil, lastV1 = nil, lastV2 = nil, lastV3 = nil,
+        lastVersion = nil, seenVersion = nil, lastW = nil, lastH = nil,
+    }, { __index = MapCache })
+
+    function BattleCache:reset()
+        MapCache.reset(self)
+        self.lastFlag = nil
+        self.lastV1, self.lastV2, self.lastV3 = nil, nil, nil
+        self.lastVersion = nil
+        self.seenVersion = nil
+        self.lastW, self.lastH = nil, nil
+    end
+
+    function BattleCache:advance()
+        local payload = self.pendingPayload
+        if payload == nil then return false end
+        local n = math.floor(#payload / 22)
+        local nextIndex = self.pendingNext or 0
+        local lastIndex = math.min(n - 1, nextIndex + 127)
+        MapCache.consume(self, payload, self.pendingTexList, nextIndex, lastIndex)
+        self.pendingNext = lastIndex + 1
+        if lastIndex < n - 1 then return false end
+        self.pendingPayload = nil
+        self.pendingTexList = nil
+        self.pendingNext = nil
+        self.texture:update(self.image)
+        if shared.cacheDumpHook then
+            pcall(shared.cacheDumpHook, self.image)
+        end
+        return true
     end
 
     --- 绘制主地图（地面 + 表层 + 建筑深度排序 + 云）
@@ -746,13 +911,114 @@ local function build(bridge, sh)
         MR.drawScene(sceneId, x, y, offX, offY, playerPic)
     end
 
+    local function drawCachedBattleGround(MR, x, y)
+        local version = battleGroundVersion
+        local w, h = bridge.width(), bridge.height()
+        local changed = BattleGroundCache.lastX ~= x or BattleGroundCache.lastY ~= y
+            or BattleGroundCache.lastW ~= w or BattleGroundCache.lastH ~= h
+            or BattleGroundCache.lastVersion ~= version
+            or BattleGroundCache.dirty or not BattleGroundCache.texture
+        local cacheHit = not changed
+        if changed then
+            cacheHit = BattleGroundCache:capture({ 0, 0, w, h }, function()
+                MR.drawBattleGround(x, y)
+            end)
+            if cacheHit then
+                BattleGroundCache.dirty = false
+                BattleGroundCache.lastX, BattleGroundCache.lastY = x, y
+                BattleGroundCache.lastW, BattleGroundCache.lastH = w, h
+                BattleGroundCache.lastVersion = version
+            end
+        end
+        if cacheHit and (not BattleGroundCache.gpuActive or BattleGroundCache.gpuReady) then
+            BattleGroundCache:drawQuad()
+        else
+            MR.drawBattleGround(x, y)
+        end
+    end
+
     --- 绘制战斗地图（flag 0..5 见 map_render.drawBattle 的注释）
     function M.drawBattle(flag, x, y, v1, v2, v3)
         local MR = mapRender()
         if type(MR.drawBattle) ~= "function" then
-            error("map_render.drawMain missing", 2)
+            error("map_render.drawBattle missing", 2)
         end
-        MR.drawBattle(flag, x, y, v1, v2, v3)
+        if not cacheEnabled() then
+            MR.drawBattle(flag, x, y, v1, v2, v3)
+            return
+        end
+        if shared.drawLoop ~= true then return end
+
+        local version = battleMapVersion
+        local w, h = bridge.width(), bridge.height()
+        for _, cache in ipairs({ BattleCache, BattleGroundCache }) do
+            if cache.gpuCaptured then
+                cache.gpuReady = true
+                cache.gpuCaptured = false
+            elseif cache.nativeGpu and not cache.gpuActive and cache.texture ~= nil
+                    and cache.pendingPayload == nil then
+                cache.gpuRetries = (cache.gpuRetries or 0) + 1
+                cache.texture, cache.image = nil, nil
+                if cache.gpuRetries > 2 then cache.nativeGpu = false end
+            end
+        end
+        BattleCache.seenVersion = version
+        if BattleCache.pendingPayload ~= nil and BattleCache:advance() then
+            local key = BattleCache.pendingKey
+            BattleCache.pendingKey = nil
+            BattleCache.dirty = false
+            BattleCache.lastFlag = key.flag
+            BattleCache.lastX, BattleCache.lastY = key.x, key.y
+            BattleCache.lastW, BattleCache.lastH = key.w, key.h
+            BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = key.v1, key.v2, key.v3
+            BattleCache.lastVersion = key.version
+        end
+        if flag == 0 or flag == 5 then
+            local hit = BattleCache.texture and BattleCache.lastVersion == version
+                and BattleCache.lastX == x and BattleCache.lastY == y
+                and BattleCache.lastW == w and BattleCache.lastH == h
+                and BattleCache.lastFlag == flag
+                and BattleCache.lastV1 == v1 and BattleCache.lastV2 == v2
+                and BattleCache.lastV3 == v3 and not BattleCache.dirty
+            if hit then
+                drawCachedBattleGround(MR, x, y)
+                BattleCache:drawQuad()
+                return
+            end
+            -- 地面已由 BattleGroundCache 单独缓存；这里只捕获透明覆盖层，
+            -- 避免每张静态战斗帧把 6000+ 地面格重复合成一次。
+            if BattleCache.pendingPayload == nil then
+                BattleCache.deferCapture = true
+                BattleCache.pendingKey = {
+                    flag = flag, x = x, y = y, w = w, h = h,
+                    v1 = v1, v2 = v2, v3 = v3, version = version,
+                }
+                local captured = BattleCache:capture({ 0, 0, w, h }, function()
+                    MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+                end)
+                BattleCache.deferCapture = false
+                if captured then
+                    BattleCache.pendingKey = nil
+                    BattleCache.dirty = false
+                    BattleCache.lastFlag = flag
+                    BattleCache.lastX, BattleCache.lastY = x, y
+                    BattleCache.lastW, BattleCache.lastH = w, h
+                    BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = v1, v2, v3
+                    BattleCache.lastVersion = version
+                    drawCachedBattleGround(MR, x, y)
+                    if not BattleCache.gpuActive or BattleCache.gpuReady then
+                        BattleCache:drawQuad()
+                    else
+                        MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+                    end
+                    return
+                elseif BattleCache.pendingPayload == nil then
+                    BattleCache.pendingKey = nil
+                end
+            end
+        end
+        drawCachedBattleGround(MR, x, y)
+        MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
     end
 
     --- **调试后门**：强制下一次绘制全量重建缓存
@@ -763,6 +1029,8 @@ local function build(bridge, sh)
     -- 归 0 则是失效逻辑漏了某个状态变化。
     function M._mapCacheReset()
         MapCache:reset()
+        BattleCache:reset()
+        BattleGroundCache:reset()
         return true
     end
 

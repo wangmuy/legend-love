@@ -1,5 +1,17 @@
 extends Node2D
 
+class CacheCanvas extends Node2D:
+	var commands: Array = []
+	var opaque := false
+	var cache_size := Vector2i.ZERO
+
+	func _draw() -> void:
+		if opaque:
+			draw_rect(Rect2(0, 0, cache_size.x, cache_size.y), Color.BLACK)
+		for command in commands:
+			if command != null:
+				draw_texture_rect_region(command[0], command[1], command[2], command[3])
+
 # Godot 宿主 —— 把 Godot 的能力桥接给 Lua，并驱动 Lua 的每帧循环。
 #
 # 分层（对称于 game/engine-love2d/）：
@@ -214,6 +226,9 @@ func _run_game() -> void:
 		var g = lua.globals["GODOT"]
 		if g != null:
 			g["batch_flush"] = _batch_flush
+			g["cache_blend"] = _cache_blend
+			g["cache_surface"] = _cache_surface
+			g["cache_render"] = _cache_render
 			print("[host] batch_flush installed")
 
 # ---------------------------------------------------------------------------
@@ -278,6 +293,137 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 				Rect2(sx, sy, sw, sh), col)
 		else:
 			draw_texture_rect(tex, Rect2(x, y, w, h), false, col)
+	return true
+
+func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
+		last_index: int, cx1: int, cy1: int, cx2: int, cy2: int, mask_binary: bool) -> bool:
+	if dest == null or b64.is_empty():
+		return false
+	var bytes := Marshalls.base64_to_raw(b64)
+	var n: int = bytes.size() / 22
+	var first: int = max(0, first_index)
+	var last: int = min(n - 1, last_index)
+	var alpha_cache := {}
+	for i in range(first, last + 1):
+		var o: int = i * 22
+		var slot: int = bytes[o + 12] | (bytes[o + 13] << 8)
+		if slot >= sources.size() or sources[slot] == null:
+			return false
+	for i in range(first, last + 1):
+		var o: int = i * 22
+		var x: int = bytes[o] | (bytes[o + 1] << 8)
+		if x >= 32768: x -= 65536
+		var y: int = bytes[o + 2] | (bytes[o + 3] << 8)
+		if y >= 32768: y -= 65536
+		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
+		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
+		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
+		var slot: int = bytes[o + 12] | (bytes[o + 13] << 8)
+		var sx: int = bytes[o + 14] | (bytes[o + 15] << 8)
+		var sy: int = bytes[o + 16] | (bytes[o + 17] << 8)
+		var sw: int = bytes[o + 18] | (bytes[o + 19] << 8)
+		var sh: int = bytes[o + 20] | (bytes[o + 21] << 8)
+		if sw == 0xFFFF or sh == 0xFFFF:
+			sx = 0
+			sy = 0
+			sw = w
+			sh = h
+		var dx1: int = max(x, cx1)
+		var dy1: int = max(y, cy1)
+		var dx2: int = min(x + w, cx2)
+		var dy2: int = min(y + h, cy2)
+		if dx2 <= dx1 or dy2 <= dy1 or sw <= 0 or sh <= 0:
+			continue
+		var source: Image = sources[slot]
+		var src_rect := Rect2i(sx + dx1 - x, sy + dy1 - y, dx2 - dx1, dy2 - dy1)
+		if col != Color.WHITE:
+			source = source.get_region(src_rect)
+			for py in range(source.get_height()):
+				for px in range(source.get_width()):
+					var p := source.get_pixel(px, py)
+					source.set_pixel(px, py, col * p)
+			src_rect = Rect2i(0, 0, source.get_width(), source.get_height())
+		elif mask_binary:
+			var source_id: int = source.get_instance_id()
+			var rects: Dictionary = alpha_cache.get(source_id, {})
+			alpha_cache[source_id] = rects
+			var full_rect := Rect2i(sx, sy, sw, sh)
+			var binary: bool = rects.get(full_rect, false)
+			if not rects.has(full_rect):
+				binary = source.get_region(full_rect).detect_alpha() == 1
+				rects[full_rect] = binary
+			if binary:
+				dest.blit_rect_mask(source, source, src_rect, Vector2i(dx1, dy1))
+				continue
+		dest.blend_rect(source, src_rect, Vector2i(dx1, dy1))
+	return true
+
+var _cache_viewports := {}
+
+func _cache_surface(cache_key: String, width: int, height: int) -> Texture2D:
+	var entry: Dictionary = _cache_viewports.get(cache_key, {})
+	var viewport: SubViewport = entry.get("viewport")
+	if viewport == null:
+		viewport = SubViewport.new()
+		viewport.disable_3d = true
+		viewport.use_hdr_2d = get_window().use_hdr_2d
+		viewport.canvas_item_default_texture_filter = get_window().canvas_item_default_texture_filter
+		viewport.snap_2d_transforms_to_pixel = get_window().snap_2d_transforms_to_pixel
+		viewport.snap_2d_vertices_to_pixel = get_window().snap_2d_vertices_to_pixel
+		viewport.transparent_bg = true
+		viewport.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		viewport.gui_disable_input = true
+		var canvas_node := CacheCanvas.new()
+		viewport.add_child(canvas_node)
+		add_child(viewport)
+		entry["viewport"] = viewport
+		entry["canvas"] = canvas_node
+		_cache_viewports[cache_key] = entry
+	if viewport.size != Vector2i(width, height):
+		viewport.size = Vector2i(width, height)
+	entry["canvas"].cache_size = viewport.size
+	var texture := viewport.get_texture()
+	if texture == null:
+		push_warning("[host] cache viewport texture not ready: " + cache_key)
+	return texture
+
+func _cache_render(cache_key: String, b64: String, textures: Array, opaque: bool) -> bool:
+	var entry: Dictionary = _cache_viewports.get(cache_key, {})
+	var canvas: CacheCanvas = entry.get("canvas")
+	var viewport: SubViewport = entry.get("viewport")
+	if canvas == null or viewport == null or b64.is_empty():
+		return false
+	var bytes := Marshalls.base64_to_raw(b64)
+	var n: int = bytes.size() / 22
+	var commands: Array = []
+	commands.resize(n)
+	for i in range(n):
+		var o: int = i * 22
+		var x: int = bytes[o] | (bytes[o + 1] << 8)
+		if x >= 32768: x -= 65536
+		var y: int = bytes[o + 2] | (bytes[o + 3] << 8)
+		if y >= 32768: y -= 65536
+		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
+		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
+		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
+		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) - 1
+		if slot < 0 or slot >= textures.size() or textures[slot] == null:
+			continue
+		var sx: int = bytes[o + 14] | (bytes[o + 15] << 8)
+		var sy: int = bytes[o + 16] | (bytes[o + 17] << 8)
+		var sw: int = bytes[o + 18] | (bytes[o + 19] << 8)
+		var sh: int = bytes[o + 20] | (bytes[o + 21] << 8)
+		var texture: Texture2D = textures[slot]
+		var source_rect := Rect2(sx, sy, sw, sh)
+		if sw == 0xFFFF or sh == 0xFFFF:
+			source_rect = Rect2(0, 0, texture.get_width(), texture.get_height())
+		commands[i] = [texture, Rect2(x, y, w, h), source_rect, col]
+	canvas.commands = commands
+	canvas.opaque = opaque
+	viewport.transparent_bg = not opaque
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	canvas.queue_redraw()
 	return true
 
 func _process(delta: float) -> void:

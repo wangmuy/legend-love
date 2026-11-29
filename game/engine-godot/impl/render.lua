@@ -29,9 +29,8 @@
 --   ③ Godot 没有 LÖVE 那样的全局 scissor，裁剪要经 RenderingServer 设在
 --      canvas item 上（见 M.setClip 的坐标假设说明）。
 --
--- **绘制时机**：本文件所有 draw_* 调用只在宿主 `_draw()` 调用栈内有效；
--- 在 `_draw()` 外调用不报错、不警告、什么都不画。`shared.drawLoop` 记录这个
--- 状态，但它**不做硬拦截**（理由见 M.beginFrame 的注释）。
+-- **绘制时机**：所有 draw_* 只在宿主 `_draw()` 调用栈内有效。
+-- `shared.drawLoop == false` 时丢弃本次命令，避免 Godot 报错；宿主下一帧完整重绘。
 
 local A, B = ...
 
@@ -179,11 +178,10 @@ local function build(Bridge, shared)
 
     local warnedOutsideDraw = false
 
-    --- 在 _draw 调用栈外绘制时打印一次诊断（不拦截、不抛错）
-    -- @param fnName string 契约函数名
+    --- 帧外绘制只丢弃本次命令；宿主下一帧会从游戏状态完整重绘
     local function warnOutsideDraw(fnName)
-        if shared.drawLoop then return end
-        if warnedOutsideDraw then return end
+        if shared.drawLoop ~= false then return false end
+        if warnedOutsideDraw then return true end
         warnedOutsideDraw = true
 
         -- print 在 host.gd:67-72 被换成写 Godot 日志的函数；离线测试环境里是原生 print。
@@ -195,6 +193,7 @@ local function build(Bridge, shared)
                 .. "常见原因：① Boot.draw() 没有在宿主的 _draw() 里调用；"
                 .. "② 逻辑层（update/协程）直接调了绘制函数，而本抽象层要求所有绘制都在帧回调内。")
         end
+        return true
     end
 
     -- ---------------------------------------------------------------------------
@@ -383,7 +382,7 @@ local function build(Bridge, shared)
     end
 
     function M.text(x, y, str, color, size, fontname)
-        warnOutsideDraw("text")
+        if warnOutsideDraw("text") then return end
         flushBatchIfNeeded()
         local node = Bridge.node()
         if node == nil then return end
@@ -465,7 +464,7 @@ local function build(Bridge, shared)
     --
     -- @param color number|table packed int 或 {r=,g=,b=}
     function M.fillRect(x1, y1, x2, y2, color)
-        warnOutsideDraw("fillRect")
+        if warnOutsideDraw("fillRect") then return end
         flushBatchIfNeeded()
         local node = Bridge.node()
         if node == nil then return end
@@ -496,7 +495,7 @@ local function build(Bridge, shared)
     --
     -- @param color number|table 同 fillRect
     function M.rectOutline(x1, y1, x2, y2, color)
-        warnOutsideDraw("rectOutline")
+        if warnOutsideDraw("rectOutline") then return end
         local node = Bridge.node()
         if node == nil then return end
 
@@ -533,7 +532,7 @@ local function build(Bridge, shared)
 
         if x2 < x1 or y2 < y1 then return end
 
-        warnOutsideDraw("drawBackground")
+        if warnOutsideDraw("drawBackground") then return end
         local node = Bridge.node()
         if node == nil then return end
 
@@ -571,16 +570,15 @@ local function build(Bridge, shared)
     -- 「当前是否在 _draw() 调用栈内」—— 因为 Godot 在 _draw 外调 draw_* 会
     -- 静默无效（IMPL_CONTRACT.md 的「三个坑」之 ③）。
     --
-    -- 为什么标志只用于断言/警告、**不在绘制函数里硬拦截**：
-    --   · 硬拦截会把「静默不画」变成「静默不画 + 还多一层分支」，定位难度不降；
-    --   · 宿主或离线工具有可能在 beginFrame 之前先画一帧探针，硬拦截会让这类
-    --     合法用法失效；
-    --   · Boot.draw（framework/boot.lua:196-230）已经用 pcall 包住并保证
-    --     endFrame 一定执行，标志在两个方向上都会被正确置位。
+    -- 为什么标志只用于诊断和帧外早退：
+    --   · 初始化协程会在 Boot.install 阶段同步执行，必然产生帧外绘制；
+    --   · 这些命令在 Godot 中本来无效，早退只是把引擎报错变成静默丢弃；
+    --   · nil 保留给未装载 shared 的离线探针，只有显式 false 才拦截。
     -- 排查黑屏时请读 shared.drawLoop：为 false 就说明绘制调用根本不在
     -- 宿主的 _draw() 里（host.gd:122-132 的 _draw 才是唯一合法入口）。
     function M.beginFrame()
         shared.drawLoop = true
+        shared.drawSerial = (shared.drawSerial or 0) + 1
     end
 
     --- 离开帧绘制回调
