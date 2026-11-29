@@ -16,7 +16,7 @@ game/
     ├── main.tscn / host.gd      ← 宿主：持有节点、_draw、_process、输入泵
     ├── boot_godot.lua           ← 入口装配（对称于 main.lua 的 4 个转发）
     ├── tests/                   ← run_tests.lua + verify_*.gd/.tscn + verify_report.md
-    │                               （无头验证 harness：截图/性能/MOD 目录）
+    │                               （桌面内容、Android 输入、性能/MOD 验证）
     ├── probes/                  ← 一次性像素取证脚本，可随时删除
     ├── engine_godot.lua         ← 组装 19 个模块
     ├── godot_bridge.lua         ← 原子能力（唯一碰 Godot API 的 Lua 层）
@@ -43,9 +43,19 @@ godot --path game
 godot --headless --path game -- --test
 godot --headless --path game -- --test input_manager    # 只跑一个模块
 
-# Android
-godot --headless --path game --export-debug "Android" build/jygame.apk
+# Android debug（从仓库根目录运行）
+bash game/engine-godot/tools/build-android.sh
+# 产物：build/godot-android/jygame-debug.apk
 ```
+
+Android 构建脚本会检查 Godot 4.7.x、对应版本的 `android_debug.apk` 导出模板和
+lua-gdextension 的 arm64 debug 库；可用 `GODOT=/path/to/godot` 指定编译器。
+已有导入缓存时可加 `--no-import` 跳过资源导入。
+
+`tests/verify_android_input.tscn` 是真机输入/动画计时回归场景，直接实例化生产
+`host.gd`，验证虚拟手柄长按连发、松开重置与长帧动画一次更新到末帧。导出前临时把
+`project.godot` 的 `run/main_scene` 指向该场景，安装启动后用
+`adb logcat -d | grep 'VERIFY-ANDROID'` 读取断言；验证后恢复主场景并重新导出游戏 APK。
 
 ## 实测结果（2026-11-25）
 
