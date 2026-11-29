@@ -6,7 +6,7 @@
 - **硬件**：AMD Ryzen 5 5600 / NVIDIA GeForce GTX 1060 6GB / Windows
 - **窗口**：1024×768（`project.godot` 的 viewport 尺寸），vsync 开
 - **验证脚本**：`game/verify_desktop.gd` + `game/verify_desktop.tscn`（保留，供回归）
-- **截图目录**：`game/verify_shots/`（18 张，`.gitignore` 已忽略该目录）
+- **截图目录**：`game/engine-godot/verify_shots/`（18 张，`.gitignore` 已忽略该目录）
 - **未 commit**
 
 运行方式：
@@ -16,12 +16,12 @@ cd /e/github/legend-love/game
 GODOT=/e/godot/Godot_v4.7.2-stable_mono_win64_console.exe
 
 # 完整验证（窗口模式，会生成截图；约 6–8 分钟）
-$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn
+$GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn
 # 只测逻辑（跳过截图）
-$GODOT --headless --path . --main-scene res://engine-godot/verify_desktop.tscn
+$GODOT --headless --path . --main-scene res://engine-godot/tests/verify_desktop.tscn
 # 辅助模式
-$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn -- --quick      # 90 帧后退出，用来隔离「退出时段错误」
-$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn -- --talkdiag   # 只跑到「对 NPC 按空格」，打印全部中间量
+$GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn -- --quick      # 90 帧后退出，用来隔离「退出时段错误」
+$GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn -- --talkdiag   # 只跑到「对 NPC 按空格」，打印全部中间量
 ```
 
 > 结果全部以 `*[VERIFY]*` 前缀打到控制台，末尾有 `断言 PASS=.. FAIL=..` 汇总行。
