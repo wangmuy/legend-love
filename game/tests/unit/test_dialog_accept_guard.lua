@@ -147,6 +147,14 @@ local function installEnv(opts)
     IM.disableInput = false
     IM.getInstance():setKeyRepeat(false)
 
+    -- **SMAP.update 的模态门控会读 ItemAsync / PersonStatusAsync 单例**
+    -- （#3 的修复）：全量跑套件时前面的测试可能在这两个单例里留下
+    -- 「页面开着」的残留状态 → 门控提前 return → 本套件的按键全被吞。
+    -- 与 game_states 同样用 package.loaded 重载隔离。
+    package.loaded["framework.item_async"] = nil
+    package.loaded["framework.person_status_async"] = nil
+    package.loaded["framework.menu_async"] = nil
+
     return saved, events
 end
 
@@ -154,6 +162,9 @@ local function restoreEnv(saved)
     pcall(function() require("framework.game_hooks").clear() end)
     for k, v in pairs(saved) do rawset(_G, k, v) end
     package.loaded["framework.game_states"] = nil
+    package.loaded["framework.item_async"] = nil
+    package.loaded["framework.person_status_async"] = nil
+    package.loaded["framework.menu_async"] = nil
 end
 
 -- 装一段「对话协程」：连续 5 页，每页等一次按键，最后一页结束时把

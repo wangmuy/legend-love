@@ -33,6 +33,8 @@ local Clock = require("framework.clock")
 -- 游戏初始化标志
 local isInitialized = false
 local initCoroutine = nil
+-- 无输入停走计时（秒）——见 update 内的停走判定（帧率无关）
+local noInputSec = 0
 
 -- 获取状态ID的辅助函数
 local function getStateId(stateName)
@@ -415,14 +417,28 @@ function JYMainAdapter.initCoroutine()
 
     -- 注册游戏状态
     GameStates.registerAll()
-    
+
     -- 切换到开始菜单状态
     EventBridge.getInstance():switchState(getStateId("GAME_START"))
-    
+
+    -- **isInitialized 必须在起菜单之前落定**（实测，2026-11-28）：
+    --
+    -- showStartMenuCoroutine 的菜单协程会 yield 等玩家选单，整个「新游戏 →
+    -- 开场 → 进入游戏」流程都跑在它里面 —— initCoroutine 走到这一行就
+    -- **不再前进**，排在它后面的 isInitialized = true 在整个游戏期间都执行不到。
+    --
+    -- 后果（实测探针）：JYMainAdapter.update 第一行 `if not isInitialized then
+    -- return end` 每帧早退 → MyTick 永不累加、SpriteAnim.update 永不推进、
+    -- stopWalkAnim 永不触发 —— 主角「停走回站立」（MyTick==20）整个失效，
+    -- 表现为到站后走路动画迟迟不归位（用户报告 #1）。
+    --
+    -- update 的入口守卫本意是「装配没完成前别跑」，而装配到这里已经完成
+    -- （状态已注册、EngineAPI 已装、菜单状态已切），提前落定是安全的。
+    isInitialized = true
+
     -- 显示开始菜单（使用协程版本的菜单）
     JYMainAdapter.showStartMenuCoroutine()
-    
-    isInitialized = true
+
     EngineAPI.debug.log("JYMainAdapter.initCoroutine completed")
 end
 
@@ -1473,8 +1489,13 @@ function JYMainAdapter.update(dt)
 
     -- 走路动画：时间驱动（port-sprite-animation，ADR-PORT-017）
     --
-    -- 原版逻辑：MyTick 累加到 20（60fps 下 ≈333ms 无输入）→ MyCurrentPic 复位站立。
-    -- 改造后：sprite_anim 每帧按 fps 推进；20 帧无输入时切回 stand 序列。
+    -- 原版逻辑：MyTick 累加到 20（原版 C 主循环 50ms/拍 → 无输入 1s）→ 复位站立。
+    -- 改造后：sprite_anim 每帧按 fps 推进；无输入 0.25s 切回 stand 序列。
+    --
+    -- **停走判定用真实 dt 累计，不用「MyTick==20 帧数」**（实测，2026-11-28）：
+    -- 20 个渲染帧在 LÖVE 60fps = 0.33s、Godot 24fps ≈ 0.83s —— 同一份代码
+    -- 两个引擎差 2.5 倍，Godot 上表现为「到站后原地踏步将近 1 秒才停」
+    -- （用户报告 #1）。0.25s 对两个引擎手感一致，且比原版 1s 利落。
     --
     -- **注意**：advanceWalkAnim 由移动路径调用（"开始走"），
     -- 这里只负责"时间推进"与"停走回站立"。
@@ -1492,13 +1513,47 @@ function JYMainAdapter.update(dt)
             SpriteAnim.update(dt)
         end
 
-        if JY.MyTick == 20 then
+        -- 无输入计时：MyTick 被任意按键/步进清零（game_states / auto_move），
+        -- 这里按 dt 重新累计；0.12s 无输入 → 回站立。
+        --
+        -- **方向键仍按住时不站定**（实测，2026-11-28）：按住方向键期间
+        -- keyStates 保持 true（holdingDir 检查），重复动作本来就会持续清
+        -- MyTick；松开后 keyStates 清零 → 正常走计时 → 站立。
+        --
+        -- **阈值 0.12s**（用户实测 #1，2026-11-28：原 0.25s 时「到目标位置
+        -- 停下来后还有几百毫秒的走动动画」）：单次按键走一步后，走路序列
+        -- 还会循环 0.25s 才收站立 —— 体感是「人停了腿还在倒腾」。0.12s
+        -- 收得干脆；按住键的场景由 holdingDir 兜住（keyStates 在按住期间
+        -- 为 true），不会闪站立。
+        if JY.MyTick == 0 then
+            noInputSec = 0
+        else
+            noInputSec = noInputSec + dt
+        end
+        local holdingDir = false
+        do
+            local okIM, IM = pcall(require, "framework.input_manager")
+            if okIM and IM then
+                local inst = IM.getInstance()
+                local dirCodes = { 1073741903, 1073741904, 1073741905, 1073741906 }
+                for _, code in ipairs(dirCodes) do
+                    if inst:isKeyDown(code) then
+                        holdingDir = true
+                        break
+                    end
+                end
+            end
+        end
+        if holdingDir then
+            noInputSec = 0
+        elseif noInputSec >= 0.12 then
             local okHooks, GameHooks = pcall(require, "framework.game_hooks")
             if okHooks and GameHooks and GameHooks.stopWalkAnim then
                 GameHooks.stopWalkAnim()
             end
             JY.MyCurrentPic = 0
             JY.MyTick = 0
+            noInputSec = 0
         end
     end
     

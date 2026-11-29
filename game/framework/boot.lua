@@ -242,6 +242,22 @@ function Boot.quit()
         pcall(JYMainAdapter.reset)
     end
     installed = false
+    -- **退出前释放引擎对象引用**（Godot exit 139 根因修复，2026-11-28）：
+    -- Lua 堆里持有大量 Godot 对象引用（Texture2D 句柄、batch_flush Callable、
+    -- 宿主节点等）。LuaState 析构时 GC 会对这些 Godot 代理跑 finalizer，
+    -- 与 Godot 的关停顺序冲突 → segfault（exit 139，每次退出必现）。
+    -- 在 Boot.quit（安静上下文）里先把模块表/全局清空并强制 GC，让 Godot
+    -- 侧引用在 lua.free() 之前交还，析构变成空操作。
+    pcall(function()
+        rawset(_G, "EngineAPI", nil)
+        rawset(_G, "JY", nil)
+        rawset(_G, "CC", nil)
+        rawset(_G, "CONFIG", nil)
+        rawset(_G, "Byte", nil)
+        package.loaded = {}
+        collectgarbage("collect")
+        collectgarbage("collect")
+    end)
     return true
 end
 

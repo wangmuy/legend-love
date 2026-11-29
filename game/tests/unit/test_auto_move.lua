@@ -471,6 +471,23 @@ local function setupMoveEnv(mapKind)
 
     package.loaded["framework.auto_move"] = nil
     package.loaded["framework.game_states"] = nil
+    -- **SMAP/MMAP.update 的模态门控会读 ItemAsync / PersonStatusAsync 单例**
+    -- （#3 的修复）：全量套件里前面的测试可能在单例里留下「页面开着」的
+    -- 残留 → 门控提前 return → 走路动画/移动断言拿到陈旧贴图。重载隔离。
+    package.loaded["framework.item_async"] = nil
+    package.loaded["framework.person_status_async"] = nil
+    package.loaded["framework.menu_async"] = nil
+    -- **走路动画的 _G 状态也要清**（jymain_adapter advanceWalkAnim 的
+    -- handle/seqId 全局）：前面套件（sprite_anim）残留的右行走序列会让
+    -- `playingSeq == seqId` → 不重播 → getFrameId 返回续走的帧号（2509），
+    -- 「切到右向帧区间」断言失败。清空让本套件从全新 handle 开始（与
+    -- 单模块运行一致）。
+    rawset(_G, "__walkAnimHandle", nil)
+    rawset(_G, "__walkAnimSeqId", nil)
+    -- **sprite_anim 模块本身也要重载**：handle 表（handles[handleId]）在
+    -- 模块内部，前一套件留下的 handle.seqId == 右行走时，play() 的
+    -- 「同序列不重播」守卫会跳过帧复位 —— 只清 _G 镜像不够（实测）。
+    package.loaded["framework.sprite_anim"] = nil
     return require("framework.auto_move"), require("framework.game_states"), saved
 end
 

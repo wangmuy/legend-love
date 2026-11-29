@@ -153,6 +153,16 @@ function PersonStatusAsync.isActive()
     return currentStatus ~= nil
 end
 
+--- 当前页码（verify / 排障用）
+--
+-- verify 场景 8b 原来只检查 isActive 还为 true —— 翻页失效（#3）时该
+-- 检查照样通过，bug 因此漏网。页码必须可观测才能写出真检查。
+--
+-- @return number 1..pagenum；页面未打开时返回 0
+function PersonStatusAsync.currentPage()
+    return currentStatus and currentStatus.page or 0
+end
+
 --- 状态框的几何（与 ShowPersonStatus_sub 逐字一致）
 --
 -- jymain.lua:ShowPersonStatus_sub 里：

@@ -83,7 +83,6 @@ end
 local GODOT_GLOBALS = {
     -- 图形
     "Image", "ImageTexture", "FontFile", "Color", "Rect2", "Vector2",
-    "Rect2i", "Vector2i",
     "RenderingServer", "ThemeDB", "CanvasItem",
     -- 资源加载：导出后 png/ttf/wav 都被导入成 .ctex/.fontdata/.import，
     -- 原始文件不在包里 → 必须用 ResourceLoader 才能取到
@@ -177,8 +176,11 @@ function M.install()
     local ok = Boot.install({
         quit = function()
             local node = g.host_node
-            if node and node.get_tree then
-                node.get_tree().quit()
+            -- **有序退出**：请求宿主释放 LuaState（宿主 deferred 到下一帧
+            -- 清理并退出进程）。这里**绝不能再碰任何 Lua 代码** —— 释放后
+            -- 本回调的剩余代码会在已释放的 VM 上执行（崩溃）。
+            if node and node.has_method and node:has_method("releaseLuaNow") then
+                node:releaseLuaNow()
             end
             return true
         end,

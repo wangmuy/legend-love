@@ -271,8 +271,11 @@ function stepAutoMoveMMap()
     -- 走路动画每 20 帧会「闪一下站立姿势」，看起来一顿一顿的。
     JY.MyTick = 0
 
-    GameHooks.advanceWalkAnim()
+    -- 先转身再推进走路动画（用户实测 #2，2026-11-28）：advanceWalkAnim
+    -- 按「人方向」切换序列，旧顺序（先推进后转身）会让转身那一步播
+    -- 旧方向的行走序列，表现为「先朝旧方向走一下，再转身」。
     JY.Base["人方向"] = direct
+    GameHooks.advanceWalkAnim()
     JY.Base["人X"] = nextPt.x
     JY.Base["人Y"] = nextPt.y
     JY.oldMMapX = -1
@@ -323,8 +326,9 @@ function stepAutoMoveSMAP()
 
     JY.MyTick = 0    -- 与键盘路径一致，保持走路动画连续（见 MMAP 分支注释）
 
-    GameHooks.advanceWalkAnim()
+    -- 先转身再推进（同 stepAutoMoveMMap 的 #2 修复）
     JY.Base["人方向"] = direct
+    GameHooks.advanceWalkAnim()
     JY.Base["人X1"] = nextPt.x
     JY.Base["人Y1"] = nextPt.y
     JY.oldSMapX = -1
@@ -404,6 +408,15 @@ handlers["GAME_MMAP"] = {
         -- 初始化主地图
         -- 注意：需要加载地图数据，否则会导致黑屏
         Init_MMap()
+
+        -- **图集预热**（同 GAME_SMAP.enter 的说明）：mmap sheet（1.3MB）
+        -- 的首次加载若发生在首个 drawMain，会给「走出家门→大地图」的
+        -- 过渡再加 ~300ms。预热挪进 enter。必须走 M.warmup（缓存守卫会
+        -- 让直接调 drawMain 早退）。
+        pcall(function()
+            if EngineAPI.map.warmup == nil then return end
+            EngineAPI.map.warmup("main", JY.Base["人X"], JY.Base["人Y"], JY.MyPic)
+        end)
     end,
     
     -- 状态退出时调用
@@ -420,6 +433,22 @@ handlers["GAME_MMAP"] = {
     update = function(dt)
         -- 如果有活动菜单，不处理游戏输入
         if MenuAsync.hasActiveMenu() then
+            return
+        end
+
+        -- 物品/状态等**协程型模态页**打开期间，本状态不得消费动作队列
+        -- （用户实测 #3，2026-11-28）：这些页不在 MenuStateMachine 里，
+        -- hasActiveMenu 拦不住；它们靠 disableInput=true 挡地图吃键，但
+        -- GAME_SMAP.update 每帧把 disableInput 覆写回 false（见 SMAP 分支
+        -- 的动画门控），门控被打穿 → 主角在页面底下移动、页面自己的
+        -- 翻页输入被地图抢走。这里显式让路（惰性 require 防循环依赖，
+        -- item_async/person_status_async 反向依赖 menu_async）。
+        local okIA, ItemAsync = pcall(require, "framework.item_async")
+        if okIA and ItemAsync.isActive and ItemAsync.isActive() then
+            return
+        end
+        local okPS, PersonStatusAsync = pcall(require, "framework.person_status_async")
+        if okPS and PersonStatusAsync.isActive and PersonStatusAsync.isActive() then
             return
         end
 
@@ -492,10 +521,11 @@ handlers["GAME_MMAP"] = {
         
         local x, y
         if direct ~= -1 then
+            -- 先转身再推进（#2，见 stepAutoMoveMMap 同款注释）
+            JY.Base["人方向"] = direct
             GameHooks.advanceWalkAnim()
             x = JY.Base["人X"] + CC.DirectX[direct + 1]
             y = JY.Base["人Y"] + CC.DirectY[direct + 1]
-            JY.Base["人方向"] = direct
         else
             x = JY.Base["人X"]
             y = JY.Base["人Y"]
@@ -579,6 +609,23 @@ handlers["GAME_SMAP"] = {
         local t = PerfLog.begin("GAME_SMAP.enter.Init_SMap(" .. tostring(showname) .. ")")
         Init_SMap(showname)
         PerfLog.finish(t)
+
+        -- **图集预热**（用户报「开场软体娃娃动画没播放完整」+「属性确认→进家
+        -- 2s」）：Init_SMap 之后、开场事件之前，把本场景要用的图集 sheet
+        -- 先加载掉。开场动画 instruct_27 的 startTime 在事件里立刻取，若
+        -- 首个 drawScene 才加载 sheet（Godot ~340ms 起步、冷盘秒级），
+        -- 时间制动画会大面积跳帧甚至整段瞬间结束、停在中间帧。
+        -- **必须走 M.warmup**：缓存开启时 drawScene 的 cache guard 直接早退，
+        -- 直接调 drawScene 预热是空操作（实测）。LÖVE 不实现 warmup，
+        -- 自动跳过（LÖVE 本来就快，且 love.graphics 在 love.draw 之外不可靠）。
+        pcall(function()
+            if EngineAPI.map.warmup == nil then return end
+            local x0 = JY.SubSceneX + JY.Base["人X1"] - 1
+            local y0 = JY.SubSceneY + JY.Base["人Y1"] - 1
+            local x = limitX(x0, CC.SceneXMin, CC.SceneXMax) - JY.Base["人X1"]
+            local y = limitX(y0, CC.SceneYMin, CC.SceneYMax) - JY.Base["人Y1"]
+            EngineAPI.map.warmup("scene", JY.SubScene, JY.Base["人X1"], JY.Base["人Y1"], x, y, JY.MyPic)
+        end)
     end,
     
     exit = function()
@@ -616,7 +663,20 @@ handlers["GAME_SMAP"] = {
         if MenuAsync.hasActiveMenu() then
             return
         end
-        
+
+        -- 物品/状态等协程型模态页让路（与 GAME_MMAP.update 同一问题、
+        -- 同一修法，见该处的注释；SMAP 还多一层：本函数下面的动画门控
+        -- 每帧覆写 disableInput，模态页设的 true 存不住，必须靠这里显式
+        -- 让路）。
+        local okIA, ItemAsync = pcall(require, "framework.item_async")
+        if okIA and ItemAsync.isActive and ItemAsync.isActive() then
+            return
+        end
+        local okPS, PersonStatusAsync = pcall(require, "framework.person_status_async")
+        if okPS and PersonStatusAsync.isActive and PersonStatusAsync.isActive() then
+            return
+        end
+
         -- 检查是否正在播放动画，如果是则禁用输入
         local InputManager = require("framework.input_manager")
         if JY.AnimationState.active then
@@ -642,6 +702,16 @@ handlers["GAME_SMAP"] = {
                 frameDur = 1
             end
             local frameIndex = math.floor(elapsed / frameDur)
+            -- **每次 update 至多推进一帧**（2026-11-28，用户报「开场软体娃娃
+            -- 动画没播放完整」）：纯时间制遇到长帧卡顿（如图集 sheet 首次
+            -- 加载 ~340ms）会一次跳过 2-3 帧，动画缺段。原版是逐帧
+            -- WaitFrame 的阻塞循环，永不跳帧 —— 这里对齐：单帧至多 +1，
+            -- 卡顿把总时长拉长（每帧 150ms，视觉上是动画播得久一点，
+            -- 而不是缺帧）。
+            if anim.lastFrameIndex == nil or frameIndex > anim.lastFrameIndex + 1 then
+                frameIndex = (anim.lastFrameIndex or 0) + 1
+            end
+            anim.lastFrameIndex = frameIndex
             local i = anim.startFrame + frameIndex * 2
             
             if i > anim.endFrame then
@@ -876,10 +946,11 @@ handlers["GAME_SMAP"] = {
         end
         
         if direct ~= -1 then
+            -- 先转身再推进（#2，见 stepAutoMoveMMap 同款注释）
+            JY.Base["人方向"] = direct
             GameHooks.advanceWalkAnim()
             x = JY.Base["人X1"] + CC.DirectX[direct + 1]
             y = JY.Base["人Y1"] + CC.DirectY[direct + 1]
-            JY.Base["人方向"] = direct
         else
             x = JY.Base["人X1"]
             y = JY.Base["人Y1"]

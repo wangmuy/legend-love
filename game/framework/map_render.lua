@@ -46,6 +46,18 @@ local function api()
     return rawget(_G, "EngineAPI")
 end
 
+--- C 语言整除语义（向零截断）
+--
+-- 原版 mainmap.c 的循环边界是 C 整数除法：`-384/18 = -21`（向零）。
+-- Lua 的 `/` 是浮点、`math.floor(-21.33) = -22` —— 差 1 会让循环多覆盖
+-- 一整行/一整列 (i1,j1)，把**地图数据里本就存在、但原版循环根本不画的
+-- 边缘瓦片**画了出来（实测：河洛客栈左上/左下多余草皮条带，Love 与
+-- Godot 同现，因为边界计算在 framework 层）。
+local function cdiv(a, b)
+    local q = a / b
+    if q < 0 then return math.ceil(q) else return math.floor(q) end
+end
+
 --- 限制 x 的范围（与 `script/jyconst.lua:limitX` 逐字一致）
 -- 复制而非引用：framework 不能调 script 全局（gate STEP F 的硬约束）。
 local function limitX(x, minv, maxv)
@@ -218,7 +230,13 @@ end
 --
 -- 战斗武功效果用 `drawTileFrom(3, v3, ...)`（特效档案 3），
 -- 替身贴图用 `drawTileFrom(v2, v1, ...)`（动态档案编号）。
-local function drawTileFrom(atlasId, picnum, x, y, flags, alpha)
+    -- **spriteAtlas 必须先在这里前向声明**：drawTileFrom 在其定义之前就调用
+    -- 它。Lua 的 local 作用域从声明点开始 —— 不先声明的话，这里的
+    -- `spriteAtlas()` 会被编译成**全局读**，严格全局模式（jymain_adapter 给
+    -- _G 装的元表）下抛 "attempt read read to undeclared variable spriteAtlas"。
+    -- 实测（2026-11-28 桌面全量验证）：战斗一画武功效果就每次 +2 条 FATAL。
+    local spriteAtlas
+    local function drawTileFrom(atlasId, picnum, x, y, flags, alpha)
     local SA = spriteAtlas()
     if not SA then return false end
     return SA.draw(atlasId, picnum, x, y, flags or 0, alpha)
@@ -236,8 +254,8 @@ end
 --
 -- 惰性初始化而不是顶层 require：sprite_atlas 依赖 EngineAPI（它可能在
 -- map_render 被 require 时还没装好），顶层 require 会拿到半初始化的表。
-local _SA = nil
-local function spriteAtlas()
+    local _SA = nil
+    spriteAtlas = function()
     if _SA == nil then
         local ok, m = pcall(require, "framework.sprite_atlas")
         _SA = ok and m or false
@@ -289,11 +307,11 @@ function MapRender.drawMain(x, y, mypic)
     if rect.h == nil then rect.h = CONFIG.Height end
 
     -- 根据 clip 确定循环参数。提高绘制速度
-    local istart = math.floor((rect.x - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) - 1 - CONFIG.MMapAddX
-    local iend = math.floor((rect.x + rect.w - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) + 1 + CONFIG.MMapAddX
+    local istart = cdiv(rect.x - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) - 1 - CONFIG.MMapAddX
+    local iend = cdiv(rect.x + rect.w - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) + 1 + CONFIG.MMapAddX
 
-    local jstart = math.floor((rect.y - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) - 1
-    local jend = math.floor((rect.y + rect.h - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) + 1
+    local jstart = cdiv(rect.y - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) - 1
+    local jend = cdiv(rect.y + rect.h - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) + 1
 
     -- 建筑排序
     MapRender.buildingSort(x, y, mypic)
@@ -397,14 +415,22 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
     if rect.h == nil then rect.h = CONFIG.Height end
 
     -- 根据 clip 确定循环参数。提高绘制速度
-    local istart = math.floor((rect.x - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) - 1 - CONFIG.SMapAddX
-    local iend = math.floor((rect.x + rect.w - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) + 1 + CONFIG.SMapAddX
+    local istart = cdiv(rect.x - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) - 1 - CONFIG.SMapAddX
+    local iend = cdiv(rect.x + rect.w - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) + 1 + CONFIG.SMapAddX
 
-    local jstart = math.floor((rect.y - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) - 1
-    local jend = math.floor((rect.y + rect.h - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) + 1
+    local jstart = cdiv(rect.y - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) - 1
+    local jend = cdiv(rect.y + rect.h - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) + 1
 
     EngineAPI.render.fillRect(0, 0, 0, 0, 0)
 
+    -- 两趟循环包进**一个瓦片批次**（godot-map-cache-and-png-atlas Stage A）：
+    -- ① 视口缓存的捕获靠 endBatch → consume 收绘制清单，drawScene 不进
+    --    批次就什么都吃不到（实测 SMAP 缓存 diff=597027 px，整屏不一致）；
+    -- ② 顺带把 SMAP 稳态从 ~2500 次直绘收敛成 1 次 flush（与 drawMain
+    --    同一待遇）。fillRect 在批外（render.fillRect 会先冲批次）。
+    -- clip 在批内恒定（两趟循环之间没有 setClip）。
+    -- 引擎不支持批处理时 wrap 直接执行 fn，渲染输出逐字节不变。
+    RenderBatch.wrap("tile", function()
     -- ① 地面层
     for j = 0, 2 * jend - 2 * jstart + CONFIG.SMapAddY do
         for i = istart, iend do
@@ -465,6 +491,8 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
         end
     end
 
+    end)  -- RenderBatch.wrap("tile")
+
     if oldClip then
         EngineAPI.render.setClip(oldClip.x, oldClip.y,
                                  oldClip.x + oldClip.w, oldClip.y + oldClip.h)
@@ -510,14 +538,21 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
     if rect.h == nil then rect.h = CONFIG.Height end
 
     -- 根据 clip 确定循环参数。提高绘制速度
-    local istart = math.floor((rect.x - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) - 1 - CONFIG.WMapAddX
-    local iend = math.floor((rect.x + rect.w - math.floor(CONFIG.Width / 2)) / (2 * CONFIG.XScale)) + 1 + CONFIG.WMapAddX
+    local istart = cdiv(rect.x - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) - 1 - CONFIG.WMapAddX
+    local iend = cdiv(rect.x + rect.w - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) + 1 + CONFIG.WMapAddX
 
-    local jstart = math.floor((rect.y - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) - 1
-    local jend = math.floor((rect.y + rect.h - math.floor(CONFIG.Height / 2)) / (2 * CONFIG.YScale)) + 1
+    local jstart = cdiv(rect.y - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) - 1
+    local jend = cdiv(rect.y + rect.h - math.floor(CONFIG.Height / 2), 2 * CONFIG.YScale) + 1
 
     EngineAPI.render.fillRect(0, 0, 0, 0, 0)
 
+    -- 三个循环包进**一个瓦片批次**（2026-11-28，战斗 11.9fps → 修）：
+    -- drawBattle 此前未批处理，Godot 上每瓦片一次独立 draw_texture_rect
+    -- （战斗帧 ~4400 个 canvas item）→ frame=83ms（实测 fps=11.9，用户对比
+    -- LÖVE 报「战斗不流畅」）。批内顺序即绘制顺序，移动范围高亮的 alpha
+    -- 混合同样成立。clip 在批内恒定（三个循环之间无 setClip）。
+    -- 引擎不支持批处理时 wrap 直接执行 fn，渲染输出逐字节不变。
+    RenderBatch.wrap("tile", function()
     -- 绘战斗地面
     for j = 0, 2 * jend - 2 * jstart + CONFIG.WMapAddY do
         for i = istart, iend do
@@ -630,6 +665,7 @@ function MapRender.drawBattle(flag, x, y, v1, v2, v3)
             end
         end
     end
+    end)  -- RenderBatch.wrap("tile")
 end
 
 --- 重置排序状态（测试用）

@@ -171,9 +171,12 @@ function TestWaitForTime.testSourceHasDeadlineCheck()
         "waitForTime 应使用 deadline（原实现记录了 startTime 但从未使用）")
 
     -- update 里必须有 deadline 判断
+    --
+    -- 窗口取 4500：update 的恢复逻辑前面可能有较长的键唤醒/配对摘除代码
+    -- （#5/#3 的 purge 注释块），3000 会把 deadline 判定挤出窗口。
     local updStart = src:find("function CoroutineScheduler:update", 1, true)
     TestHelper.assertNotNil(updStart, "应找到 update")
-    local updBody = src:sub(updStart, updStart + 3000)
+    local updBody = src:sub(updStart, updStart + 4500)
     TestHelper.assertNotNil(updBody:find("deadline", 1, true),
         "update 的恢复逻辑应检查 deadline")
 end

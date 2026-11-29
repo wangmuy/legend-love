@@ -130,6 +130,12 @@ function CoroutineScheduler:start(id, ...)
         info.status = "error"
         info.error = result
         self:_debug("CoroutineScheduler.start: ERROR in coroutine " .. tostring(id) .. ": " .. tostring(result))
+        -- **错误必须多通道可见**（2026-11-28，Stage B 排障教训）：
+        -- 只走 JY_Error（文件）不够 —— Godot verify 环境里 lib_log 的文件
+        -- 写入可能静默失败，协程死了却一个字都不留（cos=(empty) 无从查起）。
+        -- console 直出一行（host.gd 会加 [lua] 前缀），文件通道照旧。
+        print(string.format("[CoroutineScheduler] ERROR id=%s name=%s err=%s",
+            tostring(id), tostring(info.name), tostring(result)))
         if JY_Error then
             JY_Error("CoroutineScheduler.start error id=%s name=%s err=%s", tostring(id), tostring(info.name), tostring(result))
         end
@@ -321,6 +327,14 @@ function CoroutineScheduler:update(dt)
         pressedKey = im:_peekKeyInternal()
         if pressedKey ~= -1 then
             im:_getKeyInternal()
+            -- **配对消费动作副本**（#5/#3 根因，2026-11-28）：一次物理按键
+            -- 同时进①键队列（刚被 _getKeyInternal 消费）和②动作队列。
+            -- 等键协程（对话/消息框/旧版脚本 UI）只管①，②的副本残留后
+            -- 会被地图主循环或菜单当新输入消费（对话最后的空格选中菜单项、
+            -- 确认键泄漏成主角走一步）。这里同步摘除同源副本，两条队列
+            -- 恢复「同进同出」。只摘 source=="key" 且键码匹配的条目，
+            -- 鼠标/触摸注入的动作不受影响。
+            im.purgeActionForKeyCode(pressedKey)
             keyPressed = true
         end
     end
@@ -448,6 +462,22 @@ function CoroutineScheduler:getAllCoroutines()
         table.insert(list, id)
     end
     return list
+end
+
+--- 一次性 dump 全部协程的运行态（排障/verify 用）
+--
+-- #3（状态页按键失效）这类「协程好像没被唤醒」的问题，静态读码看不出
+-- 究竟哪个协程挂在什么等待上；一行 dump 直接给出事实。
+--
+-- @return string 每个协程一段 "name(id):status/waitingFor"，分号分隔
+function CoroutineScheduler:dumpCoroutines()
+    local parts = {}
+    for id, info in pairs(coroutines) do
+        parts[#parts + 1] = string.format("%s(%s):%s/%s",
+            tostring(info.name or "?"), tostring(id),
+            tostring(info.status), tostring(info.waitingFor or "-"))
+    end
+    return #parts > 0 and table.concat(parts, "; ") or "(empty)"
 end
 
 -- 终止协程

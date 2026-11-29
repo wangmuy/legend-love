@@ -47,7 +47,17 @@ AutoMove.STEP_INTERVAL_MS = 50
 -- 注意：必须在 takeOnArrive 之前**声明为 local**。
 -- 若写成「在使用处之后才 local」，前面的引用会被解析成全局变量（nil），
 -- 于是赋值与读取操作的是两个不同的变量（这个坑踩过）。
-local pendingOnArrive = nil
+    local pendingOnArrive = nil
+
+    -- 等待判定的事件信息 { sceneId=, d=, mapKind= }
+    --
+    -- **必须先于 AutoMove.stop() 声明**（stop 在文件中部也清它）：
+    -- Lua 的 local 作用域从声明点开始，若只在这里（watchEvent 附近）声明，
+    -- stop() 里的同名赋值会被编译成**全局写**，严格全局模式（jymain_adapter
+    -- 给 _G 装的元表）下直接抛
+    -- "attempt read write to undeclared variable pendingEventCheck"。
+    -- 与 engine-godot/godot_bridge.lua 的 B64_ENC 是同一类坑（静态扫描抓的）。
+    local pendingEventCheck = nil
 
 local function nowMs()
     local EngineAPI = rawget(_G, "EngineAPI")

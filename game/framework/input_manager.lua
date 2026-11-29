@@ -656,6 +656,55 @@ function InputManager.getActionEventKeyOnly()
     return nil
 end
 
+--- 摘除动作队列里「与刚被消费的键事件同源」的动作副本
+--
+-- **为什么需要**：一次物理按键会同时进两条队列（①键事件 ②ui.* 动作，
+-- 见 onKeyPressed）。传统脚本 UI（对话 WaitKey / DrawStrBoxWaitKey 等）
+-- 经调度器只消费①，②的副本残留在队列里，之后被地图主循环或菜单当成
+-- **新输入**消费 ——
+--   * #5：对话最后一页的空格 → 事件脚本接着开菜单 → 菜单项被直接选中；
+--   * 消息框确认键泄漏 → 主角莫名走一步。
+-- 调度器在唤醒等键协程时（coroutine_scheduler update 的 keyWaiting 分支）
+-- 消费①，这里同步把②的同源条目摘掉，两条队列恢复「同进同出」。
+--
+-- 只摘 source=="key" 且 keyCode 匹配的条目：鼠标/手柄/触摸/compat 注入的
+-- 动作 keyCode 为 nil 或不同键码，永不误伤。
+--
+-- @param keyCode number 键码（键队列 event.key 与动作队列 keyCode 同空间）
+-- @return number 摘除的条目数
+function InputManager.purgeActionForKeyCode(keyCode)
+    if type(keyCode) ~= "number" then
+        return 0
+    end
+    if actionHead == actionTail then
+        return 0
+    end
+    local kept = {}
+    local removed = 0
+    local i = actionHead
+    while i ~= actionTail do
+        local event = actionQueue[i]
+        if event and event.source == "key" and event.keyCode == keyCode then
+            removed = removed + 1
+        else
+            kept[#kept + 1] = event
+        end
+        i = i + 1
+        if i > maxActionQueueSize then
+            i = 1
+        end
+    end
+    -- 重排队列（容量 ≤ 64，重建代价可忽略；比逐个前移少绕环形边界）
+    actionQueue = {}
+    actionHead = 1
+    actionTail = 1
+    for _, e in ipairs(kept) do
+        actionQueue[actionTail] = e
+        actionTail = actionTail + 1
+    end
+    return removed
+end
+
 --- 查看下一个事件（不消费）
 -- @return table|nil
 function InputManager.peekActionEvent()
@@ -777,6 +826,12 @@ function InputManager:clearCurrentKey()
     queueTail = 1
     keyStates = {}
     keyRepeatTimers = {}
+    -- [BISECT] 动作队列清空暂时撤销
+    for i = 1, maxActionQueueSize do
+        actionQueue[i] = nil
+    end
+    actionHead = 1
+    actionTail = 1
 end
 
 -- 查询按键是否被按住

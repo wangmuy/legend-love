@@ -158,6 +158,13 @@ function TalkAsync.TalkExCoroutine(s, headid, flag)
         -- 清除当前按键，防止同一按键立即触发下一页/下一个对话
         InputManager.getInstance():clearCurrentKey()
         local key = InputAsync.WaitKeyCoroutine()
+        -- **等键返回后再清一次**（用户实测 #5，2026-11-28）：玩家按键时两条
+        -- 队列各入一份（①键事件给 WaitKey 消费、②ui.accept 动作留在动作
+        -- 队列）。页首的 clear 在按键**之前**跑，管不到这次按键的动作副本
+        -- —— 对话最后一页的 ui.accept 留在动作队列里，事件脚本接着打开
+        -- 菜单时被消费，表现为「对话最后的空格导致菜单项被选中」（LÖVE/Godot
+        -- 都复现）。键按下产生的动作副本此刻已是纯残留，清掉即可。
+        InputManager.getInstance():clearCurrentKey()
         EngineAPI.debug.log("TalkExCoroutine: key pressed=" .. tostring(key))
     end
 
