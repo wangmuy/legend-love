@@ -70,6 +70,18 @@ function TextBoxLayout.textWidth(str, size, fontName)
         return 0
     end
     size = size or 20
+    -- **测量字体必须等于绘制字体**：渲染层 RenderFacade.text 在 fontName 为 nil
+    -- 时自动补 CC.FontName（render_facade.lua:57-62），本函数量宽必须取同一个
+    -- 字体 —— 否则「量框的字体」比「画字的字体」窄，盒子装不下文字（Godot 实测：
+    -- fallback 字体比 simsun 窄 61px，韦小宝菜单出框）。formatColumns / async_dialog
+    -- 都经由本函数取列宽，这一处改对，它们的 padding 也跟着用对字体。
+    -- 换任何字体（MOD 改 CC.FontName）都通用：量宽与画字永远同一字体。
+    if fontName == nil then
+        local CC = rawget(_G, "CC")
+        if CC and type(CC.FontName) == "string" then
+            fontName = CC.FontName
+        end
+    end
     -- 工程开启了严格 _G（jymain_adapter.lua:102-109），未声明的全局变量
     -- 一读就抛 "attempt read read to undeclared variable"。
     -- EngineAPI 只在真正跑游戏时才存在，所以必须用 rawget 探测。

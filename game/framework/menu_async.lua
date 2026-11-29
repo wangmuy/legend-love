@@ -57,14 +57,14 @@ function MenuAsync.ShowMenu2(menuItem, numItem, numShow, x1, y1, x2, y2, isBox, 
     -- 标记为横向菜单
     menuData.isHorizontal = true
     
-    -- 重新计算尺寸（横向布局）
-    local maxlength = 0
+    -- 重新计算尺寸（横向布局，按显示像素宽测量；旧公式 size*字节数/2 只对 simsun 成立）
+    local TextBoxLayout = require("framework.text_box_layout")
+    local maxwidth = 0
     for i = 1, menuData.newNumItem do
-        if string.len(menuData.newMenu[i][1]) > maxlength then
-            maxlength = string.len(menuData.newMenu[i][1])
-        end
+        local wLine = TextBoxLayout.textWidth(menuData.newMenu[i][1], size)
+        if wLine > maxwidth then maxwidth = wLine end
     end
-    menuData.w = (size * maxlength / 2 + CC.RowPixel) * menuData.num + CC.MenuBorderPixel
+    menuData.w = (maxwidth + CC.RowPixel) * menuData.num + CC.MenuBorderPixel
     menuData.h = size + 2 * CC.MenuBorderPixel
     
     -- 保存回调

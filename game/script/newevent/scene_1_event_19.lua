@@ -67,9 +67,17 @@ local function Menu_Shop()
 					  {28,800},}         --茯苓首乌丸
 
     local menu={};
+    -- 名称与价格按显示宽度对齐（同 instruct_64）：旧写法 %-12s 的 12 是字节数，
+    -- 换任何非 simsun 字体后字节宽 ≠ 像素宽，价格列错位、文字出框。
+    local TextBoxLayout = require("framework.text_box_layout")
+    local rows={};
+	for i=1,3 do
+        rows[i]={JY.Thing[ShopThing[i][1]]["名称"], tostring(ShopThing[i][2])};
+    end
+    local lines=TextBoxLayout.formatColumns(rows, CC.DefaultFont);
 	for i=1,3 do
 	    menu[i]={};
-	    menu[i][1]=string.format("%-12s %5d",JY.Thing[ShopThing[i][1]]["名称"],ShopThing[i][2]);
+	    menu[i][1]=lines[i];
         menu[i][2]=nil;
 		menu[i][3]=1;
 	end

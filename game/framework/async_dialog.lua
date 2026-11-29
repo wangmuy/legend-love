@@ -442,8 +442,8 @@ function AsyncDialog:drawInput(dialog, x, y, w, h)
     RenderFacade.drawBox(x + 10, y + 40, x + w - 10, y + 70, C_WHITE)
     RenderFacade.text(x + 15, y + 45, dialog.input, C_WHITE, CC.DefaultFont)
     
-    -- 绘制光标
-    local cursorX = x + 15 + #dialog.input * CC.DefaultFont / 2
+    -- 绘制光标（按显示像素宽定位，任意字体通用）
+    local cursorX = x + 15 + TextBoxLayout.textWidth(dialog.input, CC.DefaultFont)
     RenderFacade.text(cursorX, y + 45, "_", C_WHITE, CC.DefaultFont)
 end
 

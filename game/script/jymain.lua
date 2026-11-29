@@ -553,13 +553,19 @@ end
 
 --showname  =1 显示场景名 0 不显示
 function Init_SMap(showname)   --初始化场景数据
+    EngineAPI.debug.log("Init_SMap: begin");
     LoadArchiveBoth(CC.SMAPPicFile[1],CC.SMAPPicFile[2],0,{paletteFile=CC.PaletteFile});
+    EngineAPI.debug.log("Init_SMap: smap loaded");
     LoadArchiveBoth(CC.HeadPicFile[1],CC.HeadPicFile[2],1,{paletteFile=CC.PaletteFile,usage="avatar"});
+    EngineAPI.debug.log("Init_SMap: hdgrp loaded");
     if CC.LoadThingPic==1 then
         LoadArchiveBoth(CC.ThingPicFile[1],CC.ThingPicFile[2],2,{paletteFile=CC.PaletteFile});
+        EngineAPI.debug.log("Init_SMap: thing loaded");
     end
 
+    EngineAPI.debug.log("Init_SMap: before PlayMIDI");
     PlayMIDI(JY.Scene[JY.SubScene]["进门音乐"]);
+    EngineAPI.debug.log("Init_SMap: after PlayMIDI");
 
     JY.oldSMapX=-1;
     JY.oldSMapY=-1;
@@ -570,9 +576,13 @@ function Init_SMap(showname)   --初始化场景数据
 
     JY.D_Valid=nil;
 
+    EngineAPI.debug.log("Init_SMap: before DrawSMap");
     DrawSMap();
+    EngineAPI.debug.log("Init_SMap: after DrawSMap");
     EngineAPI.render.present()
+    EngineAPI.debug.log("Init_SMap: after present, before getKey");
     EngineAPI.input.getKey();
+    EngineAPI.debug.log("Init_SMap: after getKey");
 
     --showname=1 时提示场景名。
     --
@@ -1126,13 +1136,20 @@ function Menu_DecPoison()         --解毒
         nexty=nexty+CC.SingleLineHeight;
 
         local menu2={};
+        -- 显示宽度对齐（%-10s 的 10 是字节数，非 simsun 字体会错位/出框）
+        local poisonRows, poisonIdx = {}, {};
         for i=1,CC.TeamNum do
             menu2[i]={"",nil,0};
             local id=JY.Base["队伍" .. i]
             if id>=0 then
-                 menu2[i][1]=string.format("%-10s%5d",JY.Person[id]["姓名"],JY.Person[id]["中毒程度"]);
-                 menu2[i][3]=1;
+                 poisonRows[#poisonRows+1]={JY.Person[id]["姓名"], tostring(JY.Person[id]["中毒程度"])};
+                 poisonIdx[#poisonIdx+1]=i;
             end
+        end
+        local poisonLines=TextBoxLayout.formatColumns(poisonRows, CC.DefaultFont);
+        for k,i in ipairs(poisonIdx) do
+            menu2[i][1]=poisonLines[k];
+            menu2[i][3]=1;
         end
 
         local r2=ShowMenu(menu2,CC.TeamNum,0,CC.MainSubMenuX,nexty,0,0,1,1,CC.DefaultFont,C_ORANGE, C_WHITE);
@@ -2304,7 +2321,30 @@ function ShowMenu(menuItem,numItem,numShow,x1,y1,x2,y2,isBox,isEsc,size,color,se
                 maxlength=string.len(newMenu[i][1]);
             end
         end
-        w=size*maxlength/2+2*CC.MenuBorderPixel;        --按照半个汉字计算宽度，一边留4个象素
+        -- **真实字体度量优先**（用户实测：韦小宝菜单文字超框）：原版公式
+        -- 按「半个汉字」估算（GBK 时代 2 字节/汉字），且假设 CJK 字宽=size。
+        -- Godot 用系统宋体后实测字宽 = 1.25×size（20px@16），公式算出的盒宽
+        -- 装不下文字。用引擎的 measureText 量最大项的真实宽度；度量不可用
+        -- （LÖVE 测试桩/老引擎）时退回原版公式，行为零回归。
+        --
+        -- **必须传 CC.FontName（= 绘制字体）**：DrawString 经 RenderFacade.text
+        -- 在 fontName 缺省时补 CC.FontName（render_facade.lua:57-62）。若这里
+        -- 不传（= nil），量宽用的是引擎 fallback 字体，Godot 下它比 simsun 窄
+        -- （实测韦小宝菜单差 61px）→ 盒宽偏小 → 文字出框。传同一字体，量出来的
+        -- 宽度和画出来的才一致，换任何字体（MOD 改 CC.FontName）都通用。
+        local measuredMax = 0;
+        local okMT, mtErr = pcall(function()
+            local ft = EngineAPI.font;
+            for i=1,newNumItem do
+                local mw = ft.measureText(newMenu[i][1], size, CC.FontName);
+                if mw and mw > measuredMax then measuredMax = mw; end
+            end
+        end);
+        if okMT and measuredMax > 0 then
+            w = math.floor(measuredMax) + 2*CC.MenuBorderPixel;
+        else
+            w=size*maxlength/2+2*CC.MenuBorderPixel;        --按照半个汉字计算宽度，一边留4个象素
+        end
         h=(size+CC.RowPixel)*num+CC.MenuBorderPixel;            --字之间留4个象素，上面再留4个象素
     else
         w=x2-x1;
@@ -2424,15 +2464,16 @@ function ShowMenu2(menuItem,numItem,numShow,x1,y1,x2,y2,isBox,isEsc,size,color,s
         num=numShow;
     end
 
-    --计算边框实际宽高
-    local maxlength=0;
+    --计算边框实际宽高（按显示像素宽测量，任意字体通用；旧公式 size*字节数/2 只对 simsun 成立）
+    local itemPitch=CC.RowPixel;
     if x2==0 and y2==0 then
+        local maxwidth=0;
         for i=1,newNumItem do
-            if string.len(newMenu[i][1])>maxlength then
-                maxlength=string.len(newMenu[i][1]);
-            end
+            local wLine=TextBoxLayout.textWidth(newMenu[i][1], size);
+            if wLine>maxwidth then maxwidth=wLine; end
         end
-        w=(size*maxlength/2+CC.RowPixel)*num+CC.MenuBorderPixel;
+        itemPitch=maxwidth+CC.RowPixel;
+        w=(itemPitch)*num+CC.MenuBorderPixel;
         h=size+2*CC.MenuBorderPixel;
     else
         w=x2-x1;
@@ -2470,7 +2511,7 @@ function ShowMenu2(menuItem,numItem,numShow,x1,y1,x2,y2,isBox,isEsc,size,color,s
             if i==current then
                 drawColor=selectColor;
             end
-            DrawString(x1+CC.MenuBorderPixel+(i-start)*(size*maxlength/2+CC.RowPixel),
+            DrawString(x1+CC.MenuBorderPixel+(i-start)*itemPitch,
                        y1+CC.MenuBorderPixel,newMenu[i][1],drawColor,size);
         end
         ShowScreen();
@@ -2838,15 +2879,15 @@ function UseThingEffect(id,personid)          --药品使用实际效果
     ThingAddAttrib("攻击带毒");
 
     if strnum>1 then
-        local maxlength=0      --计算字符串最大长度
+        -- 按显示像素宽测量（旧公式 字节数*size/2 只对 simsun 成立，换字体会出框）
+        local maxwidth=0
         for i = 0,strnum-1 do
-            if #str[i] > maxlength then
-                maxlength=#str[i];
-            end
+            local wLine=TextBoxLayout.textWidth(str[i], CC.DefaultFont);
+            if wLine>maxwidth then maxwidth=wLine; end
         end
         Cls();
 
-        local ww=maxlength*CC.DefaultFont/2+CC.MenuBorderPixel*2;
+        local ww=maxwidth+CC.MenuBorderPixel*2;
         local hh=strnum*CC.DefaultFont+(strnum-1)*CC.RowPixel+2*CC.MenuBorderPixel;
         local x=(CC.ScreenW-ww)/2;
         local y=(CC.ScreenH-hh)/2;
