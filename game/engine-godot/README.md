@@ -12,10 +12,12 @@ Godot 只做「渲染 + 输入 + 音频 + 文件 + 窗口」的哑终端；
 ```
 game/
 ├── project.godot                ← Godot 项目（res:// = game/）
-├── main.tscn / host.gd          ← 宿主：持有节点、_draw、_process、输入泵
-├── boot_godot.lua               ← 入口装配（对称于 main.lua 的 4 个转发）
-├── run_tests.lua                ← 在 Godot 里跑 LÖVE 的 4380 条测试
 └── engine-godot/
+    ├── main.tscn / host.gd      ← 宿主：持有节点、_draw、_process、输入泵
+    ├── boot_godot.lua           ← 入口装配（对称于 main.lua 的 4 个转发）
+    ├── tests/                   ← run_tests.lua + verify_*.gd/.tscn + verify_report.md
+    │                               （无头验证 harness：截图/性能/MOD 目录）
+    ├── probes/                  ← 一次性像素取证脚本，可随时删除
     ├── engine_godot.lua         ← 组装 19 个模块
     ├── godot_bridge.lua         ← 原子能力（唯一碰 Godot API 的 Lua 层）
     ├── map_data.lua             ← 地图数据（纯 Lua，从 lib_love 移植）
@@ -32,7 +34,7 @@ game/
 
 ```bash
 # 一次性：装 lua-gdextension（203MB 二进制，不入 git）
-#   见 game/addons_install.md
+#   见 engine-godot/addons_install.md
 
 # 桌面运行
 godot --path game
@@ -156,14 +158,14 @@ MOD **不内置**，玩家自选目录加载。根目录由 `framework/mod_dir.l
 
 ```bash
 # ① 桌面：起内置 FileDialog → 选 game/mods → 列出 20 个 slug → 读 mingdong/data/kysmod.ini
-godot --path game res://verify_mod_dir_desktop.tscn -- --verify-mod-dir
+godot --path game res://engine-godot/tests/verify_mod_dir_desktop.tscn -- --verify-mod-dir
 
 # ② 菜单接线：系统菜单第 6 项 → 状态框 → pick → 结果框（消息框/pick 用桩，纯接线）
-godot --path game res://verify_mod_dir_menu.tscn -- --verify-mod-dir-menu
+godot --path game res://engine-godot/tests/verify_mod_dir_menu.tscn -- --verify-mod-dir-menu
 
 # ③ Android：默认根 = 应用专属外部目录 → 枚举 → 读 kysmod.ini；顺带验 SAF 树 URI 读
 #    （导出时把 run/main_scene 指向 verify_mod_dir_android.tscn 再 export-debug）
-godot --path game res://verify_mod_dir_android.tscn
+godot --path game res://engine-godot/tests/verify_mod_dir_android.tscn
 adb logcat -d | grep 'VMOD|'
 ```
 

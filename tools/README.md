@@ -51,8 +51,8 @@ build/godot-desktop/windows/libluagdextension.windows.*.dll   2.1 MB
 
 1. Godot 4.7.x **mono** 版（`project.godot` 的 features 要求 mono）
 2. export templates 已安装（`%APPDATA%\Godot\export_templates\<版本>\`）
-3. `game/addons/lua-gdextension/` 已安装（203 MB，未入库，见
-   `game/addons_install.md`）
+3. `game/engine-godot/addons/lua-gdextension/` 已安装（203 MB，未入库，见
+   `game/engine-godot/addons_install.md`）
 
 > **踩过的坑**：`export_presets.cfg` 里 **preset 编号必须从 0 连续**。
 > 我先写了个 `[preset.10]`，Godot 只认 `preset.0`，然后报

@@ -27,8 +27,8 @@ extends Node2D
 #      `get_viewport_rect()`。
 # ===========================================================================
 
-const HOST_SCENE := "res://main.tscn"
-const SHOT_DIR := "res://verify_shots"
+const HOST_SCENE := "res://engine-godot/main.tscn"
+const SHOT_DIR := "res://engine-godot/verify_shots"
 
 var host: Node = null
 var lua: LuaState = null
@@ -79,7 +79,15 @@ func _ready() -> void:
 		get_tree().quit(0)
 		return
 
+	# **限帧 60**（godot-map-cache-and-png-atlas 教训）：缓存让游戏从 24fps 变成
+	# 800fps，本脚本所有「帧数=时间」的等待全部缩水 30 倍（wait(30) 从 1.25s
+	# 变 36ms），LoadRecord 的 449ms 没完成属性画面检查就跑了 —— 24 条假 FAIL。
+	# 流程场景限帧 60 恢复原有时序；性能采样阶段解锁（见 perf_main_map）。
+	Engine.max_fps = 60
 	await wait(6)
+	if OS.get_cmdline_user_args().has("--nocache"):
+		lua_eval("local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 0 end return true")
+		print("*[VERIFY]* cache disabled from boot (--nocache)")
 	await run()
 	finish()
 
@@ -133,6 +141,9 @@ func scenario_start_menu() -> void:
 # ===========================================================================
 # 场景 2：人物属性生成
 # ===========================================================================
+
+const ATTR_MENU2_EXPR := "(function() local ok, MSM = pcall(require, 'framework.menu_state_machine') if ok and MSM then local m = MSM.getInstance().activeMenu return (m ~= nil and m.newNumItem == 2) end return false end)()"
+const ATTR_CURSOR1_EXPR := "(function() local ok, MSM = pcall(require, 'framework.menu_state_machine') if ok and MSM then local m = MSM.getInstance().activeMenu return (m ~= nil and m.current == 1) end return false end)()"
 
 func scenario_attr() -> void:
 	section("场景 2：人物属性生成（Enter → 重新开始）")
@@ -218,6 +229,7 @@ func scenario_smap() -> void:
 	print("*[VERIFY]* 场景 1 帧 drawHandle = %d" % n)
 	check("场景有瓦片绘制（drawHandle > 300）", n > 300, "drawHandle=%d" % n)
 	await shot("04_smap_indoor")
+	await cache_diff_check("SMAP缓存diff@开场位置")
 
 # ===========================================================================
 # 场景 3：主地图（走到室外的出口）
@@ -251,6 +263,13 @@ func scenario_mmap() -> void:
 	print("*[VERIFY]* state: ", lua_state_line())
 	print("*[VERIFY]* 主角: ", lua_str("return __VERIFY.heroXY()"))
 	await shot("03_mmap")
+	await cache_diff_check("MMAP缓存diff@到达位置")
+
+	# **画面必须真的画出来**：曾经出现过「状态机全绿 + drawHandle 计数正常，
+	# 但绘制在 flush 处抛错 → 整屏黑」的事故（B64_ENC 作用域 bug），
+	# 原断言只查逻辑不查像素，漏了。非黑像素 < 10% 即视为黑屏。
+	check("大地图画面非黑（ink > 10%）", _last_ink() > 10.0,
+		"03_mmap 非黑像素=%.1f%%" % _last_ink())
 
 	var n: int = await count_draw_calls(1)
 	print("*[VERIFY]* 主地图 1 帧 drawHandle = %d" % n)
@@ -534,6 +553,10 @@ func scenario_battle() -> void:
 		lua_str("return __VERIFY.warDirs()"))
 	await shot("07_battle")
 
+	# 战斗画面同理必须真的画出来（武功效果路径曾整场刷 FATAL）
+	check("战斗画面非黑（ink > 30%）", _last_ink() > 30.0,
+		"07_battle 非黑像素=%.1f%%" % _last_ink())
+
 	# 等到「行动者的手动战斗菜单」出现：此时 WAR.ShowHead=1，
 	# GAME_WMAP.draw → WarDrawMap(0) → WarShowHead() 会画出头像 + 生命/内力条。
 	var got_head := await wait_until("WAR and WAR.ShowHead == 1", 240, 3)
@@ -570,7 +593,11 @@ func perf_main_map() -> void:
 	for round in range(3):
 		await wait(10)
 		lua_eval("return __VERIFY.perfReset()")
+		# 性能采样：解锁帧率上限（测真实帧时间），采完恢复 60
+		Engine.max_fps = 0
 		var s: Dictionary = await sample_frames(60)
+		Engine.max_fps = 60
+		check("主地图缓存 fps >= 50", s.fps >= 50.0, "fps=%.1f" % s.fps)
 		var upd_ms := lua_num("return __VERIFY.upd_us") / 1000.0
 		var draw_ms := lua_num("return __VERIFY.draw_us") / 1000.0
 		var upd_n := int(lua_num("return __VERIFY.upd_n"))
@@ -702,6 +729,31 @@ func drain_dialogue(budget_ms: int) -> bool:
 	print("*[VERIFY]*   !! 对话在 %dms / %d 次按键内没翻完（%s）" % [
 		budget_ms, n, lua_state_line()])
 	return false
+
+## REQ-MC-003 像素 diff 门：缓存帧 vs 直接路线帧必须逐像素一致。
+## 期间冻结云层（云每帧漂移会造成云像素的假差异）。
+func cache_diff_check(tag: String) -> void:
+	await RenderingServer.frame_post_draw
+	var a: Image = get_viewport().get_texture().get_image()
+	lua_eval("local EA = rawget(_G, 'EngineAPI') rawset(_G, '_origTickClouds', EA.map.tickClouds) EA.map.tickClouds = function() end local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 0 end return true")
+	await wait(3)
+	await RenderingServer.frame_post_draw
+	var b: Image = get_viewport().get_texture().get_image()
+	lua_eval("local EA = rawget(_G, 'EngineAPI') EA.map.tickClouds = rawget(_G, '_origTickClouds') rawset(_G, '_origTickClouds', nil) local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 1 end return true")
+	await wait(3)
+	if a == null or b == null:
+		check(tag + " 缓存diff截图失败", false, "null image")
+		return
+	if a.get_data() == b.get_data():
+		check(tag + " 缓存vs直接 逐像素一致", true, "%dx%d" % [a.get_width(), a.get_height()])
+	else:
+		var diff := 0
+		var da: PackedByteArray = a.get_data()
+		var db: PackedByteArray = b.get_data()
+		for i in range(0, da.size(), 4):
+			if da[i] != db[i] or da[i + 1] != db[i + 1] or da[i + 2] != db[i + 2]:
+				diff += 1
+		check(tag + " 缓存vs直接 逐像素一致", false, "diff=%d px" % diff)
 
 func wait(n: int) -> void:
 	for i in range(n):
@@ -850,6 +902,12 @@ func shot(name: String) -> void:
 	shots[-1]["ink"] = pct
 	print("*[VERIFY]*   截图 %-22s → %s  非黑像素=%.1f%%" % [name, "OK" if ok else ("ERR%d" % err), pct])
 
+## 最近一次截图的非黑像素百分比（shot() 存进 shots[-1].ink）
+func _last_ink() -> float:
+	if shots.is_empty():
+		return -1.0
+	return float(shots[-1].get("ink", -1.0))
+
 func section(title: String) -> void:
 	print("\n*[VERIFY]* ---- %s ----" % title)
 
@@ -863,6 +921,10 @@ func mark_direct(what: String) -> void:
 
 func finish() -> void:
 	print("\n*[VERIFY]* ===== 汇总 =====")
+	# **整场零 FATAL**：Lua 侧错误经 boot 的 onError 计数（__VERIFY.fatalCount）。
+	# 曾经「走出家门 → 大地图黑屏 + FATAL」时其余断言全绿，就是缺这一条。
+	var fatal_n := int(lua_num("return (__VERIFY and __VERIFY.fatalCount) or 0"))
+	check("全程无 FATAL 错误", fatal_n == 0, "fatalCount=%d" % fatal_n)
 	var pass_n := 0
 	var fail_n := 0
 	for c in checks:

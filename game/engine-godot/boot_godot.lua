@@ -83,6 +83,7 @@ end
 local GODOT_GLOBALS = {
     -- 图形
     "Image", "ImageTexture", "FontFile", "Color", "Rect2", "Vector2",
+    "Rect2i", "Vector2i",
     "RenderingServer", "ThemeDB", "CanvasItem",
     -- 资源加载：导出后 png/ttf/wav 都被导入成 .ctex/.fontdata/.import，
     -- 原始文件不在包里 → 必须用 ResourceLoader 才能取到
@@ -183,6 +184,12 @@ function M.install()
         end,
         onError = function(err)
             log("FATAL: " .. tostring(err))
+            -- 给验证脚本（verify_desktop）一个可断言的计数器：
+            -- 「走出家门大地图整屏黑 + FATAL」那次事故里，原有断言全绿
+            -- （只查状态机与 drawHandle 次数，不查画面与错误计数），漏了。
+            -- 平时 __VERIFY 不存在，零开销。
+            local V = rawget(_G, "__VERIFY")
+            if V then V.fatalCount = (V.fatalCount or 0) + 1 end
         end,
     })
     log("Boot.install = " .. tostring(ok))

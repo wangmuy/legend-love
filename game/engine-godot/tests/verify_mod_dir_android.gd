@@ -7,7 +7,7 @@
 #   ④ SAF 树 URI 根：`树URI#相对路径` 读写（若把 URI 塞进 user://content_uri.txt）
 #
 # 用法（ADB 安装后直接启动，无需参数）：
-#   godot --path game res://verify_mod_dir_android.tscn
+#   godot --path game res://engine-godot/verify_mod_dir_android.tscn
 #   adb logcat -d | grep 'VMOD|'
 extends Node2D
 

@@ -10,7 +10,7 @@
 # 为什么不在一个脚本里"全自动点完"：消息框是异步 + 动画的，靠注入动作推进
 # 既脆弱又与被测代码无关；拆开后每一段失败都能直接定位。
 #
-# 用法：godot --path game res://verify_mod_dir_menu.tscn -- --verify-mod-dir-menu
+# 用法：godot --path game res://engine-godot/verify_mod_dir_menu.tscn -- --verify-mod-dir-menu
 extends Node2D
 
 var _driving := false

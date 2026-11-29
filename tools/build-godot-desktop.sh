@@ -55,8 +55,8 @@
 #      从 https://godotengine.org/download 下的 .tpz，在编辑器
 #      「编辑器 → 管理导出模板 → 从文件安装」里装。
 #
-#   3. `game/addons/lua-gdextension/` 已安装（**203 MB，未入库**）。
-#      缺它游戏启动就报 "LuaState not found"。安装方法见 game/addons_install.md。
+#   3. `game/engine-godot/addons/lua-gdextension/` 已安装（**203 MB，未入库**）。
+#      缺它游戏启动就报 "LuaState not found"。安装方法见 game/engine-godot/addons_install.md。
 #
 # -----------------------------------------------------------------------
 # 与 export_presets.cfg 的关系
@@ -155,11 +155,11 @@ GODOT_EXE="$(pick_godot || true)"
 [ -f "$GAME_DIR/export_presets.cfg" ] || die "$GAME_DIR/export_presets.cfg 不存在"
 
 # ① lua-gdextension
-if [ ! -f "$GAME_DIR/addons/lua-gdextension/luagdextension.gdextension" ]; then
-    die "缺少 game/addons/lua-gdextension/（Lua 运行时，203 MB，未入库）
-  安装方法见 game/addons_install.md，摘要：
+if [ ! -f "$GAME_DIR/engine-godot/addons/lua-gdextension/luagdextension.gdextension" ]; then
+    die "缺少 game/engine-godot/addons/lua-gdextension/（Lua 运行时，203 MB，未入库）
+  安装方法见 game/engine-godot/addons_install.md，摘要：
     1. 从 https://github.com/gilzoide/lua-gdextension/releases 下 0.8.2 的 zip
-    2. 解压到 game/addons/lua-gdextension/
+    2. 解压到 game/engine-godot/addons/lua-gdextension/
     3. 目录里应有 luagdextension.gdextension 与 bin/ 下各平台动态库"
 fi
 

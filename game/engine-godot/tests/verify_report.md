@@ -16,12 +16,12 @@ cd /e/github/legend-love/game
 GODOT=/e/godot/Godot_v4.7.2-stable_mono_win64_console.exe
 
 # 完整验证（窗口模式，会生成截图；约 6–8 分钟）
-$GODOT --path . --main-scene res://verify_desktop.tscn
+$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn
 # 只测逻辑（跳过截图）
-$GODOT --headless --path . --main-scene res://verify_desktop.tscn
+$GODOT --headless --path . --main-scene res://engine-godot/verify_desktop.tscn
 # 辅助模式
-$GODOT --path . --main-scene res://verify_desktop.tscn -- --quick      # 90 帧后退出，用来隔离「退出时段错误」
-$GODOT --path . --main-scene res://verify_desktop.tscn -- --talkdiag   # 只跑到「对 NPC 按空格」，打印全部中间量
+$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn -- --quick      # 90 帧后退出，用来隔离「退出时段错误」
+$GODOT --path . --main-scene res://engine-godot/verify_desktop.tscn -- --talkdiag   # 只跑到「对 NPC 按空格」，打印全部中间量
 ```
 
 > 结果全部以 `*[VERIFY]*` 前缀打到控制台，末尾有 `断言 PASS=.. FAIL=..` 汇总行。

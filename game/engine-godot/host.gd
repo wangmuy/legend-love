@@ -41,8 +41,8 @@ extends Node2D
 # 所以本文件所有跨语言调用都走 `_lua_eval()`，且 Lua 侧只暴露一个
 # `__DISPATCH` 全局分发表（见 boot_godot.lua 的 M.dispatch 与末尾的注册）。
 
-const LUA_BOOT := "res://boot_godot.lua"
-const LUA_TESTS := "res://run_tests.lua"
+const LUA_BOOT := "res://engine-godot/boot_godot.lua"
+const LUA_TESTS := "res://engine-godot/tests/run_tests.lua"
 
 var lua: LuaState
 var _frame := 0
@@ -221,7 +221,12 @@ func _run_game() -> void:
 # ---------------------------------------------------------------------------
 #
 # 载荷编码（每条 14 字节，小端）：
-#     u16 x, u16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
+#     i16 x, i16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
+#
+# **x/y 是有符号 16 位（补码）**：贴图部分出屏（负坐标）必须原样传过去 ——
+# draw_texture_rect(Rect2(-30, y, 64, 64)) 画的是「瓦片露出的一截」，钳到 0
+# 会把整个瓦片画进屏内，表现是大地图左/上边缘出现一排错瓦片（实测）。
+# w/h 是尺寸，非负，按无符号解。
 #
 # 为什么传 base64 而不是 PackedByteArray：
 #   Lua 侧的二进制串含 0x00，而 Godot 的 String 是 NUL 结尾的 ——
@@ -248,7 +253,9 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 	for i in range(n):
 		var o: int = i * 14
 		var x: int = bytes[o] | (bytes[o + 1] << 8)
+		if x >= 32768: x -= 65536          # i16 补码（负坐标 = 部分出屏，必须保留）
 		var y: int = bytes[o + 2] | (bytes[o + 3] << 8)
+		if y >= 32768: y -= 65536
 		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
 		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
 		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])

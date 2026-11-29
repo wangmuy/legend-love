@@ -1,6 +1,6 @@
 # lua-gdextension 安装说明
 
-`game/addons/lua-gdextension/` **不入 git**（203 MB 二进制）。
+`game/engine-godot/addons/lua-gdextension/` **不入 git**（203 MB 二进制）。
 
 ## 安装
 
@@ -9,12 +9,17 @@
 curl -L -o /tmp/lua-gdextension.zip \
   https://github.com/gilzoide/lua-gdextension/releases/download/0.8.2/lua-gdextension.zip
 
-# 解压到 game/（zip 里已经是 addons/lua-gdextension/ 结构）
-cd game && unzip -q /tmp/lua-gdextension.zip
+# 解压到 game/engine-godot/（zip 里已经是 addons/lua-gdextension/ 结构）
+cd game/engine-godot && unzip -q /tmp/lua-gdextension.zip
 
 # 验证
 ls addons/lua-gdextension/luagdextension.gdextension
 ls addons/lua-gdextension/build/libluagdextension.android.template_release.arm64.so
+
+# 首次需注册：Godot 只自动发现 res://addons/，本项目放在
+# res://engine-godot/addons/，需在编辑器 项目→工具栏→GDExtension 里
+# "启用重新加载" 或手动把路径写入 game/.godot/extension_list.cfg：
+#   res://engine-godot/addons/lua-gdextension/luagdextension.gdextension
 ```
 
 ## 为什么用这个扩展
