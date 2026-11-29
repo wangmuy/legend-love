@@ -33,9 +33,22 @@ const SHOT_DIR := "res://engine-godot/verify_shots"
 var host: Node = null
 var lua: LuaState = null
 var headless := false
+var touch_mode := false
 var shots: Array = []
 var checks: Array = []
 var frame := 0
+var verifyLog: FileAccess = null
+
+func verify_print(...args: Array) -> void:
+	var line := ""
+	for arg in args:
+		if not line.is_empty():
+			line += " "
+		line += str(arg)
+	print(line)
+	if verifyLog != null:
+		verifyLog.store_line(line)
+		verifyLog.flush()
 
 # ===========================================================================
 # 入口
@@ -43,19 +56,23 @@ var frame := 0
 
 func _ready() -> void:
 	headless = DisplayServer.get_name() == "headless"
-	print("\n*[VERIFY]* ===== 桌面 Godot 内容验证开始 =====")
-	print("*[VERIFY]* headless=%s viewport=%s renderer=%s" % [
+	touch_mode = OS.get_name() == "Android" or OS.get_cmdline_user_args().has("--touch")
+	verify_print("\n*[VERIFY]* ===== 桌面 Godot 内容验证开始 =====")
+	verify_print("*[VERIFY]* headless=%s viewport=%s renderer=%s" % [
 		str(headless), str(get_viewport_rect().size),
 		RenderingServer.get_current_rendering_method()])
-	print("*[VERIFY]* OS=%s CPU=%s" % [
+	verify_print("*[VERIFY]* OS=%s CPU=%s" % [
 		OS.get_name(), OS.get_processor_name()])
 
 	if not headless:
-		DirAccess.make_dir_recursive_absolute(SHOT_DIR)
+		var shotDir := "user://verify_shots" if OS.get_name() == "Android" else SHOT_DIR
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(shotDir))
 
 	host = load(HOST_SCENE).instantiate()
 	add_child(host)
 	lua = host.lua
+	if OS.get_name() == "Android":
+		verifyLog = FileAccess.open("user://verify.log", FileAccess.WRITE)
 	if lua == null:
 		push_error("[verify] host.lua 是 null —— Boot 没起来")
 		get_tree().quit(1)
@@ -63,12 +80,14 @@ func _ready() -> void:
 
 	install_lua_helpers()
 	install_perf_patches()
+	if touch_mode:
+		lua_eval("require('framework.virtual_pad').setEnabled(true) return true")
 	lua_eval("return __VERIFY.armFirstDraw()")
 
 	# --quick：只等一会儿就退出。用来隔离「段错误发生在退出时还是在流程中」
 	if OS.get_cmdline_user_args().has("--quick"):
 		await wait(90)
-		print("*[VERIFY]* --quick 完成（status=%s）" % lua_state_line())
+		verify_print("*[VERIFY]* --quick 完成（status=%s）" % lua_state_line())
 		get_tree().quit(0)
 		return
 
@@ -91,11 +110,11 @@ func _ready() -> void:
 	await wait(6)
 	if OS.get_cmdline_user_args().has("--nocache"):
 		lua_eval("local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 0 end return true")
-		print("*[VERIFY]* cache disabled from boot (--nocache)")
+		verify_print("*[VERIFY]* cache disabled from boot (--nocache)")
 	# --inputdiag：只跑到状态页场景（#3 诊断迭代用）——
 	# 跳过 talk/mmap/perf/battle 这些慢场景，开机→新游戏→小场景→物品→状态
 	if OS.get_cmdline_user_args().has("--inputdiag"):
-		print("*[VERIFY]* === --inputdiag 模式：仅输入诊断场景 ===")
+		verify_print("*[VERIFY]* === --inputdiag 模式：仅输入诊断场景 ===")
 		# 排障需要 debug.txt（lib_log 链路，CONFIG.Debug 门控）
 		lua_eval("local c = rawget(_G, 'CONFIG') if c then c.Debug = 1 end return true")
 		await scenario_start_menu()
@@ -108,9 +127,19 @@ func _ready() -> void:
 		await scenario_mmap()
 		finish()
 		return
+	var battle_mode := OS.get_cmdline_user_args().has("--battle") or OS.get_cmdline_args().has("--battle")
+	# --battle：只跑战斗性能/像素门，便于缓存改动后快速复测。
+	if battle_mode:
+		verify_print("*[VERIFY]* === --battle 模式：仅战斗验证 ===")
+		await scenario_start_menu()
+		await scenario_attr()
+		await skip_intro()
+		await scenario_battle()
+		finish()
+		return
 	# --inn：河洛客栈（scene 3）左边缘绘制诊断（用户回归 #3 取证）
 	if OS.get_cmdline_user_args().has("--inn"):
-		print("*[VERIFY]* === --inn 模式：客栈左边缘取证 ===")
+		verify_print("*[VERIFY]* === --inn 模式：客栈左边缘取证 ===")
 		await scenario_start_menu()
 		await scenario_attr()
 		await skip_intro()
@@ -125,7 +154,7 @@ func run() -> void:
 	# 先等 30 帧：Boot.install 那一帧还没进入渲染循环，立刻采会读到 fps=1
 	await wait(30)
 	var baseline := await sample_frames(45)
-	print("*[VERIFY]* 基线（开始菜单）：fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
+	verify_print("*[VERIFY]* 基线（开始菜单）：fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
 		baseline.fps, baseline.frame_ms, baseline.proc_ms, baseline.draw_calls, baseline.primitives])
 
 	await scenario_start_menu()
@@ -150,8 +179,8 @@ func run() -> void:
 
 func scenario_start_menu() -> void:
 	section("场景 1：标题 + 开始菜单")
-	print("*[VERIFY]* state: ", lua_state_line())
-	print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
+	verify_print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
 
 	check("GAME_START 状态", lua_state_dict().get("status", -1) == 0, lua_state_line())
 	check("开始菜单 4 项", _menu_count() == 4, lua_str("return __VERIFY.menuText()"))
@@ -178,9 +207,9 @@ func scenario_attr() -> void:
 	section("场景 2：人物属性生成（Enter → 重新开始）")
 	await press(KEY_ENTER)
 	await wait(30)
-	print("*[VERIFY]* state: ", lua_state_line())
-	print("*[VERIFY]* 属性: ", lua_str("return __VERIFY.attrTable()"))
-	print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
+	verify_print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* 属性: ", lua_str("return __VERIFY.attrTable()"))
+	verify_print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
 
 	check("属性画面弹出（是/否 2 项）", _menu_count() == 2, lua_str("return __VERIFY.menuText()"))
 	check("内力已生成", _attr_ok("内力"), "内力=%s" % str(_attr("内力")))
@@ -188,7 +217,7 @@ func scenario_attr() -> void:
 	check("轻功已生成", _attr_ok("轻功"), "轻功=%s" % str(_attr("轻功")))
 	check("姓名=徐小侠", lua_str("return __VERIFY.personName()") == "徐小侠", lua_str("return __VERIFY.personName()"))
 	# 光标预置在「否」：createMenu 会把 current 指到 [3]==2 的项
-	print("*[VERIFY]* 属性菜单初光标=%d（预期 2 = 否）" % _menu_current())
+	verify_print("*[VERIFY]* 属性菜单初光标=%d（预期 2 = 否）" % _menu_current())
 	await shot("02_attr")
 
 # ===========================================================================
@@ -197,6 +226,10 @@ func scenario_attr() -> void:
 
 func skip_intro() -> void:
 	section("开场剧情（连按空格；5 段 instruct_27 动画）")
+	verify_print("*[VERIFY]* 对话数据: ", lua_str("return __VERIFY.talkDataProbe()"))
+	check("对话索引与文本数据可读", lua_num("local ok, s = pcall(ReadTalk, 2520) return ok and s and #s or -1") > 0,
+		lua_str("return __VERIFY.talkDataProbe()"))
+	lua_eval("return __VERIFY.traceInput(true)")
 	# 光标在「否」→ 先 ↑ 到「是」再 Enter 确认
 	await press(KEY_UP)
 	await wait(3)
@@ -204,8 +237,8 @@ func skip_intro() -> void:
 	# **帧时间记录**：从属性确认（#1 的起点）开始录，scenario_smap 开头停
 	start_frame_recording()
 	await press(KEY_ENTER)
-	await wait(20)
-	print("*[VERIFY]* 确认后 state: ", lua_state_line())
+	await wait(1)
+	verify_print("*[VERIFY]* 确认后 state: ", lua_state_line())
 
 	var budget_ms := 120000
 	var t0 := Time.get_ticks_msec()
@@ -218,7 +251,7 @@ func skip_intro() -> void:
 		# 每 15s 打一次协程/队列 dump（排障：intro 不启动时看协程挂在哪）
 		if Time.get_ticks_msec() - dump_at > 15000:
 			dump_at = Time.get_ticks_msec()
-			print("*[VERIFY]* intro dump@%ds: %s" % [
+			verify_print("*[VERIFY]* intro dump@%ds: %s" % [
 				(Time.get_ticks_msec() - t0) / 1000, lua_str("return __VERIFY.inputDump()")])
 		var st := lua_state_dict()
 		var busy: bool = st.get("talk", false) or st.get("anim", false) or st.get("curD", -1) >= 0
@@ -231,18 +264,27 @@ func skip_intro() -> void:
 		else:
 			idle_streak = 0
 		lua_eval("return __VERIFY.sample()")
+		var was_talk: bool = st.get("talk", false)
+		var was_anim: bool = st.get("anim", false)
 		if busy:
 			await press(KEY_SPACE)
 		else:
 			await wait(1)
+		st = lua_state_dict()
+		if st.get("talk", false): talk_seen += 1
+		if st.get("anim", false): anim_seen += 1
+		if i % 50 == 0 or (st.get("talk", false) and not was_talk) or (st.get("anim", false) and not was_anim):
+			verify_print("*[VERIFY]* intro probe i=%d: %s | %s" % [i, lua_state_line(), lua_str("return __VERIFY.inputProbe()")])
 		i += 1
 		if i % 400 == 0:
-			print("*[VERIFY]*   ...推进 i=%d state=%s" % [i, lua_state_line()])
+			verify_print("*[VERIFY]*   ...推进 i=%d state=%s" % [i, lua_state_line()])
 
 	var elapsed := Time.get_ticks_msec() - t0
-	print("*[VERIFY]* 开场用了 %.1fs / %d 次按键；对话帧=%d 动画帧=%d" % [elapsed / 1000.0, i, talk_seen, anim_seen])
-	print("*[VERIFY]* 状态采样: ", lua_str("return __VERIFY.dumpSamples()"))
-	print("*[VERIFY]* 结束 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 开场用了 %.1fs / %d 次按键；对话帧=%d 动画帧=%d" % [elapsed / 1000.0, i, talk_seen, anim_seen])
+	verify_print("*[VERIFY]* 状态采样: ", lua_str("return __VERIFY.dumpSamples()"))
+	verify_print("*[VERIFY]* 结束 state: ", lua_state_line())
+	lua_eval("return __VERIFY.traceInput(false)")
+	verify_print("*[VERIFY]* 开场输入消费追踪: ", lua_str("return __VERIFY.inputTrace()"))
 	check("开场剧情能推进到空闲（未卡死）", elapsed < budget_ms, "elapsed=%dms" % elapsed)
 	check("开场结束后处于 GAME_SMAP", lua_state_dict().get("status", -1) == 4, lua_state_line())
 	check("开场里真的出现过对话", talk_seen > 0, "talk_frames=%d" % talk_seen)
@@ -256,21 +298,22 @@ func skip_intro() -> void:
 func scenario_smap() -> void:
 	section("场景 4：场景地图（室内 S* 渲染）")
 	stop_frame_recording_and_report("attr→home")
-	print("*[VERIFY]* 首帧绘制耗时（#1/#4）: ", lua_str("return __VERIFY.firstDrawDump()"))
-	print("*[VERIFY]* 场景: ", lua_str("return __VERIFY.sceneInfo()"))
-	print("*[VERIFY]* 出口: ", lua_str("return __VERIFY.sceneExits()"))
-	print("*[VERIFY]* 主角: ", lua_str("return __VERIFY.heroXY()"))
-	print("*[VERIFY]* MyPic=", lua_str("return tostring(JY.MyPic)"))
+	verify_print("*[VERIFY]* 首帧绘制耗时（#1/#4）: ", lua_str("return __VERIFY.firstDrawDump()"))
+	verify_print("*[VERIFY]* 场景: ", lua_str("return __VERIFY.sceneInfo()"))
+	verify_print("*[VERIFY]* 出口: ", lua_str("return __VERIFY.sceneExits()"))
+	verify_print("*[VERIFY]* 主角: ", lua_str("return __VERIFY.heroXY()"))
+	verify_print("*[VERIFY]* MyPic=", lua_str("return tostring(JY.MyPic)"))
 
 	check("处于 GAME_SMAP", lua_state_dict().get("status", -1) == 4, lua_state_line())
 	check("SubScene = 70（新游戏场景）", lua_state_dict().get("sub", -1) == 70, lua_state_line())
 	check("主角有站立贴图（MyPic > 0）", lua_num("return JY.MyPic or 0") > 0, lua_str("return tostring(JY.MyPic)"))
 
 	var n: int = await count_draw_calls(1)
-	print("*[VERIFY]* 场景 1 帧 drawHandle = %d" % n)
+	verify_print("*[VERIFY]* 场景 1 帧 drawHandle = %d" % n)
 	check("场景有瓦片绘制（drawHandle > 300）", n > 300, "drawHandle=%d" % n)
 	await shot("04_smap_indoor")
-	await cache_diff_check("SMAP缓存diff@开场位置")
+	if not headless:
+		await cache_diff_check("SMAP缓存diff@开场位置")
 
 # ===========================================================================
 # 场景 3：主地图（走到室外的出口）
@@ -282,18 +325,18 @@ func scenario_mmap() -> void:
 	if not await drain_dialogue(15000):
 		lua_eval("return __VERIFY.abortTalk()")
 		await wait(6)
-	print("*[VERIFY]* 出发前: " + lua_state_line())
+	verify_print("*[VERIFY]* 出发前: " + lua_state_line())
 	var ex := int(lua_num("local t = __VERIFY.firstExit() return t and t[1] or -1"))
 	var ey := int(lua_num("local t = __VERIFY.firstExit() return t and t[2] or -1"))
-	print("*[VERIFY]* 出口格 = (%d,%d)，用方向键走过去（真实玩家路径）" % [ex, ey])
+	verify_print("*[VERIFY]* 出口格 = (%d,%d)，用方向键走过去（真实玩家路径）" % [ex, ey])
 	# **帧时间记录**：从走向出口（#4 的起点，含 MMAP.enter 的云层创建）开始录
 	start_frame_recording()
 	if ex > 0 and ey > 0:
 		await walk_to(ex, ey, 900)
-	print("*[VERIFY]* 走完 state: %s" % lua_state_line())
+	verify_print("*[VERIFY]* 走完 state: %s" % lua_state_line())
 
 	if lua_state_dict().get("status", -1) != 2:
-		print("*[VERIFY]* !! 方向键没能走到主地图，改用【把主角放到出口格】再等状态机切")
+		verify_print("*[VERIFY]* !! 方向键没能走到主地图，改用【把主角放到出口格】再等状态机切")
 		lua_eval("return __VERIFY.teleportToExit()")
 		mark_direct("场景 3 主地图：走到出口失败 → 直接把主角坐标放到出口格（出口判定仍走游戏自身逻辑）")
 		for i in range(60):
@@ -304,20 +347,22 @@ func scenario_mmap() -> void:
 	check("进入 GAME_MMAP", lua_state_dict().get("status", -1) == 2, lua_state_line())
 	await wait(10)
 	stop_frame_recording_and_report("smap→mmap")
-	print("*[VERIFY]* state: ", lua_state_line())
-	print("*[VERIFY]* 主角: ", lua_str("return __VERIFY.heroXY()"))
-	print("*[VERIFY]* drawMain 首帧耗时（#4）: ", lua_str("return __VERIFY.firstDrawDump()"))
+	verify_print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* 主角: ", lua_str("return __VERIFY.heroXY()"))
+	verify_print("*[VERIFY]* drawMain 首帧耗时（#4）: ", lua_str("return __VERIFY.firstDrawDump()"))
 	await shot("03_mmap")
-	await cache_diff_check("MMAP缓存diff@到达位置")
+	if not headless:
+		await cache_diff_check("MMAP缓存diff@到达位置")
 
 	# **画面必须真的画出来**：曾经出现过「状态机全绿 + drawHandle 计数正常，
 	# 但绘制在 flush 处抛错 → 整屏黑」的事故（B64_ENC 作用域 bug），
 	# 原断言只查逻辑不查像素，漏了。非黑像素 < 10% 即视为黑屏。
-	check("大地图画面非黑（ink > 10%）", _last_ink() > 10.0,
-		"03_mmap 非黑像素=%.1f%%" % _last_ink())
+	if not headless:
+		check("大地图画面非黑（ink > 10%）", _last_ink() > 10.0,
+			"03_mmap 非黑像素=%.1f%%" % _last_ink())
 
 	var n: int = await count_draw_calls(1)
-	print("*[VERIFY]* 主地图 1 帧 drawHandle = %d" % n)
+	verify_print("*[VERIFY]* 主地图 1 帧 drawHandle = %d" % n)
 	check("主地图有等距瓦片绘制（drawHandle > 500）", n > 500, "drawHandle=%d" % n)
 
 # ===========================================================================
@@ -326,11 +371,14 @@ func scenario_mmap() -> void:
 
 func scenario_main_menu() -> void:
 	section("场景 6：主菜单（地图上按 ESC）")
-	await press(KEY_ESCAPE)
+	if touch_mode:
+		await press_pad("menu")
+	else:
+		await press(KEY_ESCAPE)
 	await wait(8)
-	print("*[VERIFY]* state: ", lua_state_line())
-	print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
-	print("*[VERIFY]* 菜单项: ", lua_str("return __VERIFY.menuText()"))
+	verify_print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
+	verify_print("*[VERIFY]* 菜单项: ", lua_str("return __VERIFY.menuText()"))
 
 	var st := lua_state_dict()
 	check("ESC 弹出主菜单", _menu_count() > 0, lua_str("return __VERIFY.menuText()"))
@@ -364,14 +412,14 @@ func scenario_item() -> void:
 	await press(KEY_ENTER)
 	await wait(10)
 	# 第 1 层：物品分类菜单（全部/剧情/神兵/秘籍/灵丹/暗器）→ 选「全部物品」
-	print("*[VERIFY]* 物品分类菜单: ", lua_str("return __VERIFY.menuText()"))
+	verify_print("*[VERIFY]* 物品分类菜单: ", lua_str("return __VERIFY.menuText()"))
 	check("物品分类菜单 6 项", _menu_count() == 6, lua_str("return __VERIFY.menuText()"))
 	await shot("08a_item_category")
 	await press(KEY_ENTER)
 
 	var active := await wait_until("require('framework.item_async').isActive() == true", 600, 3)
-	print("*[VERIFY]* 物品界面 state: ", lua_state_line())
-	print("*[VERIFY]* 物品: ", lua_str("return __VERIFY.itemInfo()"))
+	verify_print("*[VERIFY]* 物品界面 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 物品: ", lua_str("return __VERIFY.itemInfo()"))
 	check("物品界面已打开（ItemAsync.isActive）", active, "isActive=%s" % lua_str("return tostring(require('framework.item_async').isActive())"))
 	if active:
 		await shot("08_item")
@@ -388,7 +436,7 @@ func scenario_item() -> void:
 		# ESC 关闭
 		await press(KEY_ESCAPE)
 		await wait_until("require('framework.item_async').isActive() ~= true", 300, 3)
-	print("*[VERIFY]* 关闭物品后 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 关闭物品后 state: ", lua_state_line())
 	check("物品界面能关闭", not lua_state_dict().get("item", false), lua_state_line())
 	await wait(6)
 
@@ -412,11 +460,11 @@ if jy and jy.Scene and jy.Scene[1] then
 end
 return 'not-found'
 """)
-	print("*[VERIFY]* 河洛客栈 scene id: ", lua_str("return tostring(rawget(_G,'__innId'))"))
+	verify_print("*[VERIFY]* 河洛客栈 scene id: ", lua_str("return tostring(rawget(_G,'__innId'))"))
 	# 找不到时 dump 名单（编码/字段名核对用）
 	if lua_str("return tostring(rawget(_G,'__innId'))") == "nil":
-		print("*[VERIFY]* 场景名 dump: ", lua_str("local jy = rawget(_G, 'JY') local parts = {} for id = 0, 20 do local s = jy.Scene[id] if s then parts[#parts + 1] = id .. '=' .. tostring(s['名称']) end end return table.concat(parts, ' ')"))
-		print("*[VERIFY]* 含客栈的 id: ", lua_str("local jy = rawget(_G, 'JY') local ids = {} for id = 0, (jy.SceneNum or 400) do local s = jy.Scene[id] if s and tostring(s['名称']):find('客栈') then ids[#ids + 1] = id end end return table.concat(ids, ',')"))
+		verify_print("*[VERIFY]* 场景名 dump: ", lua_str("local jy = rawget(_G, 'JY') local parts = {} for id = 0, 20 do local s = jy.Scene[id] if s then parts[#parts + 1] = id .. '=' .. tostring(s['名称']) end end return table.concat(parts, ' ')"))
+		verify_print("*[VERIFY]* 含客栈的 id: ", lua_str("local jy = rawget(_G, 'JY') local ids = {} for id = 0, (jy.SceneNum or 400) do local s = jy.Scene[id] if s and tostring(s['名称']):find('客栈') then ids[#ids + 1] = id end end return table.concat(ids, ',')"))
 	# 按玩家真实路径复现：入口 → 门口（向左上走）。同时做开/关缓存对照。
 	lua_eval("""
 local jy = rawget(_G, 'JY')
@@ -432,8 +480,8 @@ return false
 	await wait(3)
 	lua_eval("return __VERIFY.forceState(4)")
 	await wait(24)
-	print("*[VERIFY]* 客栈 state: ", lua_state_line())
-	print("*[VERIFY]* 入口: ", lua_str("return (rawget(_G,'JY').Scene[rawget(_G,'__innId')] and (rawget(_G,'JY').Scene[rawget(_G,'__innId')]['入口X']..','..rawget(_G,'JY').Scene[rawget(_G,'__innId')]['入口Y'])) or '?'"))
+	verify_print("*[VERIFY]* 客栈 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 入口: ", lua_str("return (rawget(_G,'JY').Scene[rawget(_G,'__innId')] and (rawget(_G,'JY').Scene[rawget(_G,'__innId')]['入口X']..','..rawget(_G,'JY').Scene[rawget(_G,'__innId')]['入口Y'])) or '?'"))
 	await shot("09_inn_entry")
 	# 从入口向门口走（原版路径是向左/上）：
 	for i in range(6):
@@ -464,7 +512,7 @@ EA.map._mapCacheReset()
 return true
 """)
 	await wait(3)
-	print("*[VERIFY]* capture 覆盖(30,300)条目: ", lua_str("return tostring(rawget(_G,'__lastConsume'))"))
+	verify_print("*[VERIFY]* capture 覆盖(30,300)条目: ", lua_str("return tostring(rawget(_G,'__lastConsume'))"))
 	# 直绘侧：覆盖 (30,300) 的绘制（帧号 → manifest src 换算）
 	lua_eval("""
 local EA = rawget(_G, 'EngineAPI')
@@ -494,8 +542,8 @@ if cfg then cfg.MapCache = 0 end
 return true
 """)
 	await wait(3)
-	print("*[VERIFY]* 直绘采样: ", lua_str("return table.concat(rawget(_G,'__directNear'), ' | ')"))
-	print("*[VERIFY]* 直绘视口: ", lua_str("return tostring(rawget(_G,'__directView'))"))
+	verify_print("*[VERIFY]* 直绘采样: ", lua_str("return table.concat(rawget(_G,'__directNear'), ' | ')"))
+	verify_print("*[VERIFY]* 直绘视口: ", lua_str("return tostring(rawget(_G,'__directView'))"))
 	lua_eval("local SA = require('framework.sprite_atlas') local EA = rawget(_G, 'EngineAPI') if rawget(_G, '__origSAdraw') then SA.draw = rawget(_G, '__origSAdraw') rawset(_G, '__origSAdraw', nil) end if rawget(_G, '__origDS') then EA.map.drawScene = rawget(_G, '__origDS') rawset(_G, '__origDS', nil) end local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 1 end return true")
 	await wait(3)
 	# **同位置关缓存对照**：关缓存重画同一帧
@@ -524,12 +572,12 @@ local jy = rawget(_G, 'JY')
 return 'before: hero=' .. tostring(jy.Base['人X1']) .. ',' .. tostring(jy.Base['人Y1'])
 """)
 	await wait(2)
-	print("*[VERIFY]* 走前 drawScene 参数: ", lua_str("return tostring(rawget(_G,'__capLast'))"))
+	verify_print("*[VERIFY]* 走前 drawScene 参数: ", lua_str("return tostring(rawget(_G,'__capLast'))"))
 	await press(KEY_UP)
 	await wait(6)
-	print("*[VERIFY]* 走后 hero: ", lua_str("return tostring(rawget(_G,'JY').Base['人X1'] .. ',' .. rawget(_G,'JY').Base['人Y1'])"))
-	print("*[VERIFY]* 走后 drawScene 参数: ", lua_str("return tostring(rawget(_G,'__capLast'))"))
-	print("*[VERIFY]* 缓存记录: ", lua_str("local t = rawget(_G,'__capLog') or {} return table.concat(t, ' | ')"))
+	verify_print("*[VERIFY]* 走后 hero: ", lua_str("return tostring(rawget(_G,'JY').Base['人X1'] .. ',' .. rawget(_G,'JY').Base['人Y1'])"))
+	verify_print("*[VERIFY]* 走后 drawScene 参数: ", lua_str("return tostring(rawget(_G,'__capLast'))"))
+	verify_print("*[VERIFY]* 缓存记录: ", lua_str("local t = rawget(_G,'__capLog') or {} return table.concat(t, ' | ')"))
 	lua_eval("local EA = rawget(_G, 'EngineAPI') EA._shared.captureArgHook = nil return true")
 	check("客栈路径截图完成", true, "见 09_*.png")
 	# **最大化**（非整数缩放取证）
@@ -549,7 +597,7 @@ if jy and jy.Scene and jy.Scene[1] then
 end
 return 'not-found'
 """)
-	print("*[VERIFY]* 河洛客栈 scene id: ", lua_str("return tostring(rawget(_G,'__innId'))"))
+	verify_print("*[VERIFY]* 河洛客栈 scene id: ", lua_str("return tostring(rawget(_G,'__innId'))"))
 	lua_eval("""
 local jy = rawget(_G, 'JY')
 local id = rawget(_G, '__innId')
@@ -563,7 +611,7 @@ return false
 	await wait(3)
 	lua_eval("return __VERIFY.forceState(2)")
 	await wait(30)
-	print("*[VERIFY]* 主地图客栈外景 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 主地图客栈外景 state: ", lua_state_line())
 	await shot("09f_mmap_inn_entry")
 	# 走向门口（北/东方向各走几步）
 	for i in range(6):
@@ -581,7 +629,7 @@ return false
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MAXIMIZED)
 	await wait(20)
 	# 最大化下的尺寸探针：screen_w/h（bridge.width/height）vs 设计分辨率
-	print("*[VERIFY]* 最大化尺寸探针: bridgeW=%s bridgeH=%s 设计=%s/%s" % [
+	verify_print("*[VERIFY]* 最大化尺寸探针: bridgeW=%s bridgeH=%s 设计=%s/%s" % [
 		lua_str("return tostring(rawget(_G,'EngineAPI')._screenW or require('engine-godot.godot_bridge'):width())"),
 		lua_str("return tostring(require('engine-godot.godot_bridge'):height())"),
 		lua_str("return tostring(rawget(_G,'CC').ScreenW)"),
@@ -602,7 +650,7 @@ func scenario_status() -> void:
 	if _menu_count() == 0:
 		await press(KEY_ESCAPE)
 		await wait(8)
-	print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
+	verify_print("*[VERIFY]* 菜单: ", lua_str("return __VERIFY.menuInfo()"))
 	if _menu_count() == 0:
 		check("能重新呼出主菜单", false, lua_state_line())
 		return
@@ -615,24 +663,24 @@ func scenario_status() -> void:
 	check("高亮到第 4 项（状态）", _menu_current() == 4, "current=%d" % _menu_current())
 	await press(KEY_ENTER)
 	await wait_until("__VERIFY.stateDict().menu > 0", 200, 3)
-	print("*[VERIFY]* 选人菜单: ", lua_str("return __VERIFY.menuText()"))
+	verify_print("*[VERIFY]* 选人菜单: ", lua_str("return __VERIFY.menuText()"))
 	check("状态选人菜单已出现", _menu_count() > 0, lua_str("return __VERIFY.menuText()"))
 	await press(KEY_ENTER)
 
 	var active := await wait_until("require('framework.person_status_async').isActive() == true", 300, 3)
-	print("*[VERIFY]* 状态界面 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 状态界面 state: ", lua_state_line())
 	check("人物状态界面已打开（PersonStatusAsync.isActive）", active,
 		"isActive=%s" % lua_str("return tostring(require('framework.person_status_async').isActive())"))
 	if active:
 		await shot("08c_person_status")
 		# --- #3 诊断（2026-11-28）：翻页/主角移动的真实检查 ---
-		print("*[VERIFY]* 状态页 dump（翻页前）: ", lua_str("return __VERIFY.inputDump()"))
+		verify_print("*[VERIFY]* 状态页 dump（翻页前）: ", lua_str("return __VERIFY.inputDump()"))
 		var hx1 := int(lua_num("return (rawget(_G,'JY') and rawget(_G,'JY').Base and rawget(_G,'JY').Base['人X1']) or -999"))
 		var hy1 := int(lua_num("return (rawget(_G,'JY') and rawget(_G,'JY').Base and rawget(_G,'JY').Base['人Y1']) or -999"))
 		# 翻页（状态页用 ←/→；空格是"确认"不会翻页）
 		await press(KEY_RIGHT)
 		await wait(8)
-		print("*[VERIFY]* 状态页 dump（→ 后）: ", lua_str("return __VERIFY.inputDump()"))
+		verify_print("*[VERIFY]* 状态页 dump（→ 后）: ", lua_str("return __VERIFY.inputDump()"))
 		var page := int(lua_num("return require('framework.person_status_async').currentPage()"))
 		check("状态页 → 真的翻到第 2 页（#3）", page == 2, "currentPage=%d" % page)
 		await shot("08d_person_status_p2")
@@ -647,7 +695,7 @@ func scenario_status() -> void:
 			"hero=(%d,%d)→(%d,%d)" % [hx1, hy1, hx2, hy2])
 		await press(KEY_ESCAPE)
 		await wait_until("require('framework.person_status_async').isActive() ~= true", 300, 3)
-	print("*[VERIFY]* 关闭状态后 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 关闭状态后 state: ", lua_state_line())
 	await wait(6)
 
 # ===========================================================================
@@ -659,51 +707,51 @@ func run_talk_diag() -> void:
 	await scenario_start_menu()
 	await scenario_attr()
 	await skip_intro()
-	print("
+	verify_print("
 *[VERIFY]* ===== talkdiag =====")
-	print("*[VERIFY]* " + lua_state_line())
+	verify_print("*[VERIFY]* " + lua_state_line())
 
 	var tx := int(lua_num("local t = __VERIFY.talkTarget() return t and t[1] or -1"))
 	var ty := int(lua_num("local t = __VERIFY.talkTarget() return t and t[2] or -1"))
-	print("*[VERIFY]* 目标格 = (%d,%d)" % [tx, ty])
-	print("*[VERIFY]* probe = " + lua_str("return __VERIFY.probeInteract(%d, %d)" % [tx, ty]))
+	verify_print("*[VERIFY]* 目标格 = (%d,%d)" % [tx, ty])
+	verify_print("*[VERIFY]* probe = " + lua_str("return __VERIFY.probeInteract(%d, %d)" % [tx, ty]))
 
 	await walk_adjacent(tx, ty, 600)
-	print("*[VERIFY]* 走到后 hero = " + lua_str("return __VERIFY.heroXY()"))
+	verify_print("*[VERIFY]* 走到后 hero = " + lua_str("return __VERIFY.heroXY()"))
 	lua_eval("return __VERIFY.faceTile(%d, %d)" % [tx, ty])
 	await wait(4)
-	print("*[VERIFY]* 面向后 hero = " + lua_str("return __VERIFY.heroXY()"))
-	print("*[VERIFY]* 空格诊断: " + lua_str("return __VERIFY.spaceDiag()"))
-	print("*[VERIFY]* D 记录: " + lua_str("return __VERIFY.dinfo(11)"))
-	print("*[VERIFY]* 本场景空格事件: " + lua_str("return __VERIFY.spaceEvents()"))
+	verify_print("*[VERIFY]* 面向后 hero = " + lua_str("return __VERIFY.heroXY()"))
+	verify_print("*[VERIFY]* 空格诊断: " + lua_str("return __VERIFY.spaceDiag()"))
+	verify_print("*[VERIFY]* D 记录: " + lua_str("return __VERIFY.dinfo(11)"))
+	verify_print("*[VERIFY]* 本场景空格事件: " + lua_str("return __VERIFY.spaceEvents()"))
 
 	await press(KEY_SPACE)
 	await wait(10)
-	print("*[VERIFY]* 按空格后 state = " + lua_state_line())
-	print("*[VERIFY]* talk = " + lua_str("return __VERIFY.talkText()"))
+	verify_print("*[VERIFY]* 按空格后 state = " + lua_state_line())
+	verify_print("*[VERIFY]* talk = " + lua_str("return __VERIFY.talkText()"))
 	# 打开 Lua 日志抓取（把 EngineAPI.debug.log 转发到控制台）
 	lua_eval("return __VERIFY.captureLog(true)")
 	await wait(4)
-	print("*[VERIFY]* 直接 pcall EventExecuteSync(11,1): " + lua_str("return __VERIFY.tryEvent(11)"))
+	verify_print("*[VERIFY]* 直接 pcall EventExecuteSync(11,1): " + lua_str("return __VERIFY.tryEvent(11)"))
 	await wait(30)
-	print("*[VERIFY]* ---- 事件日志开始 ----")
-	print(lua_str("return __VERIFY.dumpLog()"))
-	print("*[VERIFY]* ---- 事件日志结束 ----")
+	verify_print("*[VERIFY]* ---- 事件日志开始 ----")
+	verify_print(lua_str("return __VERIFY.dumpLog()"))
+	verify_print("*[VERIFY]* ---- 事件日志结束 ----")
 	lua_eval("return __VERIFY.captureLog(false)")
 	await wait(8)
-	print("*[VERIFY]* tryEvent 后 state = " + lua_state_line() + "  talk=" + lua_str("return __VERIFY.talkText()"))
-	print("*[VERIFY]* 协程列表: " + lua_str("return __VERIFY.coroList()"))
+	verify_print("*[VERIFY]* tryEvent 后 state = " + lua_state_line() + "  talk=" + lua_str("return __VERIFY.talkText()"))
+	verify_print("*[VERIFY]* 协程列表: " + lua_str("return __VERIFY.coroList()"))
 
 	lua_eval("return __VERIFY.captureLog(true)")
 	for k in range(12):
-		print("*[VERIFY]*   [diag%d] talk=%s len=%s" % [
+		verify_print("*[VERIFY]*   [diag%d] talk=%s len=%s" % [
 			k, str(lua_state_dict().get("talk", false)),
 			lua_str("return tostring(#(__VERIFY.talkRaw() or ''))")])
 		await press(KEY_SPACE)
 		await wait(6)
-	print("*[VERIFY]* ---- 对话日志 ----")
-	print(lua_str("return __VERIFY.dumpLog()"))
-	print("*[VERIFY]* ---- 结束 ----")
+	verify_print("*[VERIFY]* ---- 对话日志 ----")
+	verify_print(lua_str("return __VERIFY.dumpLog()"))
+	verify_print("*[VERIFY]* ---- 结束 ----")
 	lua_eval("return __VERIFY.captureLog(false)")
 
 # ===========================================================================
@@ -718,43 +766,51 @@ func scenario_talk() -> void:
 		await press(KEY_ESCAPE)
 		await wait(4)
 		g += 1
-	print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* state: ", lua_state_line())
 
 	var tx := int(lua_num("local t = __VERIFY.talkTarget() return t and t[1] or -1"))
 	var ty := int(lua_num("local t = __VERIFY.talkTarget() return t and t[2] or -1"))
-	print("*[VERIFY]* 最近可交互格 = (%d,%d)" % [tx, ty])
+	verify_print("*[VERIFY]* 最近可交互格 = (%d,%d)" % [tx, ty])
 	var talked := false
-	print("*[VERIFY]* Interact.probe = " + lua_str("return __VERIFY.probeInteract(%d, %d)" % [tx, ty]))
+	verify_print("*[VERIFY]* Interact.probe = " + lua_str("return __VERIFY.probeInteract(%d, %d)" % [tx, ty]))
 	if tx > 0 and ty > 0:
 		# **玩家路径**：走到 NPC 相邻格 → 面朝它 → 按空格
 		# （GAME_SMAP.update 的 ACCEPT 分支会取「面前一格」的 GetS(...,3)
 		#   再 EventExecuteSync，与真人操作完全同一条链路）
-		print("*[VERIFY]* 走到 (%d,%d) 的相邻格" % [tx, ty])
+		verify_print("*[VERIFY]* 走到 (%d,%d) 的相邻格" % [tx, ty])
 		await walk_adjacent(tx, ty, 900)
 		lua_eval("return __VERIFY.faceTile(%d, %d)" % [tx, ty])
 		await wait(3)
-		print("*[VERIFY]* 面向后: " + lua_str("return __VERIFY.spaceDiag()"))
+		verify_print("*[VERIFY]* 面向后: " + lua_str("return __VERIFY.spaceDiag()"))
+		lua_eval("return __VERIFY.traceInput(true)")
 		for k in range(6):
+			verify_print("*[VERIFY]*   ACCEPT[%d] before: %s | %s" % [k, lua_state_line(), lua_str("return __VERIFY.inputProbe()")])
 			await press(KEY_SPACE)
 			await wait(8)
+			verify_print("*[VERIFY]*   ACCEPT[%d] after:  %s | %s" % [k, lua_state_line(), lua_str("return __VERIFY.inputProbe()")])
 			if lua_state_dict().get("talk", false):
 				talked = true
 				break
-		print("*[VERIFY]*   路径 A 结果: talk=%s" % str(talked))
+		verify_print("*[VERIFY]*   路径 A 结果: talk=%s" % str(talked))
 
 
 	if not talked:
-		print("*[VERIFY]* !! 空格没能触发对话，改用【直接调 TalkAsync.TalkExCoroutine】")
+		lua_eval("return __VERIFY.traceInput(false)")
+		verify_print("*[VERIFY]* NPC 输入消费追踪: ", lua_str("return __VERIFY.inputTrace()"))
+		var failed_state := lua_state_line()
+		verify_print("*[VERIFY]* !! 空格没能触发对话，先用直接调用隔离对话框渲染；原生触发记为失败")
 		lua_eval("return __VERIFY.forceTalk()")
 		mark_direct("场景 5 对话：走到 NPC 旁按空格未触发 → 直接调 TalkAsync.TalkExCoroutine")
+		check("NPC 对话由原生 ACCEPT 输入触发", false, failed_state)
 		talked = await wait_until("__VERIFY.stateDict().talk == true", 300, 3)
 
+	lua_eval("return __VERIFY.traceInput(false)")
 	check("对话框出现", talked, lua_state_line())
-	print("*[VERIFY]* 对话文本: ", lua_str("return __VERIFY.talkText()"))
+	verify_print("*[VERIFY]* 对话文本: ", lua_str("return __VERIFY.talkText()"))
 	if talked and OS.get_cmdline_user_args().has("--talkdiag"):
 		# 逐次按空格，打印对话是否真的在翻页
 		for k in range(6):
-			print("*[VERIFY]*   [diag%d] talk=%s  text.len=%s  page=%s" % [
+			verify_print("*[VERIFY]*   [diag%d] talk=%s  text.len=%s  page=%s" % [
 				k, str(lua_state_dict().get("talk", false)),
 				lua_str("return tostring(#(__VERIFY.talkRaw() or ''))"),
 				lua_str("return __VERIFY.talkPage()")])
@@ -770,12 +826,12 @@ func scenario_talk() -> void:
 		while presses < 40 and lua_state_dict().get("talk", false):
 			await press(KEY_SPACE)
 			presses += 1
-		print("*[VERIFY]* 对话推进用了 %d 次空格，当前 %s" % [presses, lua_state_line()])
+		verify_print("*[VERIFY]* 对话推进用了 %d 次空格，当前 %s" % [presses, lua_state_line()])
 		if lua_state_dict().get("talk", false) or lua_state_dict().get("curD", -1) >= 0:
 			lua_eval("return __VERIFY.abortTalk()")
 			mark_direct("场景 5 收尾：NPC 事件仍在跑 → 主动清 TalkAsync + 杀 event_* 协程（对话本身是玩家路径触发的）")
 			await wait(6)
-	print("*[VERIFY]* 关对话后 state: ", lua_state_line())
+	verify_print("*[VERIFY]* 关对话后 state: ", lua_state_line())
 
 # ===========================================================================
 # 场景 7：战斗（直接调状态）
@@ -783,38 +839,200 @@ func scenario_talk() -> void:
 
 func scenario_battle() -> void:
 	section("场景 7：战斗（⚠ 直接起 WarMainCoroutine，非玩家路径）")
-	print("*[VERIFY]* 说明：本游戏的战斗只能由事件脚本（instruct_6 / WarMain）触发，")
-	print("*[VERIFY]*       地图上没有可直接走到的「战斗触发点」，故直接起战斗协程。")
+	lua_eval("""
+local EA = rawget(_G, 'EngineAPI')
+local caches, names, groundFn = {}, {}, nil
+for i = 1, 32 do
+	local name, value = debug.getupvalue(EA.map.drawBattle, i)
+	if name == nil then break end
+	names[#names + 1] = name
+	if name == 'BattleCache' then caches.battle = value end
+	if name == 'drawCachedBattleGround' then groundFn = value end
+end
+if groundFn then
+	for i = 1, 16 do
+		local name, value = debug.getupvalue(groundFn, i)
+		if name == nil then break end
+		if name == 'BattleGroundCache' then caches.ground = value end
+	end
+end
+assert(caches.battle and caches.ground, 'battle cache upvalues not found: ' .. table.concat(names, ','))
+rawset(_G, '__battleCaches', caches)
+local stats = { battle = {}, ground = {} }
+for _, s in pairs(stats) do
+	s.n, s.total, s.max, s.deferred = 0, 0, 0, 0
+	s.consumeN, s.consume, s.consumeMax = 0, 0, 0, 0
+	s.advanceN, s.advance, s.advanceMax = 0, 0, 0
+	s.quadN = 0
+end
+rawset(_G, '__battleCacheStats', stats)
+local V = rawget(_G, '__VERIFY')
+V.battleMapCalls, V.battleHeadCalls, V.battleMenuDrawCalls = 0, 0, 0
+V.battleFlags, V.battleLayers = {}, {}
+V.battleGroundDrawCalls, V.battleOverlayDrawCalls = 0, 0
+V.battleMapMs, V.battleGroundMs, V.battleOverlayMs = 0, 0, 0
+local mapDraw = EA.map.drawBattle
+EA.map.drawBattle = function(...)
+	V.battleMapCalls = V.battleMapCalls + 1
+	local flag = select(1, ...)
+	V.battleFlags[flag] = (V.battleFlags[flag] or 0) + 1
+	local started = EA.time.getTime()
+	local result = mapDraw(...)
+	V.battleMapMs = V.battleMapMs + EA.time.getTime() - started
+	return result
+end
+local getTile = EA.map.getBattleTile
+EA.map.getBattleTile = function(x, y, layer)
+	V.battleLayers[layer] = (V.battleLayers[layer] or 0) + 1
+	return getTile(x, y, layer)
+end
+local MR = require('framework.map_render')
+local groundDraw, overlayDraw = MR.drawBattleGround, MR.drawBattleOverlay
+MR.drawBattleGround = function(...)
+	V.battleGroundDrawCalls = V.battleGroundDrawCalls + 1
+	local started = EA.time.getTime()
+	local result = groundDraw(...)
+	V.battleGroundMs = V.battleGroundMs + EA.time.getTime() - started
+	return result
+end
+MR.drawBattleOverlay = function(...)
+	V.battleOverlayDrawCalls = V.battleOverlayDrawCalls + 1
+	local started = EA.time.getTime()
+	local result = overlayDraw(...)
+	V.battleOverlayMs = V.battleOverlayMs + EA.time.getTime() - started
+	return result
+end
+local headDraw = rawget(_G, 'WarShowHead')
+if headDraw then
+	rawset(_G, 'WarShowHead', function(...)
+		V.battleHeadCalls = V.battleHeadCalls + 1
+		return headDraw(...)
+	end)
+end
+local MenuAsync = require('framework.menu_async')
+local menuDraw = MenuAsync.draw
+MenuAsync.draw = function(...)
+	V.battleMenuDrawCalls = V.battleMenuDrawCalls + 1
+	return menuDraw(...)
+end
+for kind, cache in pairs(caches) do
+	local capture, consume, advance = cache.capture, cache.consume, cache.advance
+	local quad = cache.drawQuad
+	cache.drawQuad = function(self)
+		stats[kind].quadN = stats[kind].quadN + 1
+		return quad(self)
+	end
+	cache.capture = function(self, clip, drawFn)
+		local started = EA.time.getTime()
+		local ok, result = pcall(capture, self, clip, drawFn)
+		local ms = EA.time.getTime() - started
+		local s = stats[kind]
+		s.n, s.total = s.n + 1, s.total + ms
+		s.max = math.max(s.max, ms)
+		if ok and result == false then s.deferred = s.deferred + 1 end
+		if not ok then error(result, 0) end
+		return result
+	end
+	cache.consume = function(self, payload, texList, firstIndex, lastIndex)
+		local started = EA.time.getTime()
+		local ok, result = pcall(consume, self, payload, texList, firstIndex, lastIndex)
+		local ms = EA.time.getTime() - started
+		local s = stats[kind]
+		s.consumeN, s.consume = s.consumeN + 1, s.consume + ms
+		s.consumeMax = math.max(s.consumeMax, ms)
+		if not ok then error(result, 0) end
+		return result
+	end
+	if advance then
+		cache.advance = function(self)
+			local started = EA.time.getTime()
+			local ok, result = pcall(advance, self)
+			local ms = EA.time.getTime() - started
+			local s = stats[kind]
+			s.advanceN, s.advance = s.advanceN + 1, s.advance + ms
+			s.advanceMax = math.max(s.advanceMax, ms)
+			if not ok then error(result, 0) end
+			return result
+		end
+	end
+end
+return true
+""")
+	verify_print("*[VERIFY]* 说明：本游戏的战斗只能由事件脚本（instruct_6 / WarMain）触发，")
+	verify_print("*[VERIFY]*       地图上没有可直接走到的「战斗触发点」，故直接起战斗协程。")
 	var warid := 20
-	print("*[VERIFY]* 战前主角: ", lua_str("return __VERIFY.personVitals(0)"))
+	verify_print("*[VERIFY]* 战前主角: ", lua_str("return __VERIFY.personVitals(0)"))
 	# 测试夹具：把主角生命/内力顶高，否则 41 点血会被 260 血的滅絕一击打死，
 	# 战斗在抓到「头像 + 血条」那一帧之前就结束了。只改运行时数值，不改代码。
 	lua_eval("return __VERIFY.healHeroForBattle(600)")
 	mark_direct("场景 7 战斗：开战前把主角生命/内力临时调到 600（测试夹具，否则一击即死抓不到血条）")
-	print("*[VERIFY]* 开战前(已补血): ", lua_str("return __VERIFY.personVitals(0)"))
+	verify_print("*[VERIFY]* 开战前(已补血): ", lua_str("return __VERIFY.personVitals(0)"))
 	lua_eval("return __VERIFY.startBattle(%d)" % warid)
 	mark_direct("场景 7 战斗：直接起 WarAsync.WarMainCoroutine(%d, 1)，非玩家路径" % warid)
 
 	var in_battle := await wait_until("__VERIFY.stateDict().status == 5", 600, 3)
-	print("*[VERIFY]* battle state: ", lua_state_line())
+	verify_print("*[VERIFY]* battle state: ", lua_state_line())
 	check("进入 GAME_WMAP", in_battle, lua_state_line())
 	if not in_battle:
 		await shot("07_battle_failed")
 		return
 
 	await wait(20)
-	print("*[VERIFY]* WAR: ", lua_str("return __VERIFY.warInfo()"))
+	lua_eval("""
+local Boot = require('framework.boot')
+rawset(_G, '__battleSavedBootUpdate', Boot.update)
+Boot.update = function() end
+return true
+""")
+	await wait(4)
+	verify_print("*[VERIFY]* WAR: ", lua_str("return __VERIFY.warInfo()"))
 	check("战斗人物已就位（PersonNum > 0）", _str_num_gt(lua_str("return tostring(WAR.PersonNum)"), 0),
 		"PersonNum=%s" % lua_str("return tostring(WAR.PersonNum)"))
 	check("战斗地图已载入（6 层，地图 id > 0）", _str_num_gt(lua_str("return tostring(WAR.Data and WAR.Data['地图'] or 0)"), 0),
 		"地图=%s" % lua_str("return tostring(WAR.Data and WAR.Data['地图'])"))
+	await cache_diff_check("WMAP缓存diff@开场")
+	lua_eval("""
+local EA = rawget(_G, 'EngineAPI')
+local p = WAR.Person[WAR.CurID]
+local x, y = p['坐标X'], p['坐标Y']
+rawset(_G, '__battleGroundOld', EA.map.getBattleTile(x, y, 0))
+EA.map.setBattleTile(x, y, 0, rawget(_G, '__battleGroundOld') + 2)
+return true
+""")
+	await wait(4)
+	await cache_diff_check("WMAP缓存diff@地形变化")
+	lua_eval("""
+local EA = rawget(_G, 'EngineAPI')
+local p = WAR.Person[WAR.CurID]
+EA.map.setBattleTile(p['坐标X'], p['坐标Y'], 0, rawget(_G, '__battleGroundOld'))
+rawset(_G, '__battleGroundOld', nil)
+return true
+""")
+	await wait(4)
+	await cache_diff_check("WMAP缓存diff@地形恢复")
+	lua_eval("""
+local Boot = require('framework.boot')
+Boot.update = rawget(_G, '__battleSavedBootUpdate')
+rawset(_G, '__battleSavedBootUpdate', nil)
+return true
+""")
 
 	var n: int = await count_draw_calls(1)
-	print("*[VERIFY]* 战斗 1 帧 drawHandle = %d" % n)
+	verify_print("*[VERIFY]* 战斗 1 帧 drawHandle = %d" % n)
 	check("战斗地图有绘制（drawHandle > 300）", n > 300, "drawHandle=%d" % n)
 	# **战斗帧率采样**（用户对比 LÖVE 报「战斗不流畅」）：与 perf_main_map 同法
 	# 战斗 tick 热点剖析
 	lua_eval("""
+local V = rawget(_G, '__VERIFY')
+V.battleMapCalls, V.battleHeadCalls, V.battleMenuDrawCalls = 0, 0, 0
+V.battleFlags, V.battleLayers = {}, {}
+V.battleGroundDrawCalls, V.battleOverlayDrawCalls = 0, 0
+V.battleMapMs, V.battleGroundMs, V.battleOverlayMs = 0, 0, 0
+for _, s in pairs(rawget(_G, '__battleCacheStats')) do
+	s.n, s.total, s.max, s.deferred = 0, 0, 0, 0
+	s.consumeN, s.consume, s.consumeMax = 0, 0, 0, 0
+	s.advanceN, s.advance, s.advanceMax = 0, 0, 0
+end
 local EA = rawget(_G, 'EngineAPI')
 EA._shared.warTickProbe = function(ms)
 	rawset(_G, '__warTickSum', (rawget(_G, '__warTickSum') or 0) + ms)
@@ -823,20 +1041,66 @@ EA._shared.warTickProbe = function(ms)
 end
 return true
 """)
+	await sample_frames(30)
+	lua_eval("""
+local V = rawget(_G, '__VERIFY')
+local EA = rawget(_G, 'EngineAPI')
+if not V._battleTileProbe then
+	V._battleGetTile = EA.map.getBattleTile
+	EA.map.getBattleTile = function(...)
+		V.battleTileN = (V.battleTileN or 0) + 1
+		return V._battleGetTile(...)
+	end
+	V._battleTileProbe = true
+end
+V.battleTileN = 0
+return __VERIFY.perfReset()
+""")
 	var bfps := await sample_frames(90)
-	print("*[VERIFY]* 战斗帧率: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
+	verify_print("*[VERIFY]* 战斗帧率: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
 		bfps.fps, bfps.frame_ms, bfps.proc_ms, bfps.draw_calls, bfps.primitives])
-	print("*[VERIFY]* 战斗 tick 剖析: sum=%.0fms n=%s avg=%.1fms max=%.1fms" % [
+	verify_print("*[VERIFY]* 战斗 CPU: update=%.2fms/f draw=%.2fms/f(%d) battleTile=%.0f/f map=%.2fms/f ground=%.2fms/f overlay=%.2fms/f" % [
+		lua_num("return __VERIFY.upd_us / 1000 / math.max(1, __VERIFY.upd_n)"),
+		lua_num("return __VERIFY.draw_us / 1000 / math.max(1, __VERIFY.draw_n)"),
+		int(lua_num("return __VERIFY.draw_n")),
+		lua_num("return (__VERIFY.battleTileN or 0) / 90"),
+		lua_num("return __VERIFY.battleMapMs / 90"),
+		lua_num("return __VERIFY.battleGroundMs / 90"),
+		lua_num("return __VERIFY.battleOverlayMs / 90")])
+	verify_print("*[VERIFY]* 混合绘制(90帧): flags=%s layers=%s ground=%s overlay=%s battleQuad=%s groundQuad=%s" % [
+		lua_str("return __VERIFY.tableCounts(__VERIFY.battleFlags)"),
+		lua_str("return __VERIFY.tableCounts(__VERIFY.battleLayers)"),
+		lua_str("return tostring(__VERIFY.battleGroundDrawCalls)"),
+		lua_str("return tostring(__VERIFY.battleOverlayDrawCalls)"),
+		lua_str("return tostring(__battleCacheStats.battle.quadN)"),
+		lua_str("return tostring(__battleCacheStats.ground.quadN)")])
+	verify_print("*[VERIFY]* 战斗缓存: battle n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms | ground n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms" % [
+		lua_str("return tostring(__battleCacheStats.battle.n)"),
+		lua_num("return __battleCacheStats.battle.total"), lua_num("return __battleCacheStats.battle.max"),
+		lua_str("return tostring(__battleCacheStats.battle.consumeN)"),
+		lua_num("return __battleCacheStats.battle.consume"), lua_num("return __battleCacheStats.battle.consumeMax"),
+		lua_str("return tostring(__battleCacheStats.ground.n)"),
+		lua_num("return __battleCacheStats.ground.total"), lua_num("return __battleCacheStats.ground.max"),
+		lua_str("return tostring(__battleCacheStats.ground.consumeN)"),
+		lua_num("return __battleCacheStats.ground.consume"), lua_num("return __battleCacheStats.ground.consumeMax")])
+	verify_print("*[VERIFY]* 战斗缓存状态: pending=%s next=%s version=%s seen=%s | groundVersion=%s | advance=%s/%.1f/%.1fms deferred=%s" % [
+		lua_str("return tostring(__battleCaches.battle.pendingPayload and #__battleCaches.battle.pendingPayload or -1)"),
+		lua_str("return tostring(__battleCaches.battle.pendingNext or -1)"),
+		lua_str("return tostring(__battleCaches.battle.lastVersion)"),
+		lua_str("return tostring(__battleCaches.battle.seenVersion)"),
+		lua_str("return tostring(__battleCaches.ground.lastVersion)"),
+		lua_str("return tostring(__battleCacheStats.battle.advanceN)"),
+		lua_num("return __battleCacheStats.battle.advance"), lua_num("return __battleCacheStats.battle.advanceMax"),
+		lua_str("return tostring(__battleCacheStats.battle.deferred)")])
+	verify_print("*[VERIFY]* 战斗帧分布: p50=%.2fms p90=%.2fms max=%.2fms" % [
+		bfps.p50_ms, bfps.p90_ms, bfps.max_ms])
+	verify_print("*[VERIFY]* 战斗 tick 剖析: sum=%.0fms n=%s avg=%.1fms max=%.1fms" % [
 		lua_num("return rawget(_G,'__warTickSum') or 0"),
 		lua_str("return tostring(rawget(_G,'__warTickN') or 0)"),
 		lua_num("return (rawget(_G,'__warTickSum') or 0) / math.max(1, rawget(_G,'__warTickN') or 1)"),
 		lua_num("return rawget(_G,'__warTickMax') or 0")])
-	# **已知问题**（用户对比 LÖVE 报战斗不流畅）：战斗 fps ≈ 12-14。
-	# 剖析：frame=70ms（绘制，已批处理）但 process=136ms（Lua 战斗逻辑）——
-	# 根因 = Godot 扩展用 PUC Lua 5.1 解释器，战斗的 Lua 重逻辑（AI/流程）
-	# 比 LÖVE 的 LuaJIT 慢约 10 倍。修复方向 = 扩展换 LuaJIT 构建 或 AI 热点
-	# 优化（后续 change）。此门暂以实测水平记录回归基线。
-	check("战斗帧率 ≥ 10fps（已知性能问题，见注释）", bfps.fps >= 10.0, "fps=%.1f" % bfps.fps)
+	# 动作/混合帧：地面常驻缓存，整帧只在状态稳定后捕获一次。
+	check("战斗混合帧率 ≥ 25fps", bfps.fps >= 25.0, "fps=%.1f" % bfps.fps)
 	check("战斗人物朝向合法（0..3）", lua_str("return __VERIFY.warDirsOk()") == "true",
 		lua_str("return __VERIFY.warDirs()"))
 	await shot("07_battle")
@@ -848,21 +1112,178 @@ return true
 	# 等到「行动者的手动战斗菜单」出现：此时 WAR.ShowHead=1，
 	# GAME_WMAP.draw → WarDrawMap(0) → WarShowHead() 会画出头像 + 生命/内力条。
 	var got_head := await wait_until("WAR and WAR.ShowHead == 1", 240, 3)
-	print("*[VERIFY]* ShowHead=%s  WAR: %s" % [str(got_head), lua_str("return __VERIFY.warInfo()")])
+	verify_print("*[VERIFY]* ShowHead=%s  WAR: %s" % [str(got_head), lua_str("return __VERIFY.warInfo()")])
 	check("战斗显示头像 + 血条（WAR.ShowHead=1）", got_head,
 		lua_str("return 'ShowHead=' .. tostring(WAR and WAR.ShowHead)"))
 	if got_head:
 		await shot("07b_battle_head")
-		# 按空格推进一回合（战斗菜单确认/自动）
-		for k in range(4):
-			await press(KEY_SPACE)
-			await wait(10)
-		print("*[VERIFY]* 推进后 WAR: ", lua_str("return __VERIFY.warInfo()"))
+		lua_eval("""
+local V = rawget(_G, '__VERIFY')
+V.battleMapCalls, V.battleHeadCalls, V.battleMenuDrawCalls = 0, 0, 0
+V.battleFlags, V.battleLayers = {}, {}
+V.battleGroundDrawCalls, V.battleOverlayDrawCalls = 0, 0
+V.battleMapMs, V.battleGroundMs, V.battleOverlayMs = 0, 0, 0
+for _, s in pairs(rawget(_G, '__battleCacheStats')) do s.quadN = 0 end
+return __VERIFY.perfReset()
+""")
+		for _wait in range(240):
+			if lua_str("return tostring(__battleCaches.battle.pendingPayload ~= nil or __battleCaches.battle.lastVersion ~= __battleCaches.battle.seenVersion)") == "false":
+				break
+			await get_tree().process_frame
+		verify_print("*[VERIFY]* 稳定缓存就绪: pending=%s version=%s seen=%s" % [
+			lua_str("return tostring(__battleCaches.battle.pendingPayload)"),
+			lua_str("return tostring(__battleCaches.battle.lastVersion)"),
+			lua_str("return tostring(__battleCaches.battle.seenVersion)")])
+		var idle := await sample_frames(60)
+		verify_print("*[VERIFY]* 战斗稳定帧率: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
+			idle.fps, idle.frame_ms, idle.proc_ms, idle.draw_calls, idle.primitives])
+		verify_print("*[VERIFY]* 稳定缓存: battle n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms | ground n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms" % [
+			lua_str("return tostring(__battleCacheStats.battle.n)"),
+			lua_num("return __battleCacheStats.battle.total"), lua_num("return __battleCacheStats.battle.max"),
+			lua_str("return tostring(__battleCacheStats.battle.consumeN)"),
+			lua_num("return __battleCacheStats.battle.consume"), lua_num("return __battleCacheStats.battle.consumeMax"),
+			lua_str("return tostring(__battleCacheStats.ground.n)"),
+			lua_num("return __battleCacheStats.ground.total"), lua_num("return __battleCacheStats.ground.max"),
+			lua_str("return tostring(__battleCacheStats.ground.consumeN)"),
+			lua_num("return __battleCacheStats.ground.consume"), lua_num("return __battleCacheStats.ground.consumeMax")])
+		verify_print("*[VERIFY]* 稳定缓存状态: pending=%s next=%s version=%s seen=%s | groundVersion=%s dirty=%s | advance=%s/%.1f/%.1fms deferred=%s" % [
+			lua_str("return tostring(__battleCaches.battle.pendingPayload and #__battleCaches.battle.pendingPayload or -1)"),
+			lua_str("return tostring(__battleCaches.battle.pendingNext or -1)"),
+			lua_str("return tostring(__battleCaches.battle.lastVersion)"),
+			lua_str("return tostring(__battleCaches.battle.seenVersion)"),
+			lua_str("return tostring(__battleCaches.ground.lastVersion)"),
+			lua_str("return tostring(__battleCaches.ground.dirty)"),
+			lua_str("return tostring(__battleCacheStats.battle.advanceN)"),
+			lua_num("return __battleCacheStats.battle.advance"), lua_num("return __battleCacheStats.battle.advanceMax"),
+			lua_str("return tostring(__battleCacheStats.battle.deferred)")])
+		verify_print("*[VERIFY]* 稳定绘制调用(60帧): map=%s head=%s menu=%s battleQuad=%s groundQuad=%s drawHandle=%s" % [
+			lua_str("return tostring(__VERIFY.battleMapCalls)"),
+			lua_str("return tostring(__VERIFY.battleHeadCalls)"),
+			lua_str("return tostring(__VERIFY.battleMenuDrawCalls)"),
+			lua_str("return tostring(__battleCacheStats.battle.quadN)"),
+			lua_str("return tostring(__battleCacheStats.ground.quadN)"),
+			lua_str("return tostring(__VERIFY.drawHandle)")])
+		check("战斗稳定帧率 ≥ 45fps", idle.fps >= 45.0, "fps=%.1f" % idle.fps)
+		await cache_diff_check("WMAP缓存diff@我方回合")
+		# 移动范围回归：选格与人物必须使用同一镜头相对投影。
+		lua_eval("""
+	local V = rawget(_G, '__VERIFY')
+	local SA = require('framework.sprite_atlas')
+	V.battleRangeCalls, V.battleRangeActorCalls, V.battleRangeLayoutErrors = 0, 0, 0
+	rawset(_G, '__battleSavedSpriteDraw', SA.draw)
+	SA.draw = function(atlasId, frameId, x, y, flags, alpha)
+		local war = rawget(_G, 'WAR')
+		if war and war.DrawMode == 1 and atlasId == 0 then
+			local actor = war.Person and war.Person[war.CurID]
+			local cursorX, cursorY = war.MoveCursorX, war.MoveCursorY
+			if frameId == 0 and (flags == 6 or flags == 10) and alpha == 128 and cursorX and cursorY then
+				V.battleRangeCalls = V.battleRangeCalls + 1
+				local expectedX = CC.XScale * ((cursorX - actor['坐标X']) - (cursorY - actor['坐标Y'])) + CC.ScreenW / 2
+				local expectedY = CC.YScale * ((cursorX - actor['坐标X']) + (cursorY - actor['坐标Y'])) + CC.ScreenH / 2
+				if x ~= expectedX or y ~= expectedY then V.battleRangeLayoutErrors = V.battleRangeLayoutErrors + 1 end
+			elseif actor and frameId == actor['贴图'] then
+				V.battleRangeActorCalls = V.battleRangeActorCalls + 1
+				if x ~= CC.ScreenW / 2 or y ~= CC.ScreenH / 2 then
+					V.battleRangeLayoutErrors = V.battleRangeLayoutErrors + 1
+				end
+			end
+		end
+		return rawget(_G, '__battleSavedSpriteDraw')(atlasId, frameId, x, y, flags, alpha)
+	end
+	return true
+""")
+		await press(KEY_SPACE)
+		var in_move_range := await wait_until("WAR and WAR.DrawMode == 1", 180, 2)
+		if in_move_range:
+			await wait(12)
+			await press(KEY_RIGHT)
+			await wait(6)
+			await shot("07e_battle_move_range")
+			await cache_compare_off("07f_battle_move_range_direct")
+		await press(KEY_ESCAPE)
+		await wait_until("WAR and WAR.DrawMode ~= 1", 180, 2)
+		await wait(10)
+		lua_eval("""
+	local SA = require('framework.sprite_atlas')
+	SA.draw = rawget(_G, '__battleSavedSpriteDraw')
+	rawset(_G, '__battleSavedSpriteDraw', nil)
+	return true
+""")
+		verify_print("*[VERIFY]* 移动范围: observed=%s range=%s actor=%s layoutErrors=%s camera=%s" % [
+			str(in_move_range),
+			lua_str("return tostring(__VERIFY.battleRangeCalls)"),
+			lua_str("return tostring(__VERIFY.battleRangeActorCalls)"),
+			lua_str("return tostring(__VERIFY.battleRangeLayoutErrors)"),
+			lua_str("return __VERIFY.warInfo()")])
+		check("移动范围与人物使用同一投影", in_move_range
+			and int(lua_num("return __VERIFY.battleRangeCalls")) > 0
+			and int(lua_num("return __VERIFY.battleRangeActorCalls")) > 0
+			and int(lua_num("return __VERIFY.battleRangeLayoutErrors")) == 0,
+			"range=%s actor=%s errors=%s" % [lua_str("return tostring(__VERIFY.battleRangeCalls)"),
+				lua_str("return tostring(__VERIFY.battleRangeActorCalls)"),
+				lua_str("return tostring(__VERIFY.battleRangeLayoutErrors)")])
+		# 伤害数字回归：真实攻击帧里核对每个文字调用与受击者当前贴图锚点。
+		lua_eval("""
+local V = rawget(_G, '__VERIFY')
+local RF = require('framework.render_facade')
+local SA = require('framework.sprite_atlas')
+V.battleDamageCalls, V.battleDamageLayoutErrors = 0, 0
+rawset(_G, '__battleSavedRenderText', RF.text)
+RF.text = function(x, y, str, ...)
+	local war = rawget(_G, 'WAR')
+	if war and war.DrawMode == 5 and type(str) == 'string' and str:match('^[+-]%d+$') then
+		V.battleDamageCalls = V.battleDamageCalls + 1
+		local valid = false
+		for j = 0, (war.HitNum or 0) - 1 do
+			local clip = war.HitClips and war.HitClips[j]
+			local hit = war.HitNumbers and war.HitNumbers[j]
+			local person = clip and war.Person and war.Person[clip.personId]
+			local meta = person and SA.getMeta(0, person['贴图'] or 0)
+			if clip and hit and hit[3] == str and meta then
+				local expectedY = clip.y1 - (clip.yoff or 0) - CC.DefaultFont - 4 - (war.HitRise or 0)
+				if x == clip.x1 and y == expectedY and clip.yoff == meta.yoff then valid = true end
+			end
+		end
+		if not valid then V.battleDamageLayoutErrors = V.battleDamageLayoutErrors + 1 end
+	end
+	return rawget(_G, '__battleSavedRenderText')(x, y, str, ...)
+end
+return true
+""")
+		# 主角菜单默认「移动」：↓ 选「攻击」，空格确认；再把光标移到左上敌方格并确认。
+		await press(KEY_DOWN)
+		await wait(4)
+		await press(KEY_SPACE)
+		await wait(8)
+		await press(KEY_LEFT)
+		await wait(3)
+		await press(KEY_DOWN)
+		await wait(3)
+		await press(KEY_SPACE)
+		var got_damage := await wait_until("__VERIFY.battleDamageCalls > 0", 600, 3)
+		if got_damage:
+			await shot("07d_battle_damage")
+		await wait(20)
+		lua_eval("""
+local RF = require('framework.render_facade')
+RF.text = rawget(_G, '__battleSavedRenderText')
+rawset(_G, '__battleSavedRenderText', nil)
+return true
+""")
+		verify_print("*[VERIFY]* 伤害数字: observed=%s calls=%s layoutErrors=%s" % [
+			str(got_damage),
+			lua_str("return tostring(__VERIFY.battleDamageCalls)"),
+			lua_str("return tostring(__VERIFY.battleDamageLayoutErrors)")])
+		check("伤害数字已绘制", _str_num_gt(lua_str("return tostring(__VERIFY.battleDamageCalls)"), 0),
+			"calls=%s" % lua_str("return tostring(__VERIFY.battleDamageCalls)"))
+		check("伤害数字贴合受击者贴图锚点", lua_str("return tostring(__VERIFY.battleDamageLayoutErrors)") == "0",
+			"layoutErrors=%s" % lua_str("return tostring(__VERIFY.battleDamageLayoutErrors)"))
+		verify_print("*[VERIFY]* 推进后 WAR: ", lua_str("return __VERIFY.warInfo()"))
 		await shot("07c_battle_after")
 
 	# 不再强制切状态：实测 forceState 离开 GAME_WMAP 会让进程段错误
 	# （报告「发现的问题 #1」）。战斗协程正常结算后会自己回 prevState。
-	print("*[VERIFY]* 战斗收尾：不强制切状态（避免已知段错误），直接结束验证")
+	verify_print("*[VERIFY]* 战斗收尾：不强制切状态（避免已知段错误），直接结束验证")
 
 # ===========================================================================
 # 性能
@@ -876,7 +1297,7 @@ func perf_main_map() -> void:
 		await wait(10)
 		g += 1
 	await wait(30)
-	print("*[VERIFY]* state: ", lua_state_line())
+	verify_print("*[VERIFY]* state: ", lua_state_line())
 
 	for round in range(3):
 		await wait(10)
@@ -891,7 +1312,7 @@ func perf_main_map() -> void:
 		var draw_n := int(lua_num("return __VERIFY.draw_n"))
 		var dh := int(lua_num("return __VERIFY.drawHandle"))
 		var wasted := int(lua_num("return __VERIFY.wasted"))
-		print("*[VERIFY]* 采样%d: fps=%.1f  frame=%.2fms  update=%.2fms/f(%d)  draw=%.2fms/f(%d)  drawHandle=%.1f/f  浪费(非_draw内)=%d  引擎draw_calls=%.0f prim=%.0f" % [
+		verify_print("*[VERIFY]* 采样%d: fps=%.1f  frame=%.2fms  update=%.2fms/f(%d)  draw=%.2fms/f(%d)  drawHandle=%.1f/f  浪费(非_draw内)=%d  引擎draw_calls=%.0f prim=%.0f" % [
 			round + 1, s.fps, s.frame_ms,
 			upd_ms / max(1.0, float(upd_n)), upd_n,
 			draw_ms / max(1.0, float(draw_n)), draw_n,
@@ -899,7 +1320,7 @@ func perf_main_map() -> void:
 			s.draw_calls, s.primitives])
 	await shot("09_perf_mmap")
 
-	print("*[VERIFY]* 对照 Engine.get_frames_per_second()=%d  max_fps=%d  vsync=%s" % [
+	verify_print("*[VERIFY]* 对照 Engine.get_frames_per_second()=%d  max_fps=%d  vsync=%s" % [
 		Engine.get_frames_per_second(), Engine.max_fps,
 		str(DisplayServer.window_get_vsync_mode())])
 
@@ -911,8 +1332,8 @@ func perf_main_map() -> void:
 
 func perf_experiments() -> void:
 	section("性能归因：逐段 monkey-patch 掉绘制，看帧时间怎么变")
-	print("*[VERIFY]* 说明：以下 patch 只改**本进程内的函数引用**，不改生产代码；")
-	print("*[VERIFY]*       每个实验结束都会恢复原函数。")
+	verify_print("*[VERIFY]* 说明：以下 patch 只改**本进程内的函数引用**，不改生产代码；")
+	verify_print("*[VERIFY]*       每个实验结束都会恢复原函数。")
 
 	# 实验 1：drawMain 整体换成空操作（去掉全部瓦片/建筑/云绘制）
 	lua_eval("""
@@ -924,7 +1345,7 @@ return true
 """)
 	await wait(20)
 	var e1: Dictionary = await sample_frames(60)
-	print("*[VERIFY]* 实验1 空 drawMain（无任何瓦片绘制）: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f" % [
+	verify_print("*[VERIFY]* 实验1 空 drawMain（无任何瓦片绘制）: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f" % [
 		e1.fps, e1.frame_ms, e1.proc_ms, e1.draw_calls])
 	lua_eval("local EA = rawget(_G, 'EngineAPI') EA.map.drawMain = __VERIFY._origDrawMain return true")
 
@@ -940,7 +1361,7 @@ return true
 	lua_eval("return __VERIFY.perfReset()")
 	var e2: Dictionary = await sample_frames(60)
 	var dh2 := int(lua_num("return __VERIFY.drawHandle"))
-	print("*[VERIFY]* 实验2 drawHandle 只计数不画（保留循环/坐标/Lua 调用）: fps=%.1f frame=%.2fms 计数=%d/f" % [
+	verify_print("*[VERIFY]* 实验2 drawHandle 只计数不画（保留循环/坐标/Lua 调用）: fps=%.1f frame=%.2fms 计数=%d/f" % [
 		e2.fps, e2.frame_ms, dh2 / 60])
 	lua_eval("local EA = rawget(_G, 'EngineAPI') EA.sprite.drawHandle = __VERIFY._origDrawHandle return true")
 
@@ -948,7 +1369,7 @@ return true
 	#        改为对照「引擎自报的 draw_calls」与「Lua 调用次数」的比例。
 	await wait(20)
 	var e3: Dictionary = await sample_frames(60)
-	print("*[VERIFY]* 实验3 恢复原状: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
+	verify_print("*[VERIFY]* 实验3 恢复原状: fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
 		e3.fps, e3.frame_ms, e3.proc_ms, e3.draw_calls, e3.primitives])
 
 	# 实验 5：**复用同一个 Rect2 / Color**（几何全错但调用次数相同）
@@ -971,13 +1392,13 @@ return true
 	await wait(20)
 	lua_eval("return __VERIFY.perfReset()")
 	var e5: Dictionary = await sample_frames(60)
-	print("*[VERIFY]* 实验5 drawHandle 复用同一个 Rect2/Color（几何错，调用次数同）: fps=%.1f frame=%.2fms" % [
+	verify_print("*[VERIFY]* 实验5 drawHandle 复用同一个 Rect2/Color（几何错，调用次数同）: fps=%.1f frame=%.2fms" % [
 		e5.fps, e5.frame_ms])
 	lua_eval("local EA = rawget(_G, 'EngineAPI') EA.sprite.drawHandle = __VERIFY._origDrawHandle5 return true")
 
 	# 实验 6：微基准 —— 单个 Rect2 / Color / draw_texture_rect 的跨语言成本
 	#         （4416 次/帧，所以每次省 1µs 就是 4.4ms/帧）
-	print("*[VERIFY]* 微基准（每项 N 次取平均）: ", lua_str("return __VERIFY.microbench(5000)"))
+	verify_print("*[VERIFY]* 微基准（每项 N 次取平均）: ", lua_str("return __VERIFY.microbench(5000)"))
 
 	# 实验 4：地图数据（EngineAPI.map.getTile）本身的开销 —— 统计一帧调用次数
 	lua_eval("""
@@ -992,7 +1413,7 @@ return true
 	lua_eval("return __VERIFY.perfReset()")
 	lua_eval("__VERIFY.getTileN = 0 return true")
 	var e4: Dictionary = await sample_frames(60)
-	print("*[VERIFY]* 实验4 map.getTile 每帧调用次数=%.0f  (fps=%.1f frame=%.2fms)" % [
+	verify_print("*[VERIFY]* 实验4 map.getTile 每帧调用次数=%.0f  (fps=%.1f frame=%.2fms)" % [
 		lua_num("return __VERIFY.getTileN") / 60.0, e4.fps, e4.frame_ms])
 	lua_eval("local EA = rawget(_G, 'EngineAPI') EA.map.getTile = __VERIFY._origGetTile return true")
 
@@ -1013,7 +1434,7 @@ func drain_dialogue(budget_ms: int) -> bool:
 			return true
 		await press(KEY_SPACE)
 		n += 1
-	print("*[VERIFY]*   !! 对话在 %dms / %d 次按键内没翻完（%s）" % [
+	verify_print("*[VERIFY]*   !! 对话在 %dms / %d 次按键内没翻完（%s）" % [
 		budget_ms, n, lua_state_line()])
 	return false
 
@@ -1049,7 +1470,7 @@ func cache_diff_check(tag: String) -> void:
 	lua_eval(restoreExpr)
 	await wait(3)
 	if cloudA != cloudB:
-		print("*[VERIFY]* 云位置在 A/B 之间变了: A[%s] B[%s]" % [cloudA, cloudB])
+		verify_print("*[VERIFY]* 云位置在 A/B 之间变了: A[%s] B[%s]" % [cloudA, cloudB])
 	if a == null or b == null:
 		check(tag + " 缓存diff截图失败", false, "null image")
 		return
@@ -1096,6 +1517,16 @@ func wait(n: int) -> void:
 		frame += 1
 
 func press(keycode: int) -> void:
+	if touch_mode:
+		var button := "accept"
+		match keycode:
+			KEY_UP: button = "up"
+			KEY_DOWN: button = "down"
+			KEY_LEFT: button = "left"
+			KEY_RIGHT: button = "right"
+			KEY_ESCAPE: button = "cancel"
+		await press_pad(button)
+		return
 	var down := InputEventKey.new()
 	down.keycode = keycode
 	down.physical_keycode = keycode
@@ -1108,6 +1539,25 @@ func press(keycode: int) -> void:
 	up.pressed = false
 	get_viewport().push_input(up)
 	await get_tree().process_frame
+
+func press_pad(button: String) -> void:
+	var center = lua_str("local v=require('framework.virtual_pad') local e=rawget(_G,'EngineAPI') for _,b in ipairs(v.getLayout()) do if b.id=='%s' then local x,y=v.buttonCenter(b,e.render.getWidth(),e.render.getHeight()) return tostring(x)..','..tostring(y) end end return ''" % button).split(",")
+	if center.size() == 2:
+		await touch_at(float(center[0]), float(center[1]))
+
+func touch_at(x: float, y: float) -> void:
+	var down := InputEventScreenTouch.new()
+	down.index = 0
+	down.position = Vector2(x, y)
+	down.pressed = true
+	host._lua_call_with("input", down)
+	await get_tree().process_frame
+	var up := InputEventScreenTouch.new()
+	up.index = 0
+	up.position = Vector2(x, y)
+	up.pressed = false
+	host._lua_call_with("input", up)
+	await wait(1)
 
 const DIR_KEYS := {
 	"up": KEY_UP, "down": KEY_DOWN, "left": KEY_LEFT, "right": KEY_RIGHT,
@@ -1136,9 +1586,9 @@ func click_tile(gx: int, gy: int, max_frames: int) -> bool:
 	var kind := "SMAP" if lua_state_dict().get("status", -1) == 4 else "MMAP"
 	var sx := lua_num("local t = __VERIFY.tileScreen(%d, %d) return t and t[1] or -1" % [gx, gy])
 	var sy := lua_num("local t = __VERIFY.tileScreen(%d, %d) return t and t[2] or -1" % [gx, gy])
-	print("*[VERIFY]*   tileScreen(%d,%d) kind=%s → (%.1f, %.1f)" % [gx, gy, kind, sx, sy])
+	verify_print("*[VERIFY]*   tileScreen(%d,%d) kind=%s → (%.1f, %.1f)" % [gx, gy, kind, sx, sy])
 	if is_nan(sx) or sx < 0:
-		print("*[VERIFY]*   !! tileScreen 拿不到坐标，放弃点击")
+		verify_print("*[VERIFY]*   !! tileScreen 拿不到坐标，放弃点击")
 		return false
 	await click_at(sx, sy)
 	for i in range(max_frames):
@@ -1176,15 +1626,15 @@ func walk_to(gx: int, gy: int, max_steps: int) -> bool:
 		if before == after:
 			stuck += 1
 			if stuck > 6:
-				print("*[VERIFY]*   走不动了（%s 方向被挡），停在 %s" % [d, after])
+				verify_print("*[VERIFY]*   走不动了（%s 方向被挡），停在 %s" % [d, after])
 				return false
 		else:
 			stuck = 0
 		steps += 1
 		if steps % 25 == 0:
-			print("*[VERIFY]*   ...走 %d 步，%s" % [steps, after])
+			verify_print("*[VERIFY]*   ...走 %d 步，%s" % [steps, after])
 	var pos := lua_str("return __VERIFY.heroXY()")
-	print("*[VERIFY]*   走满 %d 步，%s" % [max_steps, pos])
+	verify_print("*[VERIFY]*   走满 %d 步，%s" % [max_steps, pos])
 	return false
 
 ## 走到目标格的相邻格（对话用）
@@ -1200,7 +1650,7 @@ func walk_adjacent(tx: int, ty: int, max_steps: int) -> bool:
 			return true
 		var d = lua_str("return __VERIFY.stepTowardAdjacent(%d, %d)" % [tx, ty])
 		if d == "nil" or d == "":
-			print("*[VERIFY]*   找不到朝 (%d,%d) 的可走方向" % [tx, ty])
+			verify_print("*[VERIFY]*   找不到朝 (%d,%d) 的可走方向" % [tx, ty])
 			return false
 		await press(DIR_KEYS[d])
 		await wait(3)
@@ -1219,7 +1669,9 @@ func shot(name: String) -> void:
 	if img == null:
 		shots.append({"name": name, "path": "", "ok": false})
 		return
-	var path := "%s/%s.png" % [SHOT_DIR, name]
+	var path := "%s/%s.png" % [("user://verify_shots" if OS.get_name() == "Android" else SHOT_DIR), name]
+	if OS.get_name() == "Android":
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("user://verify_shots"))
 	var err := img.save_png(path)
 	var ok := err == OK
 	shots.append({"name": name, "path": path, "ok": ok})
@@ -1235,7 +1687,7 @@ func shot(name: String) -> void:
 				px += 1
 	var pct := 100.0 * float(px) / float(max(1, total))
 	shots[-1]["ink"] = pct
-	print("*[VERIFY]*   截图 %-22s → %s  非黑像素=%.1f%%" % [name, "OK" if ok else ("ERR%d" % err), pct])
+	verify_print("*[VERIFY]*   截图 %-22s → %s  非黑像素=%.1f%%" % [name, "OK" if ok else ("ERR%d" % err), pct])
 
 ## 最近一次截图的非黑像素百分比（shot() 存进 shots[-1].ink）
 func _last_ink() -> float:
@@ -1244,7 +1696,7 @@ func _last_ink() -> float:
 	return float(shots[-1].get("ink", -1.0))
 
 func section(title: String) -> void:
-	print("\n*[VERIFY]* ---- %s ----" % title)
+	verify_print("\n*[VERIFY]* ---- %s ----" % title)
 
 # ---------------------------------------------------------------------------
 # 帧时间记录器（#1/#4 端到端切换耗时）：每帧记 (时间戳, JY.Status)，
@@ -1266,14 +1718,14 @@ func stop_frame_recording_and_report(tag: String) -> void:
 	set_process(false)
 	var n := frame_times.size()
 	if n < 2:
-		print("*[VERIFY]* 帧时间(%s): 样本不足（%d 帧）" % [tag, n])
+		verify_print("*[VERIFY]* 帧时间(%s): 样本不足（%d 帧）" % [tag, n])
 		return
 	var slow := PackedStringArray()
 	for i in range(1, n):
 		var dt := frame_times[i] - frame_times[i - 1]
 		if dt > 50:
 			slow.append("@%.1fs st=%d dt=%dms" % [frame_times[i] / 1000.0, frame_status[i], dt])
-	print("*[VERIFY]* 帧时间(%s): %d 帧, >50ms: %s" % [
+	verify_print("*[VERIFY]* 帧时间(%s): %d 帧, >50ms: %s" % [
 		tag, n, (" | ".join(slow) if slow.size() > 0 else "无")])
 
 func _process(_delta: float) -> void:
@@ -1284,14 +1736,14 @@ func _process(_delta: float) -> void:
 
 func check(name: String, ok: bool, detail: String) -> void:
 	checks.append({"name": name, "ok": ok, "detail": detail})
-	print("*[VERIFY]*   [%s] %-40s %s" % ["PASS" if ok else "FAIL", name, detail])
+	verify_print("*[VERIFY]*   [%s] %-40s %s" % ["PASS" if ok else "FAIL", name, detail])
 
 func mark_direct(what: String) -> void:
 	checks.append({"name": "⚠DIRECT: " + what, "ok": true, "detail": "非玩家路径"})
-	print("*[VERIFY]*   [DIRECT] ⚠ %s" % what)
+	verify_print("*[VERIFY]*   [DIRECT] ⚠ %s" % what)
 
 func finish() -> void:
-	print("\n*[VERIFY]* ===== 汇总 =====")
+	verify_print("\n*[VERIFY]* ===== 汇总 =====")
 	# **整场零 FATAL**：Lua 侧错误经 boot 的 onError 计数（__VERIFY.fatalCount）。
 	# 曾经「走出家门 → 大地图黑屏 + FATAL」时其余断言全绿，就是缺这一条。
 	var fatal_n := int(lua_num("return (__VERIFY and __VERIFY.fatalCount) or 0"))
@@ -1303,13 +1755,13 @@ func finish() -> void:
 			continue
 		if c.ok: pass_n += 1
 		else: fail_n += 1
-	print("*[VERIFY]* 断言 PASS=%d FAIL=%d  截图=%d" % [pass_n, fail_n, shots.size()])
+	verify_print("*[VERIFY]* 断言 PASS=%d FAIL=%d  截图=%d" % [pass_n, fail_n, shots.size()])
 	for c in checks:
 		if not c.ok:
-			print("*[VERIFY]*   FAIL: %s  (%s)" % [c.name, c.detail])
-	print("*[VERIFY]* SHOTS:")
+			verify_print("*[VERIFY]*   FAIL: %s  (%s)" % [c.name, c.detail])
+	verify_print("*[VERIFY]* SHOTS:")
 	for s in shots:
-		print("*[VERIFY]*   %-24s ok=%s ink=%.1f%%" % [s.name, str(s.ok), float(s.get("ink", 0.0))])
+		verify_print("*[VERIFY]*   %-24s ok=%s ink=%.1f%%" % [s.name, str(s.ok), float(s.get("ink", 0.0))])
 	# 先 Boot.quit 再退出：实测直接 quit 会在销毁 LuaState 时**段错误（exit 139）**。
 	# Boot.quit 会 reset EventBridge / JYMainAdapter，之后在安静上下文里
 	# 主动 free LuaState，再退出 —— 验证 exit 139 的根因修复。
@@ -1436,18 +1888,31 @@ func sample_frames(n: int) -> Dictionary:
 	var proc_sum := 0.0
 	var dc_sum := 0.0
 	var prim_sum := 0.0
+	var frame_times: Array[float] = []
 	var t0 := Time.get_ticks_usec()
+	var previous_us := t0
 	for i in range(n):
 		await get_tree().process_frame
 		frame += 1
+		var now_us := Time.get_ticks_usec()
+		var frame_ms := float(now_us - previous_us) / 1000.0
+		frame_times.append(frame_ms)
+		if frame_ms > 100.0 and (OS.get_name() != "Android" or i < 3 or i % 15 == 0):
+			verify_print("*[VERIFY]* 慢帧 sample[%d/%d] #%d gap=%.2fms state=%s" % [
+				i, n, frame, frame_ms, lua_state_line()])
+		previous_us = now_us
 		proc_sum += Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0
 		dc_sum += Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
 		prim_sum += Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)
+	frame_times.sort()
 	var elapsed_us := Time.get_ticks_usec() - t0
 	var fps := float(n) * 1000000.0 / float(max(1, elapsed_us))
 	return {
 		"fps": fps,
 		"frame_ms": float(elapsed_us) / 1000.0 / float(n),
+		"p50_ms": frame_times[n / 2],
+		"p90_ms": frame_times[mini(n - 1, int(ceil(n * 0.9)) - 1)],
+		"max_ms": frame_times[n - 1],
 		"proc_ms": proc_sum / float(n),
 		"draw_calls": dc_sum / float(n),
 		"primitives": prim_sum / float(n),
@@ -1525,6 +1990,13 @@ local function keysOf(t, keys)
 	return table.concat(out, " ")
 end
 
+function V.tableCounts(t)
+	local out = {}
+	for k, n in pairs(t or {}) do out[#out + 1] = tostring(k) .. "=" .. tostring(n) end
+	table.sort(out)
+	return table.concat(out, " ")
+end
+
 -- ------------------------------------------------------------------ 状态
 function V.stateDict()
 	local d = { status = -1, sub = -1, curD = -1, talk = false, anim = false,
@@ -1592,6 +2064,90 @@ function V.inputDump()
 			out[#out + 1] = "cos=" .. CS.getInstance():dumpCoroutines()
 		end
 	end)
+	return table.concat(out, " ")
+end
+
+-- 仅记录成功消费，定位是哪条路径吃掉了 Android 虚拟 ACCEPT。
+V.inputTraceLog = {}
+function V.inputTrace()
+	return #V.inputTraceLog > 0 and table.concat(V.inputTraceLog, " | ") or "(无成功消费)"
+end
+function V.traceInput(on)
+	if not on then
+		if V._inputTrace then
+			for _, entry in ipairs(V._inputTrace) do entry.obj[entry.name] = entry.orig end
+			V._inputTrace = nil
+		end
+		return true
+	end
+	if V._inputTrace then return true end
+	V.inputTraceLog = {}
+	local function caller()
+		local info = debug and debug.getinfo(3, "Sl")
+		return info and tostring(info.short_src) .. ":" .. tostring(info.currentline) or "?"
+	end
+	local function record(label, value)
+		V.inputTraceLog[#V.inputTraceLog + 1] = label .. "@" .. caller()
+		if #V.inputTraceLog > 80 then table.remove(V.inputTraceLog, 1) end
+	end
+	V._inputTrace = {}
+	local function wrap(obj, name, isAction, always)
+		if not obj or type(obj[name]) ~= "function" then return end
+		local orig = obj[name]
+		V._inputTrace[#V._inputTrace + 1] = { obj = obj, name = name, orig = orig }
+		obj[name] = function(...)
+			local value = orig(...)
+			if always or (value ~= nil and value ~= -1) then
+				local desc = type(value) == "table"
+					and string.format("%s/%s", tostring(value.action), tostring(value.source))
+					or tostring(value)
+				record(name .. "=" .. desc, value)
+			end
+			return value
+		end
+	end
+	local IM = REQ("framework.input_manager")
+	if IM then
+		wrap(IM, "getActionEventKeyOnly", false)
+		wrap(IM, "getActionKeyOnly", true)
+		wrap(IM, "getAction", true)
+	end
+	local EE = REQ("framework.event_executor")
+	if EE then
+		wrap(_G, "EventExecuteSync", true, true)
+	end
+	return true
+end
+
+function V.inputProbe()
+	local out = {}
+	local TA = REQ("framework.talk_async")
+	local talk = TA and TA.getCurrentTalk and TA.getCurrentTalk()
+	out[#out + 1] = string.format("talk=%s page=%s len=%d", tostring(talk ~= nil),
+		tostring(talk and talk.layout and talk.layout.pageIndex), V.talkRaw() and #V.talkRaw() or 0)
+	local IM = REQ("framework.input_manager")
+	if IM then
+		out[#out + 1] = string.format("dis=%s kq=%s aq=%s", tostring(IM.disableInput),
+			tostring(IM.getInstance():getQueueSize()), tostring(IM.getActionQueueSize()))
+	end
+	local jy = JY()
+	if jy and jy.InputDrain then
+		out[#out + 1] = string.format("drain=%s@%s", tostring(jy.InputDrain.key), tostring(jy.InputDrain.startMs))
+	end
+	if GetD then
+		local ok, v = pcall(GetD, 70, 1, 2)
+		if ok then out[#out + 1] = "D70=" .. tostring(v) end
+	end
+	local CS = REQ("framework.coroutine_scheduler")
+	if CS then out[#out + 1] = "cos=" .. CS.getInstance():dumpCoroutines() end
+	local VP = REQ("framework.virtual_pad")
+	if VP and VP.getLayout then
+		local held = {}
+		for _, b in ipairs(VP.getLayout()) do
+			if b.pressed then held[#held + 1] = tostring(b.id) end
+		end
+		out[#out + 1] = "pad=" .. table.concat(held, ",")
+	end
 	return table.concat(out, " ")
 end
 
@@ -2293,6 +2849,15 @@ function V.talkText()
 	if t == nil then return "no current talk" end
 	local s = (t.spec and t.spec.text) or "?"
 	return string.sub(tostring(s), 1, 80)
+end
+
+function V.talkDataProbe()
+	local CC = rawget(_G, "CC")
+	local idx = CC and filelength(CC.TalkIdxFile) or -1
+	local grp = CC and filelength(CC.TalkGrpFile) or -1
+	local ok, text = pcall(ReadTalk, 2520)
+	return string.format("idx=%s grp=%s talk2520=%s len=%s", tostring(idx), tostring(grp),
+		tostring(ok and text ~= nil), tostring(ok and text and #text or -1))
 end
 
 -- ------------------------------------------------------------------ 物品/状态
