@@ -6,7 +6,7 @@ extends Node2D
 #   godot --headless --path . --main-scene res://engine-godot/tools/rle_to_atlas.tscn
 #
 # 输入：data/<name>.idx + data/<name>.grp + data/mmap.col（单一共享调色板）
-# 输出：data/atlas/<name>_<k>.png（4096² 上限，超出拆张）
+# 输出：data/atlas/<name>_<k>.png（2048² 上限，超出拆张，裁掉未用空白）
 #       data/atlas/<name>.lua（manifest：source/bytes/frames[{x,y,w,h,xoff,yoff,sheet}]）
 #
 # 确定性：固定 shelf-pack 顺序（帧 id 序），同输入 → 字节一致产物。
@@ -48,7 +48,7 @@ local function rgbaToPBA(rgba)
 	return pba
 end
 
-local SHEET_MAX = 4096
+local SHEET_MAX = 2048
 
 -- shelf-pack：按帧 id 序逐个放置；行高 = 本行最高帧；放不下换行；换张
 function Conv.convert(name, colName, usage)
@@ -133,8 +133,15 @@ function Conv.convert(name, colName, usage)
 	-- 保存 PNG + manifest（目录由 .gd 侧 make_dir_recursive_absolute 预建）
 	local fileList = {}
 	for si, s in ipairs(sheets) do
+		local right, bottom = 1, 1
+		for _, f in pairs(s.frames) do
+			right = math.max(right, f.x + f.w)
+			bottom = math.max(bottom, f.y + f.h)
+		end
+		-- 固定 2048² 只作为打包上限；实际纹理按内容裁剪，避免为透明空白分配显存。
+		local cropped = s.image:get_region(Rect2i(0, 0, right, bottom))
 		local file = 'data/atlas/' .. name .. '_' .. si .. '.png'
-		local err = s.image:save_png(file)
+		local err = cropped:save_png(file)
 		fileList[#fileList + 1] = { file = file, err = err }
 	end
 	local mf = io.open('data/atlas/' .. name .. '.lua', 'wb')

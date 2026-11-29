@@ -214,6 +214,51 @@ function TestSpriteAtlasPng.testNoEngineNoCrash()
     TestHelper.assertEquals(nil, meta, "无 atlas 时 getMeta 返回 nil")
 end
 
+-- ------------------------------------------------------------ ⑥ Android 图集预算
+
+function TestSpriteAtlasPng.testAtlasSheetsFitAndroidBudget()
+    print("\n=== Test: 图集不超过 2048 且帧矩形未越界 ===")
+    local function readFile(path)
+        for _, p in ipairs({ path, "../game/" .. path }) do
+            local f = io.open(p, "rb")
+            if f then
+                local data = f:read("*a")
+                f:close()
+                return data
+            end
+        end
+        return nil
+    end
+    local function u32(data, offset)
+        local a, b, c, d = data:byte(offset, offset + 3)
+        return a * 16777216 + b * 65536 + c * 256 + d
+    end
+
+    for _, name in ipairs({ "mmap", "smap", "wmap", "hdgrp", "thing", "eft" }) do
+        local manifest = assert((loadstring or load)(readFile("data/atlas/" .. name .. ".lua")))()
+        local sizes = {}
+        for index, sheet in ipairs(manifest.sheets) do
+            local png = readFile(sheet.file)
+            TestHelper.assertNotNil(png, name .. " 的 PNG 应存在")
+            local w, h = u32(png, 17), u32(png, 21)
+            TestHelper.assertTrue(w > 0 and w <= 2048,
+                string.format("%s sheet %d 宽度=%d（应在 1..2048）", name, index, w))
+            TestHelper.assertTrue(h > 0 and h <= 2048,
+                string.format("%s sheet %d 高度=%d（应在 1..2048）", name, index, h))
+            sizes[index] = { w = w, h = h }
+        end
+        local badFrames = 0
+        for _, frame in pairs(manifest.frames) do
+            local size = sizes[frame.sheet]
+            if not size or frame.x < 0 or frame.y < 0
+                or frame.x + frame.w > size.w or frame.y + frame.h > size.h then
+                badFrames = badFrames + 1
+            end
+        end
+        TestHelper.assertEquals(0, badFrames, name .. " 有帧矩形越界或引用不存在的 sheet")
+    end
+end
+
 -- ------------------------------------------------------------ 套件入口
 
 function TestSpriteAtlasPng.runAll()
@@ -230,6 +275,7 @@ function TestSpriteAtlasPng.runAll()
     TestSpriteAtlasPng.testRleFrameStillWorks()
     TestSpriteAtlasPng.testToleratesEngineWithoutDecode()
     TestSpriteAtlasPng.testNoEngineNoCrash()
+    TestSpriteAtlasPng.testAtlasSheetsFitAndroidBudget()
 
     return TestHelper.printSummary()
 end
