@@ -1,13 +1,13 @@
 # Godot 4.7 桌面版游戏内容验证报告
 
-- **仓库 / 分支**：`E:\github\legend-love` / `engine-godot`
+- **仓库 / 分支**：`E:\github\legend-love` / `love2d-event-driven`
 - **Godot**：4.7.2 stable mono（`Godot_v4.7.2-stable_mono_win64_console.exe`）
 - **渲染后端**：`gl_compatibility`（OpenGL 3.3），驱动 NVIDIA 560.94
 - **硬件**：AMD Ryzen 5 5600 / NVIDIA GeForce GTX 1060 6GB / Windows
 - **窗口**：1024×768（`project.godot` 的 viewport 尺寸），vsync 开
-- **验证脚本**：`game/verify_desktop.gd` + `game/verify_desktop.tscn`（保留，供回归）
-- **截图目录**：`game/engine-godot/verify_shots/`（18 张，`.gitignore` 已忽略该目录）
-- **未 commit**
+- **验证脚本**：`game/engine-godot/tests/verify_desktop.gd` + `verify_desktop.tscn`；真机输入/计时用 `verify_android_input.gd` + `.tscn`（正式保留）
+- **截图目录**：`game/engine-godot/verify_shots/`（按模式生成，最近完整验证为 21 张，`.gitignore` 已忽略该目录）
+- **状态**：正式源码、测试与报告纳入本地提交；未推送远端
 
 运行方式：
 
@@ -17,11 +17,13 @@ GODOT=/e/godot/Godot_v4.7.2-stable_mono_win64_console.exe
 
 # 完整验证（窗口模式，会生成截图；约 6–8 分钟）
 $GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn
-# 只测逻辑（跳过截图）
+# 只测逻辑（跳过截图）；headless 的 dummy 渲染器没有 viewport 纹理，
+# 不能用这条命令判定缓存像素或非黑截图门。
 $GODOT --headless --path . --main-scene res://engine-godot/tests/verify_desktop.tscn
 # 辅助模式
 $GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn -- --quick      # 90 帧后退出，用来隔离「退出时段错误」
 $GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn -- --talkdiag   # 只跑到「对 NPC 按空格」，打印全部中间量
+$GODOT --path . --main-scene res://engine-godot/tests/verify_desktop.tscn -- --battle     # 只跑战斗缓存/像素/帧率门
 ```
 
 > 结果全部以 `*[VERIFY]*` 前缀打到控制台，末尾有 `断言 PASS=.. FAIL=..` 汇总行。
@@ -169,8 +171,7 @@ update + 引擎其它              ~1.5 ms
 
 ### 2.5 与 LÖVE 版的对比基准
 
-**本机没有 LÖVE 运行时**（`which love` 为空，`/c` 与 `/e` 下也搜不到 `love.exe`），
-所以**无法做同机 A/B 实测**。仓库内能查到的唯一历史记录是
+**本节早期采样未执行同机 A/B**。当前 LÖVE 运行时位于 `D:\love2d`，但下表的 14–19 fps 数据来自当时的 Godot 单独采样；仓库内能查到的历史记录是
 `openspec/changes/archive/2026-11-22-engine-portability/change-manifest.md:424-433`：
 
 > 实测发现主地图一帧 `drawMain` 发出 **约 2900 次 `sprite.drawHandle`**
@@ -253,9 +254,203 @@ LoadRecord(0)   7829 ms  →  449 ms      （17 倍）
 用户可见：按「重新开始」到属性画面，7.8 秒空白 → 0.45 秒
 ```
 
-全量测试 **4882 PASS / 0 FAIL**。
+全量测试 **4882 PASS / 0 FAIL**（本次性能修复后的新增断言见 §2.11）。
 
 ---
+
+## 2.7 PNG 图集与战斗渲染优化（2026-11-29）
+
+### 图集：4096² → 最大 2048²，并裁掉透明空白
+
+旧版 6 张图集全部是 4096×4096，理论 RGBA8 显存约 1536 MiB。GLES3 常见低端
+Android 设备只保证 2048 的最大纹理尺寸，4096 不能作为兼容性基线；而旧版实际内容
+只占图集的一部分，全尺寸分配也浪费显存和首次解码内存。
+
+- `tools/rle_to_atlas.gd` 的打包上限改为 2048；超限时拆成多张，再按实际占用矩形裁边。
+- 结果 9 张图集：最大边长均不超过 2048，理论 RGBA8 总量约 92.3 MiB。
+- PNG 压缩后总量 6,271,076 → 5,654,673 字节；纹理保持无损，不启用 mipmap。
+- `mmap/smap/wmap/hdgrp/thing/eft` 共 10,046 帧，与旧版逐帧逐像素一致。
+- 新增 `test_sprite_atlas_png` 尺寸回归门：每张 PNG 必须存在、宽高为正且 ≤2048，
+  清单里的帧矩形必须落在所引用图集内。
+
+这是纹理分配预算，不等于 9 张会同时常驻：引擎按 atlas/frame 懒加载图集纹理。
+低端 Android 的真机显存、首次加载耗时和长时间战斗稳定性仍需实机验证。
+
+### 战斗：根因与修复
+
+根因不是「战斗地图特别大」，而是每帧重复做两件昂贵的事：
+
+1. `War_AutoCoroutine` / `War_MovePersonCoroutine` 与状态机的权威帧绘制重复调用
+   `WarDrawMap(0)`；在 Godot 中，协程更新阶段的绘制既无效，又产生错误日志和开销。
+2. 正常一帧约 5100 个绘制条目，即使地面完全不变也逐帧重放。整帧 CPU 捕获能提速，
+   但移动/命中时每帧重新捕获仍会拖慢混合帧。
+
+修复采用混合缓存：
+
+- 删除战斗协程里的冗余 `WarDrawMap`，只由帧回调绘制。
+- 把 `MapRender.drawBattle` 拆成地面与动态覆盖层，保持原来的图层顺序和矩形裁剪语义。
+- 地面按 `battleGroundVersion + 镜头坐标` 缓存；`setBattleTile/clearBattleTile` 只在
+  地面层（layer 0）变化时使地面缓存失效。
+- 移动/攻击/范围变化时实时画覆盖层；普通帧连续两帧状态稳定后才捕获一次整帧。
+- 任何战斗地图变化都会使整帧缓存失效，并保留 `CONFIG.MapCache=0` 直绘回退。
+
+进一步真机归因表明，地面与动态覆盖层必须分开缓存：地面不变时仍逐帧重放约 6000 个
+瓦片，而整帧缓存又会在移动/命中帧重复合成地面。MI MAX 2 上仅分离透明覆盖层后，
+混合帧从 6.5 fps 提升到 19.2 fps，稳定帧 46.6 fps；三组 WMAP 缓存/直绘逐像素对比
+均通过，剩余主要尖峰来自地面缓存捕获（单次约 460 ms，其中逐瓦片 alpha 合成约 336 ms）。
+
+曾尝试用 `Image.blit_rect` 直接拷贝地面菱形，但桌面窗口回归出现 60,762 个像素差异：
+直接拷贝会覆盖透明像素，不能替代 alpha 合成，该方案已撤回。最终方案保持 `blend_rect`
+的像素语义，把整批载荷与源图一次性交给宿主 `_cache_blend`，在 GDScript 内完成剪裁和
+逐条合成，消除每个瓦片的 Lua/C++ 往返；透明战斗覆盖层也使用同一批量合成路径，仍按
+128 条分批消费，且每批只编码/解码当前切片，不再反复处理整份载荷。地面与覆盖层还会
+按帧矩形裁剪后调用 `Image.detect_alpha()`，仅对二值 alpha 区域调用等价的
+`blit_rect_mask`；半透明或染色区域仍回退到原 `blend_rect`，其它地图缓存不变。
+
+最终桌面严格战斗回归（窗口模式，1024×768，Compatibility）：
+
+- `--battle`：29 项断言通过、0 失败、7 张截图；`WMAP缓存diff@开场`、`@地形变化`、
+  `@地形恢复` 均通过缓存/直绘逐像素对比。
+- 混合帧 37.0 fps（26.99 ms），稳定帧 61.9 fps（16.16 ms），满足 ≥25 / ≥45 fps 验证门；
+  战斗截图非黑像素 97.5%，Lua FATAL 计数为 0。
+- 地面缓存合成 62.0 ms；透明覆盖层的分批消费 76.0 ms。性能提升不依赖放宽断言或跳过像素门。
+- `--headless --battle` 出现的 `null image` 与非黑像素 `-1.0%` 是 dummy 渲染器没有
+  viewport 纹理导致的无效测试，不是生产像素差异；严格像素门必须使用窗口模式。
+- Godot/LuaState 关停时的 exit 139 仍是第 3 节问题 #1 所述的第三方扩展缺陷，
+  与渲染断言结果独立。
+
+最终 GPU 缓存回归（2026-11-29）：
+
+- 桌面严格战斗 29/29，三组 WMAP 缓存/直绘逐像素一致；混合帧 51.3 fps，
+  稳定帧 62.0 fps，FATAL=0；聚焦 Lua 回归 90/90。
+- 真机首轮 GPU 缓存仍有 104 个边缘像素相差 1 个色阶。根因是 `SubViewport`
+  默认线性过滤，没有继承主视口的最近邻设置；现显式对齐纹理过滤、像素 snapping
+  和 `use_hdr_2d`，不透明地面使用不透明清除背景。
+- 静态缓存表面此前每帧重绘约 5000 条命令；现改为 `UPDATE_ONCE`，仅在缓存重建时
+  提交一次。GPU 提交失败时同时关闭 `gpuActive` 与 `nativeGpu`，确保真正回退 CPU。
+
+### 2.8 MI MAX 2 Android 全量严格验证（2026-11-29）
+
+设备为小米 MI MAX 2（`oxygen`，Android 7.1.1 / API 25，MIUI 11，Adreno 506，
+arm64-v8a），渲染后端 OpenGL ES 3.2 Compatibility，逻辑视口 1024×768。使用同一
+`verify_desktop.tscn` 导出调试 APK，断言与阈值均未修改。
+
+最终结果：
+
+- **断言 53 PASS / 0 FAIL，18 张截图全部成功，FATAL=0。**
+- 开场对话/动画可见；NPC 由 ACCEPT 原生输入触发，`CurrentD` 从 -1 变为 1，
+  无 DIRECT 回退；MMAP 缓存/直绘逐像素一致。
+- WMAP 开场、地形变化、地形恢复三组缓存/直绘均逐像素一致。
+- 战斗混合帧 **30.1 fps**（≥25），稳定帧 **50.6 fps**（≥45）；战斗截图非黑像素
+  97.6%，满足 >30% 门。
+- 修正前真机混合帧 24.5 fps、稳定帧 37.2 fps，WMAP 有 104 个边缘像素相差 1 个
+  色阶；修正后全部通过。静态缓存不再每帧重绘，混合/稳定采样的引擎图元数从
+  约 10000 降至数百。
+- 验证汇总完成后仍在 GLThread 出现已知退出 SIGSEGV（故障地址与修复前相同），
+  见问题 #1；本轮没有修复或掩盖该第三方扩展关停缺陷。
+- 验证后已恢复原 APK，安装包 MD5 为 `d55bf5cf58bc9d7e8835dcce5bb86d28`；
+  熄屏时间恢复为 10000 ms，USB 常亮关闭，`jygame_verify` wakelock 已释放。
+- 本轮最后一次成功打开的开发者选项 UI 确认“USB安装”为关闭；测试 APK、日志、
+  截图、UI dump 与临时 root helper 已清理，设备保留原 APK 和既有备份。
+
+### 2.9 地面黑影、伤害数字与战斗投影修复（2026-11-30）
+
+#### 地面黑影结论
+
+黑影不是缓存漏绘，也不是额外黑色遮罩，而是地图像素的透明区域透出默认黑色背景：
+
+- `framework/map_render.lua` 每帧先全屏填黑，图号为 0 的地面格不绘制；
+- `framework/sprite_decoder.lua` 生成的菱形之外为透明黑 `(0,0,0,0)`；
+- Godot 宿主与不透明地面缓存也以黑色作为清除/合成底色。
+
+缓存开启与关闭时地面逐像素一致，因此不需要为黑影增加渲染补丁。若后续要改变观感，应属于更换背景色的视觉调整，不是修复漏绘。
+
+#### 伤害数字位置
+
+原实现只保存受击者的地图格锚点，没有保存每个受击者当前贴图的 `xoff/yoff/w`，多个受击者或不同朝向时会共用错误高度。现在伤害 clip 在创建时保存每个受击者自己的贴图元数据，绘制时按该贴图锚点上浮，不再按索引猜位置。
+
+真实战斗窗口探针：`calls=22 layoutErrors=0`，伤害数字全部绘制且贴合各自受击者。
+
+#### 地面漂移与选格错位
+
+根因是地面/选格使用相对相机的 `i1/j1` 投影，而稀疏人物/建筑循环直接使用地图绝对 `xx/yy`。当行动者 `x-y != 0` 时，两条路径的屏幕坐标不同，表现为地面像在移动、人物和可选格错位。
+
+稀疏人物/建筑现改为与地面相同的相机相对投影：
+
+```text
+screenX = XScale * ((xx-cameraX) - (yy-cameraY)) + ScreenW/2
+screenY = YScale * ((xx-cameraX) + (yy-cameraY)) + ScreenH/2
+```
+
+回归测试使用非零镜头差 `(25,12)`，避免 `(20,20)` 这类对称坐标掩盖错误。最终结果：
+
+- 桌面 `--battle`：**33 PASS / 0 FAIL，10 张截图，FATAL=0**。
+- 混合帧 **46.0 fps**（≥25），稳定帧 **62.0 fps**（≥45）。
+- `WMAP缓存diff@我方回合` 缓存/直绘逐像素一致。
+- 移动范围探针：`range=27 actor=27 layoutErrors=0`，人物锚点位于屏幕中心，选格符合同一投影。
+- `07e_battle_move_range.png` 与缓存关闭的 `07f_battle_move_range_direct.png` 经独立 PNG 解码比较：**1024×768，差异像素 0**。
+- 伤害数字探针：`calls=22 layoutErrors=0`。
+- 聚焦 `map_render` 回归 **90/90 PASS**；完整 Lua 回归 **4569/4569 PASS，0 FAIL**。
+- 验证完成后仍出现已知 LuaState 关停 SIGSEGV（exit 139），断言与截图均已完成，见问题 #1。
+
+### 2.10 Android debug 构建（2026-11-30）
+
+新增正式构建脚本 `game/engine-godot/tools/build-android.sh`，默认执行资源导入并导出 Android debug APK，也支持 `--no-import` 复用已有导入缓存。脚本检查 Godot 4.7.x、Android preset、arm64 debug Lua 扩展库和对应导出模板，并扫描导出日志中的脚本/导出失败。
+
+```bash
+bash game/engine-godot/tools/build-android.sh
+# 或复用资源导入缓存
+bash game/engine-godot/tools/build-android.sh --no-import
+```
+
+最终产物（包含伤害数字、战斗投影、动画真实计时与虚拟手柄连发修复）：
+
+- 路径：`build/godot-android/jygame-debug.apk`
+- 大小：**91,433,696 bytes**
+- SHA-256：`f629ed0813b45b079e58576270c28b1e1c05a2ae6d8fb086e9af1d69c5458220`
+- ZIP 完整性：**2115 entries，损坏项 None**
+- 必需库：包含 `lib/arm64-v8a/libluagdextension.android.template_debug.arm64.so`
+- 其它原生库：`libc++_shared.so`、`libgodot_android.so`
+
+`build/` 是忽略的构建产物目录，APK 不作为源码提交。
+
+### 2.11 动画真实计时与虚拟手柄连发（2026-11-30）
+
+#### 动画慢放根因
+
+动画速度确实受设备帧率影响：原 `GAME_SMAP.update` 每次宿主更新最多推进一个动画帧，
+低性能设备帧间隔变长后，150 ms 的动画帧被拉长，设备越慢播放越慢。对话显示较快是因为
+对话按整页显示后等待确认，不是打字机逐字计时，与动画帧推进机制不同。
+
+现在按 `elapsed / frameDuration` 计算帧索引；长帧一次跳过中间视觉帧，跨过末帧时直接结束，
+因此慢设备不会慢放，只会减少中间帧。`frameDuration` 为零或缺失时有安全兜底。
+
+#### 虚拟按键连发根因
+
+虚拟手柄原先只在按下瞬间发一个动作，没有复用 InputManager 的长按重复计时；触屏动作也没有
+`fromTouchPad/repeatEvent` 标记，导致无法区分虚拟确认键与物理残留按键。现在虚拟手柄按下时
+立即发首次事件，按住后按 300 ms 延迟、40 ms 间隔重复；松开或布局变化时清理重复状态。
+桥接动作携带等价 `keyCode` 和来源标记，菜单取消/打开菜单可用，对话结束确认键继续过滤物理键
+及虚拟长按确认键，避免一次触摸结束对话后立即又翻页。
+
+#### 回归与真机结果
+
+新增正式场景 `tests/verify_android_input.gd/.tscn`，直接实例化生产 `host.gd`，通过真实
+Host → EngineAPI → VirtualPad → InputManager 链路发送 `InputEventScreenTouch`，不另写输入模拟实现。
+
+- 动画单元测试：**8/8 PASS**，覆盖正常推进、340 ms 长帧跳帧、跨末帧完成和零帧时长。
+- 虚拟手柄单元测试：**66/66 PASS**；桥接测试 **34/34 PASS**；对话确认防护测试全部 PASS。
+- 完整 Lua 回归：**4593/4593 PASS，0 FAIL**。
+- 桌面 Godot 完整验证：**57 PASS / 0 FAIL，21 张截图，FATAL=0**；战斗混合 51.2 fps、
+  稳定 62.0 fps，移动范围 `range=27 actor=27 errors=0`，伤害数字 `calls=23 layoutErrors=0`。
+- Android 输入场景桌面预跑与 MI MAX 2 真机均 **18 PASS / 0 FAIL**。真机
+  `device=Android`、`viewport=(1024,768)`、`heldMs=1801`、`holdFps=60.5`，
+  长按统计 `held=20|19|true|0`，短按 `tap=1|0`，验证默认手柄开启、重复事件、松开停止、
+  重按延迟重置、墙钟一致和长帧一次完成。
+- 最终正式 APK 已恢复主场景并安装启动到标题菜单。真实 1.2 秒方向键长按后菜单区域截图
+  变化 2097 像素，变化包围盒 `(871,851)` 至 `(1046,995)`，确认正式游戏输入链路可连续消费。
+- 桌面与真机验证完成后仍有已知 LuaState/Time 关停缺陷 exit 139；断言已完整输出，
+  不影响本轮输入、动画与 APK 校验结论。
 
 ## 3. 发现的问题
 
@@ -422,8 +617,7 @@ instruct_1: START talkid=2551 …                               ← 换了一段
 
 ## 4. 与 LÖVE 版的差异观察
 
-**限定**：本机没有 LÖVE 运行时，无法同机 A/B。以下差异来自「本仓代码 + 实测截图」，
-不是与 LÖVE 实机截图的逐像素比对。
+**限定**：当前 LÖVE 运行时位于 `D:\love2d`，但本节观察不是同机截图的逐像素比对。以下差异来自「本仓代码 + 实测截图」。
 
 ### 4.1 视觉/内容：基本没有差异
 
@@ -475,8 +669,8 @@ Godot 侧每次 `draw_texture_rect` 都是一次独立的 Lua→C++ 调用 + 命
 | **云层漂移**（`tickClouds`，每 40ms 移动一次） | 截图里能看到云（`03_mmap.png` 中部两朵白雾），但没有做「隔 N 帧位置变化」的断言 |
 | **音频**（音乐/音效/`settings.ini` 的 music=5 sfx=10 是否真的生效） | 无头/自动化环境听不到声音，只能验证 API 返回值；上一轮已验证 `settings.ini` 能读 |
 | **MOD 加载** | 不在本任务范围（另一个 agent 正在改 `mod_data.lua` / `mod_dir.lua` / `file.lua`） |
-| **与 LÖVE 的同机 A/B 对比** | 本机没有 LÖVE 运行时（见 2.5） |
-| **Android 无头/真机回归** | 不在本任务范围（桌面版验证） |
+| **与 LÖVE 的同机 A/B 对比** | 当前运行时可从 `D:\love2d` 启动，但本轮未重新执行同机 A/B；历史数据见 2.5 |
+| **Android 无头回归** | dummy 渲染器没有 viewport 纹理，不能执行像素门；真机全量结果见 2.8 |
 | **段错误的正式修复** | 硬约束是「不改生产代码」，所以只报告 + 给方向（问题 #1） |
 
 ---
