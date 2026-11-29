@@ -336,6 +336,15 @@ function CoroutineScheduler:update(dt)
             -- 鼠标/触摸注入的动作不受影响。
             im.purgeActionForKeyCode(pressedKey)
             keyPressed = true
+        else
+            -- 虚拟手柄只有动作事件；传统对话协程等待原始按键，需合成等价键码。
+            local event = im:getActionEventKeyOnly()
+            if event and event.fromTouchPad then
+                local IB = require("framework.input_bindings")
+                pressedKey = IB.keyCodeFor(event.action)
+                if not pressedKey and event.action == "ui.menu" then pressedKey = 27 end
+                keyPressed = pressedKey ~= nil
+            end
         end
     end
     

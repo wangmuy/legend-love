@@ -501,7 +501,7 @@ handlers["GAME_MMAP"] = {
 
         if action ~= nil then
             JY.MyTick = 0
-            if action == InputActions.CANCEL then
+            if action == InputActions.CANCEL or action == InputActions.MENU then
                 startMenuCoroutine()
                 if JY.Status == getStateId("GAME_FIRSTMMAP") then
                     return
@@ -856,7 +856,8 @@ handlers["GAME_SMAP"] = {
         -- 真正的按键一起吞掉。
         if staleAcceptThisFrame then
             staleAcceptThisFrame = false
-            if action == InputActions.ACCEPT then
+            if action == InputActions.ACCEPT
+                and (not (ev and ev.fromTouchPad) or ev.repeatEvent) then
                 EngineAPI.debug.log(
                     "GAME_SMAP.update: dropped stale key ui.accept from the frame the event ended")
                 action = nil
@@ -899,7 +900,7 @@ handlers["GAME_SMAP"] = {
         local _eventRunning2 = JY.CurrentD ~= nil and JY.CurrentD >= 0
         if action ~= nil and not _eventRunning2 then
             JY.MyTick = 0
-            if action == InputActions.CANCEL then
+            if action == InputActions.CANCEL or action == InputActions.MENU then
                 startMenuCoroutine()
                 JY.oldSMapX = -1
                 JY.oldSMapY = -1

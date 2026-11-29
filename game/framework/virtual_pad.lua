@@ -19,6 +19,7 @@
 --   锚点 + 边距只用 4 个数字，框架无需知道屏幕尺寸就能校验合法性。
 
 local InputActions = require("framework.input_actions")
+local InputBindings = require("framework.input_bindings")
 
 local VirtualPad = {}
 
@@ -130,6 +131,7 @@ end
 function VirtualPad.setLayout(list)
     buttons = {}
     for _, spec in ipairs(list or {}) do
+        InputBindings.tickRepeat("virtualPad:" .. tostring(spec.id), false, 0)
         buttons[#buttons + 1] = {
             id     = spec.id,
             action = spec.action,
@@ -181,6 +183,7 @@ function VirtualPad.setEnabled(flag)
     if not enabled then
         -- 关闭时清掉所有按下状态，避免重新打开时"残留按住"
         for _, b in ipairs(buttons) do
+            InputBindings.tickRepeat("virtualPad:" .. tostring(b.id), false, 0)
             b.pressed = false
             b.touchId = nil
         end
@@ -206,7 +209,7 @@ end
 -- @param screenW number
 -- @param screenH number
 -- @param now number 当前时间（秒）
--- @param emit function(action, touchId) 产出事件的回调
+-- @param emit function(action, touchId, isRepeat) 产出事件的回调
 -- @return number 本帧产出的事件数
 function VirtualPad.update(touches, screenW, screenH, now, emit)
     if not enabled then return 0 end
@@ -237,7 +240,7 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 if hit and not hit.pressed then
                     hit.pressed = true
                     hit.touchId = t.id
-                    emit(hit.action, t.id)
+                    emit(hit.action, t.id, false)
                     fired = fired + 1
                 elseif hit and hit.pressed and hit.touchId == nil then
                     hit.touchId = t.id
@@ -256,6 +259,12 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
             b.pressed = false
             b.touchId = nil
         end
+        local repeatCount = InputBindings.tickRepeat(
+            "virtualPad:" .. tostring(b.id), b.pressed, now)
+        for _ = 1, repeatCount do
+            emit(b.action, b.touchId, true)
+            fired = fired + 1
+        end
     end
 
     return fired
@@ -264,6 +273,7 @@ end
 --- 清空按下状态（场景切换等）
 function VirtualPad.reset()
     for _, b in ipairs(buttons) do
+        InputBindings.tickRepeat("virtualPad:" .. tostring(b.id), false, 0)
         b.pressed = false
         b.touchId = nil
     end

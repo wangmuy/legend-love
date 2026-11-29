@@ -862,7 +862,7 @@ function JYMainAdapter.pollVirtualPad()
         if okTime and type(t) == "number" then now = t end
     end)
 
-    local fired = VirtualPad.update(touches, sw, sh, now, function(action, touchId)
+    local fired = VirtualPad.update(touches, sw, sh, now, function(action, touchId, isRepeat)
         -- **source 用 "key" 而不是 "touch"**（Android 移植时修正）
         --
         -- 虚拟手柄上的 A/B/方向键在语义上**就是按键** —— 玩家的手指按在
@@ -880,8 +880,10 @@ function JYMainAdapter.pollVirtualPad()
         -- **玩家的显式点击**，与悬停是完全不同的东西，不该套同一条规则。
         --
         -- 保留 `index`，排障时仍能看出这是第几号触摸点。
+        local keyCode = require("framework.input_bindings").keyCodeFor(action)
         InputManager.enqueueAction({
             action = action, source = "key", index = touchId, fromTouchPad = true,
+            keyCode = keyCode, repeatEvent = isRepeat == true,
         })
     end)
 

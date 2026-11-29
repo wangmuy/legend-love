@@ -121,8 +121,55 @@ function TestVirtualPadWiring.testPollActivatesOnTouch()
         TestHelper.assertEquals("key", ev.source,
             "来源应为 key（虚拟手柄 = 按键语义，不是鼠标点击语义）")
         TestHelper.assertEquals(1, ev.index, "index 应为触摸点 id")
+        TestHelper.assertEquals(32, ev.keyCode, "触摸动作必须携带等价键码，自动移动才能正确放行确认键")
         TestHelper.assertEquals(true, ev.fromTouchPad,
             "fromTouchPad 应标记来源，便于排障时区分物理键盘")
+    end)
+end
+
+function TestVirtualPadWiring.testHeldTouchEnqueuesRepeatedActions()
+    withStubbedEngine(function()
+        local VP = setupPad()
+        local ET = _G.EngineAPI
+        local accept
+        for _, b in ipairs(VP.getLayout()) do
+            if b.id == "accept" then accept = b end
+        end
+        local cx, cy = VP.buttonCenter(accept, ET.render.getWidth(), ET.render.getHeight())
+        ET.input._touches = { { id = 7, x = cx, y = cy } }
+        local savedTime = ET.time.getTimeSeconds
+        local now = 10
+        ET.time.getTimeSeconds = function() return now end
+
+        local adapter = require("framework.jymain_adapter")
+        local IM = require("framework.input_manager")
+        adapter.pollVirtualPad()
+        local first = IM.getActionEvent()
+        TestHelper.assertEquals("ui.accept", first.action, "首次触摸必须产生确认动作")
+
+        now = 10.299
+        adapter.pollVirtualPad()
+        TestHelper.assertEquals(nil, IM.getActionEvent(), "重复延迟前不得产生动作")
+        now = 10.3
+        adapter.pollVirtualPad()
+        local repeatEv = IM.getActionEvent()
+        TestHelper.assertNotNil(repeatEv, "长按达到延迟后必须产生重复动作")
+        TestHelper.assertEquals("key", repeatEv.source, "重复动作保持键盘语义")
+        TestHelper.assertEquals("ui.accept", repeatEv.action, "重复动作保持确认语义")
+        TestHelper.assertEquals(32, repeatEv.keyCode, "重复动作保持等价键码")
+        TestHelper.assertEquals(7, repeatEv.index, "重复动作保持触摸 ID")
+        TestHelper.assertEquals(true, repeatEv.fromTouchPad, "重复动作保持触屏标记")
+        TestHelper.assertEquals(false, first.repeatEvent, "首次触摸不是重复事件")
+        TestHelper.assertEquals(true, repeatEv.repeatEvent, "动作队列必须保留重复标记")
+
+        ET.input._touches = {}
+        adapter.pollVirtualPad()
+        ET.input._touches = { { id = 7, x = cx, y = cy } }
+        now = 10.31
+        adapter.pollVirtualPad()
+        TestHelper.assertEquals("ui.accept", IM.getActionEvent().action,
+            "松开后重新按下必须产生新边沿")
+        ET.time.getTimeSeconds = savedTime
     end)
 end
 
@@ -227,6 +274,53 @@ function TestVirtualPadWiring.testMissingSizeWouldBreakWiring()
     end)
 end
 
+function TestVirtualPadWiring.testMenuActionOpensMapMenu()
+    print("\n=== Test: 虚拟菜单键与 ESC 等价 ===")
+    local f = assert(io.open("framework/game_states.lua", "rb"))
+    local src = f:read("*a")
+    f:close()
+    local _, count = src:gsub("action == InputActions.CANCEL or action == InputActions.MENU then", "")
+    TestHelper.assertEquals(2, count, "MMAP/SMAP 都必须接受 ui.menu")
+end
+
+function TestVirtualPadWiring.testVirtualPadWakesKeyCoroutine()
+    print("\n=== Test: 虚拟 A 键唤醒开场等键协程 ===")
+    local Scheduler = require("framework.coroutine_scheduler")
+    local InputManager = require("framework.input_manager")
+    Scheduler.getInstance():reset()
+    InputManager.getInstance():reset()
+    InputManager.getInstance():init()
+    local scheduler = Scheduler.getInstance()
+    scheduler:init({ timeSource = function() return 0 end })
+    local received
+    local id = scheduler:create(function() received = scheduler:waitForKey() end, "pad_key")
+    scheduler:start(id)
+    InputManager.enqueueAction({
+        action = "ui.accept", source = "key", fromTouchPad = true, index = 0,
+    })
+    scheduler:update(0.016)
+    TestHelper.assertEquals(32, received, "A 键应等价于 SPACE 唤醒等键协程")
+    TestHelper.assertEquals(nil, InputManager.getActionEvent(), "桥接消费后不得残留动作副本")
+end
+
+function TestVirtualPadWiring.testGodotDropsDrawOutsideFrame()
+    print("\n=== Test: Godot 帧外绘制不调用 CanvasItem ===")
+    local build = require("engine-godot.impl.render")
+    local shared = { drawLoop = false }
+    local nodeCalls = 0
+    local bridge = {
+        node = function() nodeCalls = nodeCalls + 1; return {} end,
+        width = function() return 1024 end,
+        height = function() return 768 end,
+    }
+    local R = build(bridge, shared)
+    R.fillRect(0, 0, 0, 0, 0)
+    R.rectOutline(0, 0, 10, 10, 0)
+    R.drawBackground(0, 0, 10, 10, 128)
+    R.text(0, 0, "x", 0)
+    TestHelper.assertEquals(0, nodeCalls, "帧外不得取得节点或调用 draw_*")
+end
+
 function TestVirtualPadWiring.runAll()
     print("\n" .. string.rep("=", 60))
     print("虚拟手柄接线端到端测试（REQ-VP-1 / REQ-VP-2）")
@@ -236,11 +330,15 @@ function TestVirtualPadWiring.runAll()
 
     TestVirtualPadWiring.testRenderSizeContractsExist()
     TestVirtualPadWiring.testPollActivatesOnTouch()
+    TestVirtualPadWiring.testHeldTouchEnqueuesRepeatedActions()
     TestVirtualPadWiring.testPollDisabledProducesNothing()
     TestVirtualPadWiring.testPollNoTouchCapability()
     TestVirtualPadWiring.testPollUsesContractSizeNotCC()
     TestVirtualPadWiring.testTouchOutsideProducesNoAction()
     TestVirtualPadWiring.testMissingSizeWouldBreakWiring()
+    TestVirtualPadWiring.testMenuActionOpensMapMenu()
+    TestVirtualPadWiring.testVirtualPadWakesKeyCoroutine()
+    TestVirtualPadWiring.testGodotDropsDrawOutsideFrame()
 
     return TestHelper.printSummary()
 end

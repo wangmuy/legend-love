@@ -533,6 +533,7 @@ function InputManager.enqueueAction(event)
         -- 它的 source 是 "key"（语义上就是按键），这个标记用于排障时区分
         -- 「玩家真按了键盘」与「点了屏幕按钮」。
         fromTouchPad = event.fromTouchPad,
+        repeatEvent = event.repeatEvent,
     }
     actionQueue[actionTail] = clean
     actionTail = nextTail

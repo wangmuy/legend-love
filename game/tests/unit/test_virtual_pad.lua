@@ -12,6 +12,7 @@ local TestVirtualPad = {}
 
 local function fresh()
     package.loaded["framework.virtual_pad"] = nil
+    package.loaded["framework.input_bindings"] = nil
     package.loaded["framework.input_actions"] = nil
     local VP = require("framework.virtual_pad")
     VP.init()
@@ -156,21 +157,61 @@ function TestVirtualPad.testDragDoesNotSwitchButton()
     TestHelper.assertEquals(1, #fired, "拖动不得切换按钮（实测事件数 " .. #fired .. "）")
 end
 
-function TestVirtualPad.testEdgeOnlyFiresOnce()
-    -- 只有「未按下 → 按下」产事件；持续按住不重复产
+function TestVirtualPad.testHeldTouchRepeatsAndReleaseResetsDelay()
     local VP = fresh()
     VP.setEnabled(true)
     VP.setLayout({ { id = "accept", action = "ui.accept", anchor = "bottom-right",
                      ox = -110, oy = -230, r = 64 } })
     local cx, cy = VP.buttonCenter(VP.getLayout()[1], 1024, 768)
     local fired = {}
-    local emit = function(a) fired[#fired + 1] = a end
+    local emit = function(a, id, isRepeat)
+        fired[#fired + 1] = { action = a, id = id, isRepeat = isRepeat }
+    end
+    local touch = { { id = 1, x = cx, y = cy } }
 
-    VP.update({ { id = 1, x = cx, y = cy } }, 1024, 768, 0, emit)
-    VP.update({ { id = 1, x = cx, y = cy } }, 1024, 768, 0.1, emit)
-    VP.update({ { id = 1, x = cx, y = cy } }, 1024, 768, 0.2, emit)
+    VP.update(touch, 1024, 768, 0, emit)
+    VP.update(touch, 1024, 768, 0.299, emit)
+    TestHelper.assertEquals(1, #fired, "重复延迟前只产按下边沿")
+    VP.update(touch, 1024, 768, 0.3, emit)
+    VP.update(touch, 1024, 768, 0.34, emit)
+    TestHelper.assertEquals(3, #fired, "长按应按延迟和间隔重复")
+    TestHelper.assertEquals("ui.accept", fired[3].action, "重复事件保持动作")
+    TestHelper.assertEquals(1, fired[3].id, "重复事件保持触摸 ID")
+    TestHelper.assertEquals(false, fired[1].isRepeat, "首次触摸是按下边沿")
+    TestHelper.assertEquals(true, fired[3].isRepeat, "连发事件必须标记为重复")
 
-    TestHelper.assertEquals(1, #fired, "持续按住只应产 1 个边沿事件")
+    VP.update({}, 1024, 768, 0.35, emit)
+    VP.update(touch, 1024, 768, 0.36, emit)
+    VP.update(touch, 1024, 768, 0.65, emit)
+    TestHelper.assertEquals(4, #fired, "松开后重复计时器必须清零")
+end
+
+function TestVirtualPad.testDisableAndResetClearRepeatState()
+    local VP = fresh()
+    VP.setEnabled(true)
+    VP.setLayout({ { id = "up", action = "ui.up", anchor = "bottom-left",
+                     ox = 100, oy = -100, r = 50 } })
+    local cx, cy = VP.buttonCenter(VP.getLayout()[1], 1024, 768)
+    local touch = { { id = 1, x = cx, y = cy } }
+    local fired = 0
+    local emit = function() fired = fired + 1 end
+
+    VP.update(touch, 1024, 768, 0, emit)
+    VP.setEnabled(false)
+    VP.setEnabled(true)
+    VP.update(touch, 1024, 768, 0.5, emit)
+    TestHelper.assertEquals(2, fired, "关闭再开启不得沿用旧的长按计时器")
+
+    VP.reset()
+    VP.update(touch, 1024, 768, 0.6, emit)
+    VP.update(touch, 1024, 768, 0.8, emit)
+    TestHelper.assertEquals(3, fired, "reset 后不得沿用旧的长按计时器")
+
+    VP.setLayout({ { id = "up", action = "ui.up", anchor = "bottom-left",
+                     ox = 100, oy = -100, r = 50 } })
+    VP.update(touch, 1024, 768, 0.9, emit)
+    VP.update(touch, 1024, 768, 1.1, emit)
+    TestHelper.assertEquals(4, fired, "替换布局后不得沿用旧的长按计时器")
 end
 
 function TestVirtualPad.testReleaseThenPressFiresAgain()
@@ -298,7 +339,8 @@ function TestVirtualPad.runAll()
     TestVirtualPad.testDisabledProducesNothing()
     TestVirtualPad.testTouchOutsideAnyButtonProducesNothing()
     TestVirtualPad.testDragDoesNotSwitchButton()
-    TestVirtualPad.testEdgeOnlyFiresOnce()
+    TestVirtualPad.testHeldTouchRepeatsAndReleaseResetsDelay()
+    TestVirtualPad.testDisableAndResetClearRepeatState()
     TestVirtualPad.testReleaseThenPressFiresAgain()
     TestVirtualPad.testMultiTouchTwoButtons()
 

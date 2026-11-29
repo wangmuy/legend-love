@@ -15,6 +15,7 @@
 --   进场景 → 中断 + 清空路径
 
 local AutoMove = {}
+local InputBindings = require("framework.input_bindings")
 
 -- drain 超时（防止窗口失焦时收不到 keyreleased 而永久卡住）
 AutoMove.DRAIN_TIMEOUT_MS = 2000
@@ -346,8 +347,13 @@ function AutoMove.shouldDrainKey(key)
     if not AutoMove.isDraining() then return false end
     local JY = rawget(_G, "JY")
     local drainKey = JY.InputDrain.key
-    -- 没有记录具体键（如外部强制设置）时吃掉所有方向键
-    if drainKey == nil then return true end
+    -- 无具体键时只吞方向 repeat，确认/取消必须能触发 NPC 与菜单。
+    if drainKey == nil then
+        for _, action in ipairs({ "ui.up", "ui.down", "ui.left", "ui.right" }) do
+            if InputBindings.keyCodeFor(action) == key then return true end
+        end
+        return false
+    end
     return drainKey == key
 end
 

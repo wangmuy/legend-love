@@ -120,6 +120,18 @@ function TestAutoMove.testShouldDrainKeyOnlyAffectsInterruptKey()
     restoreGlobals(saved)
 end
 
+function TestAutoMove.testDrainWithoutKeyAllowsAcceptAndCancel()
+    print("\n=== Test: 无键 drain 不吞确认/取消 ===")
+    local saved = installGlobals({ nowMs = 1000 })
+    local A = freshAutoMove()
+    rawget(_G, "JY").InputDrain = { startMs = 1000 }
+
+    TestHelper.assertTrue(A.shouldDrainKey(1073741906), "上键 repeat 仍被吃掉")
+    TestHelper.assertFalse(A.shouldDrainKey(32), "确认键必须放行以触发 NPC")
+    TestHelper.assertFalse(A.shouldDrainKey(27), "取消键必须放行以打开菜单")
+    restoreGlobals(saved)
+end
+
 function TestAutoMove.testKeyReleasedClearsDrain()
     print("\n=== Test: 松开按键解除 drain ===")
     local saved = installGlobals()
@@ -845,6 +857,7 @@ function TestAutoMove.runAll()
 
     TestAutoMove.testInterruptByKey()
     TestAutoMove.testShouldDrainKeyOnlyAffectsInterruptKey()
+    TestAutoMove.testDrainWithoutKeyAllowsAcceptAndCancel()
     TestAutoMove.testKeyReleasedClearsDrain()
     TestAutoMove.testDrainTimeoutProtection()
 

@@ -307,10 +307,60 @@ function TestDialogAcceptGuard.testOnlyAcceptDropped()
     restoreEnv(saved)
 end
 
+function TestDialogAcceptGuard.testTouchAcceptAfterDialogIsNotDropped()
+    local saved, events = installEnv()
+    local scheduler = require("framework.coroutine_scheduler").getInstance()
+    scheduler:init({ timeSource = function() return 0 end })
+    package.loaded["framework.game_states"] = nil
+    local handler = require("framework.game_states").getHandler("GAME_SMAP")
+    local dlg = installDialogCoroutine(scheduler, 1)
+
+    runFrame(scheduler, handler)
+    pressKey()
+    scheduler:update(0.016)
+    TestHelper.assertTrue(dlg.finished, "物理按键已结束对话")
+
+    local IM = require("framework.input_manager")
+    IM.enqueueAction({
+        action = "ui.accept", source = "key", keyCode = 32,
+        index = 1, fromTouchPad = true,
+    })
+    handler.update(0.016)
+
+    TestHelper.assertEquals(1, events.started,
+        "虚拟 A 键是新的玩家输入，不得套用物理键的陈旧确认过滤")
+    restoreEnv(saved)
+end
+
+function TestDialogAcceptGuard.testHeldTouchRepeatDoesNotRetriggerDialog()
+    local saved, events = installEnv()
+    local scheduler = require("framework.coroutine_scheduler").getInstance()
+    scheduler:init({ timeSource = function() return 0 end })
+    package.loaded["framework.game_states"] = nil
+    local handler = require("framework.game_states").getHandler("GAME_SMAP")
+    local dlg = installDialogCoroutine(scheduler, 1)
+
+    runFrame(scheduler, handler)
+    pressKey()
+    scheduler:update(0.016)
+    TestHelper.assertTrue(dlg.finished, "对话已结束")
+
+    local IM = require("framework.input_manager")
+    IM.enqueueAction({
+        action = "ui.accept", source = "key", keyCode = 32,
+        index = 1, fromTouchPad = true, repeatEvent = true,
+    })
+    handler.update(0.016)
+    TestHelper.assertEquals(0, events.started, "对话结束时仍按住 A 产生的 repeat 必须被吞掉")
+    restoreEnv(saved)
+end
+
 function TestDialogAcceptGuard.runAll()
     TestDialogAcceptGuard.testStaleAcceptDoesNotRetrigger()
     TestDialogAcceptGuard.testFreshPressAfterDialogStillWorks()
     TestDialogAcceptGuard.testOnlyAcceptDropped()
+    TestDialogAcceptGuard.testTouchAcceptAfterDialogIsNotDropped()
+    TestDialogAcceptGuard.testHeldTouchRepeatDoesNotRetriggerDialog()
     return TestHelper.getStats().failed == 0
 end
 

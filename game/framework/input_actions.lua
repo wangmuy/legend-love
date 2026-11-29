@@ -81,7 +81,7 @@ InputActions.EVENT_KEYS = {
     --   ② 调试/日志想还原物理按键
     --
     -- 非键盘来源（mouse/pad/touch/vr）没有键码，字段为 nil。
-    "keyCode",
+    "keyCode", "fromTouchPad", "repeatEvent",
 }
 
 -- ---------------------------------------------------------------------------
