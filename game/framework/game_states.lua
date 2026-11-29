@@ -701,33 +701,25 @@ handlers["GAME_SMAP"] = {
             if type(frameDur) ~= "number" or frameDur <= 0 then
                 frameDur = 1
             end
-            local frameIndex = math.floor(elapsed / frameDur)
-            -- **每次 update 至多推进一帧**（2026-11-28，用户报「开场软体娃娃
-            -- 动画没播放完整」）：纯时间制遇到长帧卡顿（如图集 sheet 首次
-            -- 加载 ~340ms）会一次跳过 2-3 帧，动画缺段。原版是逐帧
-            -- WaitFrame 的阻塞循环，永不跳帧 —— 这里对齐：单帧至多 +1，
-            -- 卡顿把总时长拉长（每帧 150ms，视觉上是动画播得久一点，
-            -- 而不是缺帧）。
-            if anim.lastFrameIndex == nil or frameIndex > anim.lastFrameIndex + 1 then
-                frameIndex = (anim.lastFrameIndex or 0) + 1
-            end
-            anim.lastFrameIndex = frameIndex
+            -- 长帧按真实时间跳帧，避免低性能设备把动画拖成逐帧慢放。
+            local frameIndex = math.max(0, math.floor(elapsed / frameDur))
             local i = anim.startFrame + frameIndex * 2
-            
-            if i > anim.endFrame then
-                -- 动画结束
-                anim.active = false
-                anim.currentFrame = 0  -- 重置为初始状态
+            local finished = i > anim.endFrame
+            if finished then i = anim.endFrame end
+
+            -- 即使跨过末帧，也先落下末帧再结束，避免低帧率停在中间贴图。
+            if anim.id == -1 then
+                JY.MyPic = i / 2
             else
-                -- 设置当前帧贴图
-                if anim.id == -1 then
-                    JY.MyPic = i / 2
-                else
-                    SetD(JY.SubScene, anim.id, 5, i)
-                    SetD(JY.SubScene, anim.id, 6, i)
-                    SetD(JY.SubScene, anim.id, 7, i)
-                end
-                DtoSMap()
+                SetD(JY.SubScene, anim.id, 5, i)
+                SetD(JY.SubScene, anim.id, 6, i)
+                SetD(JY.SubScene, anim.id, 7, i)
+            end
+            DtoSMap()
+
+            if finished then
+                anim.active = false
+                anim.currentFrame = 0
             end
         end
         
