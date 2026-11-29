@@ -119,6 +119,18 @@ cd game && lua tests/test_runner.lua input_manager
 cd game && lua tests/unit/test_input_manager.lua
 ```
 
+### Web 场景编号手动核验
+
+`tests/verify_build_scene_list.lua` 是 Web 引擎的手动核验脚本，不参与
+`test_runner.lua` 自动测试。它依赖提取生成的、被 Git 忽略的 `engine-web/data-web/*.json`：
+
+```bash
+mkdir -p game/engine-web/data-web
+cd game && lua tools/extract_web_data.lua
+cd ..
+lua game/tests/verify_build_scene_list.lua
+```
+
 ### 支持的 Lua 版本
 
 四个版本下全量断言全部通过，CI/本地任选其一：
