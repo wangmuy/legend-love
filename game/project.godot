@@ -10,7 +10,7 @@
 ;
 ; LÖVE 版的 main.lua / conf.lua 与本文件共存，互不干扰：
 ;   LÖVE  读 main.lua + conf.lua
-;   Godot 读 project.godot + main.tscn
+;   Godot  读 project.godot + main.tscn
 
 config_version=5
 
@@ -27,7 +27,7 @@ config/custom_user_dir_name="wangmuy.godot.jygame"
 
 window/size/viewport_width=1024
 window/size/viewport_height=768
-window/stretch/mode="canvas_items"
+window/stretch/mode="viewport"
 window/stretch/aspect="keep"
 window/handheld/orientation=0
 

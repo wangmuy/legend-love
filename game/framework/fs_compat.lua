@@ -708,19 +708,26 @@ end
 -- 里先命中 5.1）。这只影响 mod_audit 的 `lua -e` 证据命令（用途是验证
 -- string.format 行为，各版本一致），不影响被测代码。
 -- @return string|nil
+local function isLuaExecutable(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local name = path:match("([^/\\]+)$") or path
+    name = name:lower():gsub("%.exe$", "")
+    return name == "lua" or name:match("^lua%d*%.?%d*$") ~= nil or name == "luajit"
+end
+
 function Fs.luaInterpreter()
     local a = rawget(_G, "arg")
     if type(a) ~= "table" then return nil end
 
-    -- 1) 常规：arg[-1]
+    -- 1) 常规：arg[-1]；Godot 等宿主也可能提供此槽，不能误当 Lua
     local ok, v = pcall(function() return a[-1] end)
-    if ok and type(v) == "string" and v ~= "" then return v end
+    if ok and isLuaExecutable(v) then return v end
 
     -- 2) 扫负数下标（-2..-5），跳过看起来像选项的项
     for i = -2, -5, -1 do
         local ok2, cand = pcall(function() return a[i] end)
         if ok2 and type(cand) == "string" and cand ~= ""
-            and not cand:match("^%-%-") and not cand:match("^%-%a$") then
+            and not cand:match("^%-%-") and not cand:match("^%-%a$") and isLuaExecutable(cand) then
             return cand
         end
     end
