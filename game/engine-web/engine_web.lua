@@ -176,6 +176,11 @@ function EngineAPI.sprite.createFromEncoded(bytes, formatHint, opts)
     return { w = 0, h = 0, xoff = opts.xoff or 0, yoff = opts.yoff or 0 }
 end
 
+--- 直接从文件路径创建纹理：web 无图形，恒 nil（可选契约，见 engine_api）
+function EngineAPI.sprite.createSheetFromFile(path)
+    return nil
+end
+
 --- 绘制独立图片：web 无图形概念
 function EngineAPI.sprite.drawPictureFile(filename, x, y, opts)
     return false

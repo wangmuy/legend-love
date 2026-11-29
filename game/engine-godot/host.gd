@@ -245,13 +245,16 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 		return false
 	var bytes: PackedByteArray = Marshalls.base64_to_raw(b64)
 	var total: int = bytes.size()
-	var n: int = total / 14
+	# 22B/条（Stage B）：14B 旧格式 + 8B 子区域 u16 sx, sy, sw, sh
+	# （0xFFFF = 无 src，整图绘制）。旧 14B 格式不再存在 —— Lua 侧
+	# （impl/sprite.lua batchAppend）与本函数同步改 22B，无兼容窗口。
+	var n: int = total / 22
 	if n <= 0:
 		return false
 
 	var texCount: int = texArr.size()
 	for i in range(n):
-		var o: int = i * 14
+		var o: int = i * 22
 		var x: int = bytes[o] | (bytes[o + 1] << 8)
 		if x >= 32768: x -= 65536          # i16 补码（负坐标 = 部分出屏，必须保留）
 		var y: int = bytes[o + 2] | (bytes[o + 3] << 8)
@@ -260,15 +263,27 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
 		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
 		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) - 1
+		var sx: int = bytes[o + 14] | (bytes[o + 15] << 8)
+		var sy: int = bytes[o + 16] | (bytes[o + 17] << 8)
+		var sw: int = bytes[o + 18] | (bytes[o + 19] << 8)
+		var sh: int = bytes[o + 20] | (bytes[o + 21] << 8)
 		if slot < 0 or slot >= texCount:
 			continue
 		var tex = texArr[slot]
 		if tex == null:
 			continue
-		draw_texture_rect(tex, Rect2(x, y, w, h), false, col)
+		if sw != 0xFFFF and sh != 0xFFFF:
+			# PNG 图集句柄：从 sheet 纹理里取子区域
+			draw_texture_rect_region(tex, Rect2(x, y, w, h),
+				Rect2(sx, sy, sw, sh), col)
+		else:
+			draw_texture_rect(tex, Rect2(x, y, w, h), false, col)
 	return true
 
 func _process(delta: float) -> void:
+	if _pendingFree:
+		_doFreeNow()
+		return
 	if not _started:
 		return
 	_frame += 1
@@ -333,6 +348,45 @@ func _notification(what: int) -> void:
 
 var _released := false
 
+## **测试性接口**：在安静上下文（Boot.quit 之后、退出之前）主动释放 LuaState。
+##
+## 背景：exit 139 的根因是 LuaState 析构与 Godot 关停顺序冲突（第三方扩展
+## bug）。之前实测 lua.free() 会挂住进程，但那是在 WM_CLOSE_REQUEST 场景下
+## （场景树仍在跑）。这里提供「Boot.quit 之后、事件循环空闲时」的 free 时机
+## 验证是否能干净退出。
+var _pendingFree := false
+
+## 请求释放 LuaState：**立即停帧循环、延迟到下一帧实际清理**。
+##
+## 不能在调用现场立即释放：本方法可能由 Lua 回调（退出菜单的 quit 钩子）
+## 触发，调用返回后 Lua 栈上还有未执行完的代码 —— 现场释放会踩到仍在
+## 运行的 VM。deferred 到下一帧（Lua 栈已 unwind）再清空+释放。
+func releaseLuaNow() -> void:
+	# **先停帧循环**：_process/_draw/_input 在 lua 被清空后若继续跑，
+	# 会在严格全局模式下触发 sol2 panic（_HOST_ARG 写入，实测）。
+	_started = false
+	_releaseLua()
+	_pendingFree = true
+
+func _doFreeNow() -> void:
+	if not _pendingFree or lua == null:
+		return
+	_pendingFree = false
+	# **清空整个全局表 + 强制 GC**：Lua 堆里所有 Godot 代理（Callable/
+		# Texture2D/节点引用）在释放前交还，析构时 GC 无 Godot 对象可碰。
+	lua.do_string("""
+for k in pairs(_G) do rawset(_G, k, nil) end
+package.loaded = {}
+collectgarbage("collect")
+collectgarbage("collect")
+return true
+""")
+	# **LuaState 是 RefCounted**：不能 lua.free()（实测 "Can't free a
+	# RefCounted object" + segfault）。释放引用 → 引用计数归零 → 析构在
+		# 本帧（安静上下文、全局已清空）运行，而不是在 Godot 关停阶段。
+	lua = null
+	print("[host] lua freed")
+
 func _releaseLua() -> void:
 	if _released or lua == null:
 		return
@@ -343,9 +397,13 @@ func _releaseLua() -> void:
 	# parse error、压根没加载（于是「退出码变成 0」是假象：什么都没跑）。
 	# LuaState.do_string 本身不抛异常（错误包在返回的 LuaError 里），
 	# 所以直接调用即可。
-	lua.do_string("GODOT = nil __DISPATCH = nil _HOST_ARG = false")
-	# ② 让 GDScript 侧丢掉对 Lua 表的引用
-	lua.globals["GODOT"] = null
+	# **必须 rawset**：严格全局模式（jymain_adapter 的 _G 元表）对「未声明
+	# 全局写」抛错 → sol2 panic（exit 127，实测 2026-11-28）。GODOT/__DISPATCH
+	# 虽在 boot 时 rawset 过，但新 chunk 的写入仍被元表拦下。
+	lua.do_string("rawset(_G, 'GODOT', nil) rawset(_G, '__DISPATCH', nil) rawset(_G, '_HOST_ARG', false)")
+	# ② GDScript 侧的 Lua 表引用：**不能**用 lua.globals["GODOT"] = null 清 ——
+	# 那走严格元表的 __newindex → sol2 panic（exit 127，实测）。Lua 侧的
+	# rawset 已经清掉了。
 	print("[host] lua released")
 
 # ---- 供 Lua 读的"拉"式输入状态（engine-godot 的 input.mousePosition 用）----

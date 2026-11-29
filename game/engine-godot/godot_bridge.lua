@@ -146,10 +146,19 @@ function B.ticksMsec()
     return nil
 end
 
--- 前向声明：loadU16Table 与 fromPBA 都要用 base64 解码表，
--- 但它们的定义在更下面。Lua 5.1 的 local function 必须先声明后使用，
--- 所以这里先声明，实际赋值在文件后半段。
+-- 前向声明：loadU16Table 与 fromPBA 都要用 base64 编解码表，
+-- 但它们的定义在更下面。Lua 的 `local` 作用域**从声明点开始**，
+-- 所以这里必须先声明，实际赋值在文件后半段。
+--
+-- **这张表少一个声明就是运行时炸**（真实踩过）：`B64_ENC` 原本只声明在
+-- 定义 `b64Decoder` 的那一段（文件后半），而 `B.b64encode` 定义在前 ——
+-- 于是函数体里的 `B64_ENC` 被编译成**全局读**，一进大地图（唯一会走批量
+-- 绘制的场景）就 `attempt read to undeclared variable B64_ENC`，整屏变黑。
+--
+-- 教训：本文件里「定义早于声明」的函数，其用到的所有模块级 local
+-- 都必须提到这里一起声明。
 local b64Decoder
+local B64_ENC
 
 --- 从文件直接读出「16 位有符号小端」整数表（**大文件专用快路径**）
 --
@@ -278,10 +287,21 @@ function B.batchFlush(payload, texArr)
     if type(payload) ~= "string" or #payload == 0 then return false end
     local b64 = B.b64encode(payload)
     if b64 == "" then return false end
-    local ok, r = pcall(function() return flush:call(b64, texArr) end)
+    -- **只能直接调用 `flush(b64, texArr)`，绝不能写 `flush:call(...)`**（实测，2026-11-28）
+    --
+    -- 对 Callable 这类 sol2 userdata 用方法形式 `:call(...)` 会在扩展原生层
+    -- **段错误（signal 11）**——连 0 参调用都崩（`flush:call()` 也炸），而且
+    -- pcall 兜不住：那是 native crash，不是 Lua error。二分结论（headless 探针）：
+    --
+    --     node:_batch_flush_probe('aGVsbG8=', Array())   → true|true   ✓ 用户方法
+    --     local f = flush  f('aGVsbG8=', Array())        → true|true   ✓ 直接调用
+    --     flush:call()                                   → signal 11   ✗ 0 参也崩
+    --
+    -- 与 host.gd 文件头记录的「LuaFunction.call 不是『调这个函数』」是同一族
+    -- sol2 缺陷。原来这里先试 `:call` 再兜底直接调用 —— 第一顺位就把进程炸了，
+    -- 兜底永远跑不到；B64_ENC 的作用域 bug 修掉后第一次真正走到这里才暴露。
+    local ok, r = pcall(flush, b64, texArr)
     if ok then return r == true end
-    local ok2, r2 = pcall(flush, b64, texArr)
-    if ok2 then return r2 == true end
     return false
 end
 
@@ -351,10 +371,35 @@ end
 -- ---------------------------------------------------------------------------
 
 --- Lua string → PackedByteArray
+--
+-- **大块数据走 base64 快路径**（2026-11-28，云层/瓦片纹理创建排障）：
+-- 原实现逐字节 `b:set(i-1, s:byte(i))`，每个字节一次 sol2 往返
+-- （实测 ~1.6 µs/字节，见 fromPBA 处的同族实测数据）——
+--   云层一张 ~6KB 的 RGBA 帧 = 10ms、瓦片 4-8KB = 6-13ms，
+--   60 朵云 + 227 个瓦片帧在进大地图时一次爆发 ≈ 4-5s（用户报的
+--   「小场景→大地图慢」在 MMAP.enter 里的隐藏成本）。
+--
+-- 快路径：Lua 侧 b64encode（纯 Lua，无跨 VM 二进制转换 —— **不能**把
+-- 含 0x00 的原始串直接传给 Marshalls，Godot String 按 NUL 截断，与
+-- batchFlush 选 base64 是同一理由）→ `Marshalls.base64_to_raw`（C++）。
+-- 实测 40KB：逐字节 64ms → 快路径 ~2ms。
+--
+-- b64 解码失败/长度不符 → 落回逐字节（正确性优先，绝不静默丢字节）。
 -- @param s string
 -- @return PackedByteArray
 function B.toPBA(s)
     local n = #s
+    local M = B.global("Marshalls")
+    if M ~= nil and n >= 2048 then
+        local b64 = B.b64encode(s)
+        if b64 ~= "" then
+            local ok, b = pcall(function() return M:base64_to_raw(b64) end)
+            if ok and b ~= nil and b:size() == n then
+                return b
+            end
+        end
+    end
+    -- 小数据 / 兜底：逐字节
     local b = PackedByteArray()
     b:resize(n)
     for i = 1, n do
@@ -372,7 +417,6 @@ end
 --- base64 字符 → 值（0-63）；'=' 记 -1（填充）
 -- 惰性构建：只有真用到 base64 快路径时才建表（离线单测不建）。
 local B64_DEC
-local B64_ENC
 b64Decoder = function()
     if B64_DEC then return B64_DEC end
     local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -716,6 +760,28 @@ function B.font(fontName, size)
             local fresh = FontFile:new()
             local err = fresh:load_dynamic_font(fp)
             if err == 0 then ff = fresh end
+        end
+
+        if ff == nil then
+            -- **系统字体回退**（用户实测：菜单/对话文字超出边框）：
+            -- CONFIG.FontName="simsun.ttf" 指向的文件不在包里（data/ 无 ttf），
+            -- 退到 ThemeDB.fallback_font（比例字体）→ CJK 字宽与设计不符，
+            -- 文字渲染宽度超过按原版公式算出的菜单盒宽 → 文字出框。
+            -- 原版用的就是宋体：Windows 系统自带 simsun.ttc，字形/度量与
+            -- 原版一致。逐个候选尝试，全部失败才退 fallback（契约降级）。
+            local sysCandidates = {
+                "C:/Windows/Fonts/simsun.ttc",
+                "C:/Windows/Fonts/simsun.ttf",
+                "C:/Windows/Fonts/msyh.ttc",
+            }
+            for _, sysPath in ipairs(sysCandidates) do
+                local fresh2 = FontFile:new()
+                local err2 = fresh2:load_dynamic_font(sysPath)
+                if err2 == 0 then
+                    ff = fresh2
+                    break
+                end
+            end
         end
 
         if ff == nil then

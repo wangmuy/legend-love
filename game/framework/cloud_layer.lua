@@ -123,33 +123,52 @@ local function bakeRGBA(frame, mixR, mixG, mixB, mixAlpha)
     local w, h = frame.w, frame.h
     if w <= 0 or h <= 0 then return nil end
 
-    -- 预填全透明（未绘制像素 alpha=0）
+    -- **按行聚合 + 区间拼接**（2026-11-28，「小场景→大地图 5.6s」排障）：
+    -- 原实现先建 w*h 全透明网格、逐像素 string.char 写格子、再逐格拼回 ——
+    -- O(w*h) 次 Lua 表插入（一朵 ~300×100 的云 ≈ 3 万次 ≈ 60ms，
+    -- 60 朵云在 MMAP.enter 里合计 4s+，帧时间记录器实测 tex@st4=4782ms）。
+    --
+    -- 云像素是**行主序、行内 x 严格递增**（decodeFrame 的双层循环保证），
+    -- 所以按行顺序扫描：每行 = 透明区间（string.rep，C 实现）+ 像素字节，
+    -- 复杂度降到 O(不透明像素数 + 行数)。
+    --
+    -- 字节输出与原实现**逐字节一致**：混合公式不变、 painted alpha 恒 255、
+    -- 空隙全透明（zero4）、行尾不足 w 补齐 —— tests/unit/test_cloud.lua
+    -- 守护。
     local zero4 = string.char(0, 0, 0, 0)
     local rows = {}
-    for _ = 1, h do rows[#rows + 1] = string.rep(zero4, w) end
-    local grid = {}
-    for y = 0, h - 1 do grid[y] = {} end
-
-    for _, p in ipairs(frame.pixels) do
-        local x, y, r, g, b = p[1], p[2], p[3], p[4], p[5]
-        local nr = (mixAlpha * mixR + (100 - mixAlpha) * r) / 100
-        local ng = (mixAlpha * mixG + (100 - mixAlpha) * g) / 100
-        local nb = (mixAlpha * mixB + (100 - mixAlpha) * b) / 100
-        local row = grid[y]
-        if row then
-            row[x] = string.char(
-                math.floor(nr + 0.5),
-                math.floor(ng + 0.5),
-                math.floor(nb + 0.5),
-                255)
-        end
-    end
-
+    local pixels = frame.pixels
+    local np = #pixels
+    local rowIndex = 1
     for y = 0, h - 1 do
-        local row = grid[y]
         local parts = {}
-        for x = 0, w - 1 do
-            parts[#parts + 1] = row[x] or zero4
+        local prev = 0     -- 本行已写到的 x（不含）
+        while rowIndex <= np do
+            local p = pixels[rowIndex]
+            local py = p[2]
+            if py < y then
+                rowIndex = rowIndex + 1   -- 防御：越级行（正常不会发生）
+            elseif py > y then
+                break                     -- 本行没有（更多）像素
+            else
+                local x = p[1]
+                if x > prev then
+                    parts[#parts + 1] = string.rep(zero4, x - prev)
+                end
+                local nr = (mixAlpha * mixR + (100 - mixAlpha) * p[3]) / 100
+                local ng = (mixAlpha * mixG + (100 - mixAlpha) * p[4]) / 100
+                local nb = (mixAlpha * mixB + (100 - mixAlpha) * p[5]) / 100
+                parts[#parts + 1] = string.char(
+                    math.floor(nr + 0.5),
+                    math.floor(ng + 0.5),
+                    math.floor(nb + 0.5),
+                    255)
+                prev = x + 1
+                rowIndex = rowIndex + 1
+            end
+        end
+        if prev < w then
+            parts[#parts + 1] = string.rep(zero4, w - prev)
         end
         rows[y + 1] = table.concat(parts)
     end

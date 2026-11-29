@@ -192,6 +192,19 @@ local function build(bridge, sh)
 
     local M = {}
 
+    -- **前向声明**：MapCache 定义在文件后段（build 内 ~408 行），但前面的
+    -- loadMain/loadScene/unload/reset 调用点就要 `MapCache:reset()`。
+    -- 不先声明的话这里编译成全局读，严格全局模式（jymain_adapter 给 _G
+    -- 装的元表）抛 "attempt read read to undeclared variable MapCache"
+    -- （2026-11-28 实测：--inputdiag 冻结在 init 协程，boot 即死）。
+    -- 定义处必须写 `MapCache = {...}` 而不是 `local MapCache = {...}`。
+    local MapCache
+
+    -- **云抑制开关**（capture 专用）：true 时 M.drawClouds 直通返回，
+    -- 让 MR.drawMain 的云绘制不进瓦片缓存的 CPU 合成（半透明像素在
+    -- blend_rect 与 GPU 正规合成下结果不同 —— 见 drawMain 内的注释）。
+    local cloudsSuppressed = false
+
     --- 把尺寸记进 shared（新增字段已登记在 IMPL_CONTRACT.md 的 shared 表）
     --
     -- 为什么引擎侧要用共享表记一份：getSceneSize / getBattleSize 本身可以
@@ -220,6 +233,7 @@ local function build(bridge, sh)
     -- 这里原样透传，不做任何「按坐标裁剪」的聪明事。
     function M.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile,
                         width, height, x, y)
+        MapCache:reset()
         local D = data()
         D.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile,
                    width, height, x, y)
@@ -228,6 +242,7 @@ local function build(bridge, sh)
 
     --- 载入场景 S* / D*
     function M.loadScene(sFile, tmpFile, num, width, height, dFile, dNum1, dNum2)
+        MapCache:reset()
         local D = data()
         D.loadScene(sFile, tmpFile, num, width, height, dFile, dNum1, dNum2)
         recordSize("scene", D.getSceneSize and D.getSceneSize())
@@ -240,6 +255,7 @@ local function build(bridge, sh)
 
     --- 载入战斗地图
     function M.loadBattle(idxFile, grpFile, mapId, num, width, height)
+        MapCache:reset()
         local D = data()
         D.loadBattle(idxFile, grpFile, mapId, num, width, height)
         recordSize("battle", D.getBattleSize and D.getBattleSize())
@@ -247,6 +263,7 @@ local function build(bridge, sh)
 
     --- 卸载主地图（释放 5 层数组）
     function M.unload()
+        MapCache:reset()
         data().unload()
     end
 
@@ -267,6 +284,9 @@ local function build(bridge, sh)
 
     --- 写场景瓦片（layer 0..5）
     function M.setSceneTile(sceneId, x, y, layer, value)
+        -- 事件动画（instruct_27 的 SetD）会改场景瓦片 → 缓存脏标记
+        -- （REQ-MC-004；下一帧 drawScene 全量重合成）
+        MapCache.dirty = true
         return data().setSceneTile(sceneId, x, y, layer, value)
     end
 
@@ -277,6 +297,12 @@ local function build(bridge, sh)
 
     --- 写场景事件字段（改完要 saveScene 才落盘）
     function M.setSceneEventData(sceneId, eventId, field, value)
+        -- **事件数据写入 → 缓存脏标记**（用户实测：客栈外景左侧横条带）：
+        -- DtoSMap 每 4 帧对动态事件调 SetD(i,7,p3)（事件精灵图号随动画帧变），
+        -- 事件精灵在 drawScene 的事件层按 D 数据绘制 —— 数据变了缓存不失效，
+        -- 旧图号的精灵就烘焙在缓存里继续显示（与每帧直绘错位成条带）。
+        -- field 7 = 精灵图号；其余字段的写入频率低，一并标脏成本可忽略。
+        MapCache.dirty = true
         return data().setSceneEventData(sceneId, eventId, field, value)
     end
 
@@ -343,6 +369,7 @@ local function build(bridge, sh)
 
     --- 绘制云层（天空层，在地面/建筑之上；只在 _draw 调用栈内有效）
     function M.drawClouds(mx, my)
+        if cloudsSuppressed then return 0 end   -- capture 期间云不进缓存
         local CL = cloudLayer()
         if CL == nil then return 0 end
         local ok, n = pcall(CL.draw, mx, my)
@@ -374,11 +401,303 @@ local function build(bridge, sh)
     -- 画的。若这里改用 Bridge 自绘，framework 的裁剪循环与建筑排序就白算了。
     -- 所以 Bridge 参数在本模块里保留但未使用（组装点要求签名一致）。
 
+    -- -----------------------------------------------------------------------
+    -- 视口瓦片缓存（godot-map-cache-and-png-atlas Stage A）
+    -- -----------------------------------------------------------------------
+    --
+    -- 主地图/SMAP 的静态地形一次合成到**屏幕尺寸的 CPU Image**，命中帧只画
+    -- 1 个 quad。路线有两条：
+    --
+    --   全量合成（进图 / 每步镜头移动 / 脏标记）：
+    --     setClip(全屏) → shared.batchCapture = self → MR.drawMain(...) →
+    --     endBatch 把绘制清单交给 consume() → Image.blend_rect 逐条合成 →
+    --     texture:update()。**绘制清单与直接路线逐条相同** —— 这是缓存与
+    --     逐条渲染逐像素一致的根基（开关一关就是原路线，diff 门可证）。
+    --
+    --   主角区域合成（仅主角贴图帧变化，镜头没动）：
+    --     clip 圈定主角屏幕区域（主角固定在屏幕 (W/2, H/2)），南向多扩
+    --     ~370px —— 精灵只向上延伸，南侧建筑会向下探入主角区域，不扩会
+    --     被区域重合成抹掉（实测踩过）。
+    --
+    -- 关键取舍：主角**合成进缓存**而不是每帧另画 —— 原版 BuildingSort 把
+    -- 主角与建筑一起深度排序（主角要被南侧建筑遮挡），另画会破坏遮挡；
+    -- 合成进缓存 + 区域重合成则与逐条渲染逐像素一致。
+    --
+    -- 回退保险：CONFIG.MapCache = 0 或 EngineAPI.map._mapCacheEnabled = false
+    -- 即回到现行逐条路线（缓存只是 drawMain 合约的一种实现方式）。
+    -- 注意：赋值给 build 顶部的前向声明，不能写 local（会断开作用域链接）。
+    MapCache = {
+        lastX = nil, lastY = nil, lastPic = nil,
+        lastScene = nil, lastOffX = nil, lastOffY = nil,
+        dirty = false, image = nil, texture = nil, w = 0, h = 0,
+    }
+
+    --- 缓存是否启用（CONFIG.MapCache = 0 可关；默认开）
+    local function cacheEnabled()
+        local cfg = rawget(_G, "CONFIG")
+        return cfg == nil or cfg.MapCache ~= 0
+    end
+
+    --- 重置缓存（进图 / 卸载 / 场景切换 / 数据重载时）
+    function MapCache:reset()
+        self.image = nil
+        self.texture = nil
+        self.lastX, self.lastY, self.lastPic = nil, nil, nil
+        self.lastScene, self.lastOffX, self.lastOffY = nil, nil, nil
+        self.dirty = false
+    end
+
+    --- 确保缓存表面（屏幕尺寸变化时重建）
+    function MapCache:ensureSurface()
+        local w, h = bridge.width(), bridge.height()
+        if self.image == nil or self.w ~= w or self.h ~= h then
+            self.w, self.h = w, h
+            self.image = Image:create(w, h, false, Image.FORMAT_RGBA8)
+            self.image:fill(Color(0, 0, 0, 1))
+            self.texture = ImageTexture:create_from_image(self.image)
+        end
+        return self.image ~= nil and self.texture ~= nil
+    end
+
+    --- 消费一批绘制清单（sprite.endBatch 捕获模式回调）
+    --
+    -- payload：22 字节/条（i16 x, i16 y, u16 w, u16 h, u8 r,g,b,a, u16 slot,
+    -- u16 sx, sy, sw, sh），与 host.gd 的 _batch_flush 解码同构。逐条
+    -- blend_rect —— 顺序即绘制顺序，二值 alpha（RLE 帧：实心 255 / 透明 0）
+    -- 下 CPU 与 GPU 合成逐像素一致。
+    --
+    -- **必须按 capture 的 clip 剪裁**（2026-11-28，MMAP 缓存diff 877px）：
+    -- GPU 直绘时 clip 会裁掉区域外的像素，而本回调拿到的是**完整载荷** ——
+    -- 主角区域的部分重建（picChanged）里，扫描范围内的**全部建筑**都在载荷
+    -- 里，不剪裁就会把区域外的建筑像素也 blend 进缓存。那些像素与上次全量
+    -- 捕获「看起来相同」，但**瓦片接缝处的归属**随窗口起点变化 —— 实测表现为
+    -- 缓存画面沿等距对角线整体错半格（B(x,y)=A(x+2,y-1)），877 个接缝像素。
+    function MapCache:consume(payload, texList)
+        local img = self.image
+        if img == nil then return end
+        local byte = string.byte
+        -- **排障 dump**（#3 条带取证）：载荷摘要存 shared，harness 可读
+        if shared.consumeDumpHook then
+            local n = math.floor(#payload / 22)
+            local minx, maxx, miny, maxy = 999999, -999999, 999999, -999999
+            local near = {}
+            for i = 0, n - 1 do
+                local o = i * 22
+                local x = byte(payload, o + 1) + byte(payload, o + 2) * 256
+                if x >= 32768 then x = x - 65536 end
+                local y = byte(payload, o + 3) + byte(payload, o + 4) * 256
+                if y >= 32768 then y = y - 65536 end
+                local w = byte(payload, o + 5) + byte(payload, o + 6) * 256
+                local h = byte(payload, o + 7) + byte(payload, o + 8) * 256
+                -- **局部声明**（此前引用了主循环里才声明的 r/g/b/al → 全局 nil
+                -- → string.format 抛错 → consume 整体被 endBatch 的 pcall 吞掉
+                -- → 缓存从不合成，"consume failed" ×1，画面退化为黑底+旧内容）
+                local r = byte(payload, o + 9)
+                local g = byte(payload, o + 10)
+                local b = byte(payload, o + 11)
+                local al = byte(payload, o + 12)
+                local slot = byte(payload, o + 13) + byte(payload, o + 14) * 256
+                if x < minx then minx = x end
+                if x > maxx then maxx = x end
+                if y < miny then miny = y end
+                if y > maxy then maxy = y end
+                -- 条带区采样：覆盖设计坐标 (30,300) 与树区 (210,150) 的条目（含 src）
+                -- **sx/sy/sw/sh 必须在此自解码**：主循环的同名 local 声明在
+                -- 本块之后，这里的裸引用是全局 nil → format 抛错 → consume
+                -- 被整体吞掉（实测 "consume failed"，缓存退化为黑底）
+                local dsx = byte(payload, o + 15) + byte(payload, o + 16) * 256
+                local dsy = byte(payload, o + 17) + byte(payload, o + 18) * 256
+                local dsw = byte(payload, o + 19) + byte(payload, o + 20) * 256
+                local dsh = byte(payload, o + 21) + byte(payload, o + 22) * 256
+                if x <= 30 and x + w > 30 and y <= 300 and y + h > 300 then
+                    near[#near + 1] = string.format("cover30_300: dst=(%d,%d %dx%d) src=(%d,%d %dx%d) c=%d,%d,%d,%d s=%d",
+                        x, y, w, h, dsx, dsy, dsw, dsh, r, g, b, al, slot)
+                end
+                if x <= 210 and x + w > 210 and y <= 150 and y + h > 150 then
+                    near[#near + 1] = string.format("cover210_150: dst=(%d,%d %dx%d) src=(%d,%d %dx%d) s=%d",
+                        x, y, w, h, dsx, dsy, dsw, dsh, slot)
+                end
+            end
+            pcall(shared.consumeDumpHook, string.format(
+                "n=%d x=[%d..%d] y=[%d..%d] clip=[%d,%d-%d,%d] near60_320=%s",
+                n, minx, maxx, miny, maxy,
+                self.clipX1 or -1, self.clipY1 or -1,
+                self.clipX2 or -1, self.clipY2 or -1,
+                table.concat(near, " ")))
+        end
+        local cx1, cy1, cx2, cy2 = self.clipX1 or 0, self.clipY1 or 0,
+            self.clipX2 or 0, self.clipY2 or 0
+        -- 22B/条：14B 旧格式 + 8B 子区域 u16 sx, sy, sw, sh（0xFFFF = 无 src）。
+        -- 图集句柄的 tex 是**整张 sheet 纹理**，CPU 合成必须用 src 子区域，
+        -- 否则会把整张 4096² 图集糊进缓存（frameImageOf 返回的是 sheet Image）。
+        local n = math.floor(#payload / 22)
+        for i = 0, n - 1 do
+            local o = i * 22
+            local x = byte(payload, o + 1) + byte(payload, o + 2) * 256
+            if x >= 32768 then x = x - 65536 end
+            local y = byte(payload, o + 3) + byte(payload, o + 4) * 256
+            if y >= 32768 then y = y - 65536 end
+            local w = byte(payload, o + 5) + byte(payload, o + 6) * 256
+            local h = byte(payload, o + 7) + byte(payload, o + 8) * 256
+            local slot = byte(payload, o + 13) + byte(payload, o + 14) * 256
+            local sx = byte(payload, o + 15) + byte(payload, o + 16) * 256
+            local sy = byte(payload, o + 17) + byte(payload, o + 18) * 256
+            local sw = byte(payload, o + 19) + byte(payload, o + 20) * 256
+            local sh = byte(payload, o + 21) + byte(payload, o + 22) * 256
+            if sw == 0xFFFF or sh == 0xFFFF then
+                sx, sy, sw, sh = 0, 0, w, h
+            end
+            local tex = texList[slot]
+            if tex ~= nil and sw > 0 and sh > 0 then
+                -- **与 clip 求交**：完全在区域外的条目直接跳过；相交的把
+                -- 目标矩形与源矩形同时收进交集（等比裁剪，像素一一对应）
+                local dx1 = x
+                local dy1 = y
+                if dx1 < cx1 then dx1 = cx1 end
+                if dy1 < cy1 then dy1 = cy1 end
+                local dx2 = x + w
+                if dx2 > cx2 then dx2 = cx2 end
+                local dy2 = y + h
+                if dy2 > cy2 then dy2 = cy2 end
+                if dx2 > dx1 and dy2 > dy1 then
+                    local frameImg = shared.frameImageOf(tex)
+                    if frameImg then
+                        local offx = dx1 - x
+                        local offy = dy1 - y
+                        img:blend_rect(frameImg,
+                            Rect2i(sx + offx, sy + offy, dx2 - dx1, dy2 - dy1),
+                            Vector2i(dx1, dy1))
+                    end
+                end
+            end
+        end
+    end
+
+    --- 按给定 clip 捕获一帧绘制清单到缓存
+    -- clip = { x1, y1, x2, y2 }（setClip 契约的两角形式）
+    -- drawFn = 绘制闭包（内部调 MR.drawMain / MR.drawScene）
+    function MapCache:capture(clip, drawFn)
+        local EA = rawget(_G, "EngineAPI")
+        if not EA or not EA.render then return false end
+        if not self:ensureSurface() then return false end
+        -- 记下本次捕获的 clip（consume 按它剪裁 —— 见 consume 的注释）
+        self.clipX1 = clip[1]
+        self.clipY1 = clip[2]
+        self.clipX2 = clip[3]
+        self.clipY2 = clip[4]
+        -- **先把 clip 区域填成不透明黑**（用户实测：河洛客栈左半屏横条带）：
+        -- 瓦片精灵是 36×18 的**菱形**（四角透明），capture 只 blend 瓦片本体，
+        -- 直绘路线在瓦片之前有 `fillRect(0,0,0,0)` 打黑底（map_render.lua），
+        -- 缓存路线若不补这一步，**上一个场景的旧内容会从菱形缝隙里透出来**
+        -- —— 场景切换后首次捕获（sceneId 变化触发全量）就是旧图+新图混贴，
+        -- 表现为旧地形行以横带状重复。部分重建（主角区域）同理：只清本次
+        -- clip 区域，区域外保留。
+        self.image:fill_rect(
+            Rect2i(self.clipX1, self.clipY1,
+                self.clipX2 - self.clipX1, self.clipY2 - self.clipY1),
+            Color(0, 0, 0, 1))
+        shared.batchCapture = self
+        local oldClip = EA.render.getClip()
+        EA.render.setClip(clip[1], clip[2], clip[3], clip[4])
+        drawFn()
+        -- 恢复进入前的 clip（下游 drawClouds/UI 可能依赖）
+        if oldClip then
+            EA.render.setClip(oldClip.x, oldClip.y,
+                oldClip.x + oldClip.w, oldClip.y + oldClip.h)
+        else
+            EA.render.setClip(0, 0, 0, 0)
+        end
+        shared.batchCapture = nil
+        self.texture:update(self.image)
+        -- **排障**：落盘缓存 Image 本体（区分「合成错」与「上屏错」）
+        if shared.cacheDumpHook then
+            pcall(shared.cacheDumpHook, self.image)
+        end
+        return true
+    end
+
+    function MapCache:drawQuad()
+        local node = bridge.node()
+        if node and self.texture then
+            node:draw_texture_rect(self.texture, Rect2(0, 0, self.w, self.h),
+                false, Color(1, 1, 1, 1))
+        end
+    end
+
     --- 绘制主地图（地面 + 表层 + 建筑深度排序 + 云）
     function M.drawMain(playerX, playerY, playerPic)
+        -- **MR 必须在函数顶部声明**：缓存块里声明的 local 作用域只到那个
+        -- `if` 的 end，函数尾部的 `MR.drawMain(...)`（capture 失败的回退
+        -- 路线）会编译成全局读 —— 严格全局模式下抛 "undeclared variable
+        -- MR"（2026-11-28 实测 fatalCount=1089 的三处错误之一）。
         local MR = mapRender()
-        if type(MR.drawMain) ~= "function" then
-            error("map_render.drawMain missing", 2)
+        -- 视口缓存路线（REQ-MC-001）：命中帧 1 个 quad；镜头移动全量重合成；
+        -- 仅主角贴图帧变化时只重合成主角区域。CONFIG.MapCache=0 走原路线。
+        --
+        -- **_draw() 之外直接静默丢弃**（实测，2026-11-28）：update/协程路径的
+        -- 旧式 DrawMMap 调用（jymain.lua:973/992）在缓存开启时会触发捕获 +
+        -- drawQuad，而 drawQuad 在 _draw 之外被 Godot 丢弃并打 6 行错误 ——
+        -- 每帧的旧式调用 × 6 行控制台 I/O 把游戏整个拖死（全量验证的
+        -- 开场流程因此 120s 超时）。这些绘制本来就是冗余的（帧绘制每帧
+        -- 完整重画），静默丢弃即可。
+        if cacheEnabled() then
+            if shared.drawLoop ~= true then return end
+            if type(MR.drawMain) ~= "function" then
+                error("map_render.drawMain missing", 2)
+            end
+            local moved = (playerX ~= MapCache.lastX) or (playerY ~= MapCache.lastY)
+            local picChanged = (playerPic ~= MapCache.lastPic)
+            local w, h = bridge.width(), bridge.height()
+            local cx, cy = math.floor(w / 2), math.floor(h / 2)
+            local needFull = moved or MapCache.dirty or not MapCache.texture
+            -- **云不进缓存**（2026-11-28 实测 MMAP 缓存diff diff=3957px）：
+            -- 云帧有大量**半透明**像素（软边），capture 的 CPU 合成走
+            -- blend_rect（按 src alpha 过合成），而 GPU 直绘是
+            -- 「draw alpha × 纹理 alpha」的正规合成 —— 两者对半透明像素
+            -- 结果不同。所以 capture 期间抑制云，缓存帧把云画在 quad 之上
+            -- （每帧实时，与直绘路线的视觉一致；云本就是天空装饰层）。
+            local function withCloudsSuppressed(fn)
+                cloudsSuppressed = true
+                local ok, r = pcall(fn)
+                cloudsSuppressed = false
+                if not ok then error(r, 0) end
+            end
+            if needFull then
+                local captured = false
+                withCloudsSuppressed(function()
+                    captured = MapCache:capture({ 0, 0, w, h }, function()
+                        MR.drawMain(playerX, playerY, playerPic)
+                    end)
+                end)
+                if captured then
+                    MapCache.dirty = false
+                    MapCache.lastX, MapCache.lastY, MapCache.lastPic =
+                        playerX, playerY, playerPic
+                    MapCache:drawQuad()
+                    M.drawClouds(playerX, playerY)   -- 云实时画在缓存之上
+                    return
+                end
+            elseif picChanged then
+                -- 主角区域：南向多扩 ~370px（精灵只向上延伸，南侧建筑探入
+                -- 主角区域，不扩会被区域重合成抹掉 —— 见 ADR-MC-3 说明）
+                local captured = false
+                withCloudsSuppressed(function()
+                    captured = MapCache:capture({ cx - 160, cy - 224, cx + 160, cy + 370 }, function()
+                        MR.drawMain(playerX, playerY, playerPic)
+                    end)
+                end)
+                if captured then
+                    MapCache.lastPic = playerPic
+                    MapCache:drawQuad()
+                    M.drawClouds(playerX, playerY)   -- 云实时画在缓存之上
+                    return
+                end
+            else
+                MapCache:drawQuad()
+                M.drawClouds(playerX, playerY)       -- 命中帧同样实时画云
+                return
+            end
+            -- capture 失败（极端情况）→ 落到下面的原路线，不黑屏
         end
         MR.drawMain(playerX, playerY, playerPic)
     end
@@ -389,6 +708,41 @@ local function build(bridge, sh)
         if type(MR.drawScene) ~= "function" then
             error("map_render.drawScene missing", 2)
         end
+        -- 视口缓存路线（SMAP 整场景一次合成；SetD 脏标记 / 位置 / 贴图变化
+        -- 时重建）。SMAP 的主角屏幕位置随 offX/offY 滚动，任何变化都全量
+        -- 重合成（场景小，≈5ms）。
+        -- _draw 之外静默丢弃（同 drawMain 的守卫，jymain.lua:1570 的旧式调用）
+        if cacheEnabled() and shared.drawLoop ~= true then return end
+        if cacheEnabled() then
+            local changed = (sceneId ~= MapCache.lastScene)
+                or (x ~= MapCache.lastX) or (y ~= MapCache.lastY)
+                or (offX ~= MapCache.lastOffX) or (offY ~= MapCache.lastOffY)
+                or (playerPic ~= MapCache.lastPic) or MapCache.dirty
+            local w, h = bridge.width(), bridge.height()
+            -- **排障 hook**（#3 一步滞后取证）：记录每次 drawScene 到达缓存
+            -- 分支时的参数与判定结果
+            if shared.captureArgHook then
+                pcall(shared.captureArgHook, string.format(
+                    "scene=%d x=%d y=%d off=%d,%d pic=%d changed=%s",
+                    sceneId, x, y, offX, offY, playerPic, tostring(changed)))
+            end
+            if changed or not MapCache.texture then
+                if MapCache:capture({ 0, 0, w, h }, function()
+                    MR.drawScene(sceneId, x, y, offX, offY, playerPic)
+                end) then
+                    MapCache.dirty = false
+                    MapCache.lastScene = sceneId
+                    MapCache.lastX, MapCache.lastY = x, y
+                    MapCache.lastOffX, MapCache.lastOffY = offX, offY
+                    MapCache.lastPic = playerPic
+                    MapCache:drawQuad()
+                    return
+                end
+            else
+                MapCache:drawQuad()
+                return
+            end
+        end
         MR.drawScene(sceneId, x, y, offX, offY, playerPic)
     end
 
@@ -396,10 +750,49 @@ local function build(bridge, sh)
     function M.drawBattle(flag, x, y, v1, v2, v3)
         local MR = mapRender()
         if type(MR.drawBattle) ~= "function" then
-            error("map_render.drawBattle missing", 2)
+            error("map_render.drawMain missing", 2)
         end
         MR.drawBattle(flag, x, y, v1, v2, v3)
     end
+
+    --- **调试后门**：强制下一次绘制全量重建缓存
+    --
+    -- 与 `_mapCacheEnabled` 同级的排障开关（verify 的缓存 diff 门用）：
+    -- 调用后下一帧 drawMain/drawScene 走 capture 全量重合成。也用于
+    -- 「怀疑缓存失效遗漏」的二分 —— 强制重建后 diff 仍非 0 才是渲染差异，
+    -- 归 0 则是失效逻辑漏了某个状态变化。
+    function M._mapCacheReset()
+        MapCache:reset()
+        return true
+    end
+
+    --- **可选契约**：预热（把图集 sheet 的首次解码/建纹理挪进转场阶段）
+    --
+    -- **为什么不能直接调 drawMain/drawScene 预热**：缓存开启时这两个函数
+    -- 开头的 cache guard（`drawLoop ~= true → return`）会**直接早退**，
+    -- 瓦片循环根本不跑、sheet 不加载 —— 预热沦为空操作（实测：开场动画
+    -- 依旧被首次渲染的 sheet 加载卡掉前几帧）。本方法**绕过缓存守卫**
+    -- 直接走 MR 绘制：SpriteAtlas 的解码/建纹理发生在 drawTexture 的
+    -- drawLoop 丢弃点**之前**，照常完成；像素与批次都被既有门丢弃。
+    --
+    -- @param kind string "scene" | "main"
+    -- @param ... 与 MR.drawScene / MR.drawMain 同参
+    -- @return boolean
+    function M.warmup(kind, ...)
+        local MR = mapRender()
+        if kind == "main" then
+            if type(MR.drawMain) ~= "function" then return false end
+            MR.drawMain(...)
+        else
+            if type(MR.drawScene) ~= "function" then return false end
+            MR.drawScene(...)
+        end
+        return true
+    end
+
+    -- （框架侧探测 `EngineAPI.map.warmup == nil` 决定是否预热；LÖVE 不实现
+    -- → 自动跳过。此方法为实现私有能力，不在 engine_api 契约里声明，
+    -- 与 `_mapCacheEnabled` / `_mapCacheReset` 同级。）
 
     return M
 end

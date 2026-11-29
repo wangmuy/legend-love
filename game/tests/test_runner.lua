@@ -67,6 +67,7 @@ local T = {
     war_coroutine_wiring = require("tests.unit.test_war_coroutine_wiring"),
     robustness = require("tests.unit.test_robustness"),
     sprite_atlas_png = require("tests.unit.test_sprite_atlas_png"),
+    sprite_atlas_manifest = require("tests.unit.test_sprite_atlas_manifest"),
     cal_pic_clip = require("tests.unit.test_cal_pic_clip"),
     battle_robustness = require("tests.unit.test_battle_robustness"),
     wait_for_time = require("tests.unit.test_wait_for_time"),
@@ -727,6 +728,14 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + sapStats.passed
     totalStats.failed = totalStats.failed + sapStats.failed
     allPassed = allPassed and sapResult
+
+    TestHelper.resetCounts()
+    local samResult = T.sprite_atlas_manifest.runAll()
+    local samStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + samStats.total
+    totalStats.passed = totalStats.passed + samStats.passed
+    totalStats.failed = totalStats.failed + samStats.failed
+    allPassed = allPassed and samResult
 
     TestHelper.resetCounts()
     local cpcResult = T.cal_pic_clip.runAll()

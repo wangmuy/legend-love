@@ -184,6 +184,13 @@ EngineAPI.sprite.createFromEncoded = function(bytes, formatHint, opts)
              format = formatHint }
 end
 
+--- 直接从文件路径创建纹理：测试桩恒 nil（可选契约，见 engine_api）——
+--- 调用方（sprite_atlas 图集加载）会回退到 read + createFromEncoded。
+EngineAPI.sprite.createSheetFromFile = function(path)
+    logCall("sprite.createSheetFromFile", path)
+    return nil
+end
+
 --- 绘制独立图片：测试桩记录调用
 EngineAPI.sprite._pictureCalls = {}
 EngineAPI.sprite.drawPictureFile = function(filename, x, y, opts)

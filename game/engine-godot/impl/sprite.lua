@@ -30,6 +30,34 @@ local A, B = ...
 local function build(Bridge, shared)
     shared = shared or {}
 
+    -- **帧像素源与帧 Image 缓存**（godot-map-cache-and-png-atlas Stage A）
+    --
+    -- pixelSource[tex] = { w=, h=, rgba=<字节串> } —— createFromRGBA 时存入，
+    -- 弱键（纹理被 GC 时条目自动消失）。
+    -- frameImage[tex]  = Image —— 瓦片缓存合成用，惰性由 frameImageOf 创建。
+    -- 两者都在 shared 上，供 map.lua 的缓存消费端跨模块取用。
+    if not shared.pixelSource then
+        shared.pixelSource = setmetatable({}, { __mode = "k" })
+        shared.frameImage = setmetatable({}, { __mode = "k" })
+        shared.frameImageOf = function(tex)
+            local img = shared.frameImage[tex]
+            if img then return img end
+            local src = shared.pixelSource[tex]
+            if not src then return nil end
+            if src.img then
+                -- sheet 快路径（createSheetFromFile）已经持有现成 Image，
+                -- 直接复用（GPU 读回只做一次）
+                shared.frameImage[tex] = src.img
+                return src.img
+            end
+            img = Image.create_from_data(src.w, src.h, false, Image.FORMAT_RGBA8,
+                Bridge.toPBA(src.rgba))
+            if img == nil then return nil end
+            shared.frameImage[tex] = img
+            return img
+        end
+    end
+
     local M = {}
 
     -- ---------------------------------------------------------------------------
@@ -234,6 +262,33 @@ local function build(Bridge, shared)
         local payload = table.concat(batchBuf, "", 1, batchCount)
         batchCount = 0
 
+        -- **捕获模式**（godot-map-cache-and-png-atlas Stage A）：
+        -- map.lua 的视口缓存把 shared.batchCapture 指到缓存对象时，本批次的
+        -- 绘制清单（payload + 纹理表）交给缓存做 CPU 合成（Image.blend_rect），
+        -- 不上屏。绘制清单与直接路线逐条相同 —— 这是缓存像素一致性的根基。
+        -- 捕获失败放弃本次（调用方回退），绝不能让渲染链崩。
+        -- **_draw() 之外的批次直接丢弃**（godot-map-cache-and-png-atlas 教训）：
+        -- update/协程路径的旧式绘制在批处理开启后会走到这里，flush 会在
+        -- update 路径调用宿主绘制 → Godot 错误洪水拖垮帧循环。丢弃即可
+        -- （这些绘制本来就是冗余的）。
+        if shared.drawLoop ~= true then
+            batchCount = 0
+            batchTexIndex = {}
+            batchTexList = {}
+            return
+        end
+        local capture = shared.batchCapture
+        if type(capture) == "table" and type(capture.consume) == "function" then
+            local ok, err = pcall(capture.consume, capture, payload, batchTexList)
+            if not ok then
+                shared.batchCapture = nil
+                print("[map_cache] consume failed: " .. tostring(err))
+            end
+            batchTexIndex = {}
+            batchTexList = {}
+            return
+        end
+
         -- 纹理表转成宿主原生 Array（见上面注释 ②）
         local texArr = Array()
         for i = 1, #batchTexList do
@@ -253,14 +308,26 @@ local function build(Bridge, shared)
     --- 把一条绘制追加进批次缓冲
     --
     -- 编码（每条 14 字节，小端）：
-    --     u16 x, u16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
+    --     i16 x, i16 y, u16 w, u16 h, u8 r, u8 g, u8 b, u8 a, u16 texSlot
     --
-    -- 坐标用 u16：屏幕 0..1023 / 0..767 足够；纹理尺寸 0..65535 也够。
-    -- 负坐标（贴图部分出屏）夹到 0 —— Godot 的 draw_texture_rect 对负坐标
-    -- 本来也会被裁掉，夹掉不改变可见结果，但省得编码负数。
+    -- **x/y 是有符号 16 位（补码）**，w/h 是无符号。
+    --
+    -- ⚠ 负坐标**不能钳到 0**（真实踩过，2026-11-28）：贴图部分出屏时
+    -- `draw_texture_rect(Rect2(-30, y, 64, 64))` 画的是「瓦片右侧露出的一截」，
+    -- 钳到 0 后画的是「整个瓦片」—— 可见结果完全不同。表现就是大地图
+    -- **左边缘和上边缘**出现一排不该在那里的瓦片（右/下越界不受影响），
+    -- 对比 LÖVE 版（无批处理、逐条画）没有。改成补码编码 + 宿主解码成有符号。
+    --
+    -- 越界上限 32767：屏幕才 1024 宽，合法坐标到不了那里；真越界时
+    -- 32767 仍在屏外，等于丢弃，语义与「画到很远处」一致。
     --
     -- @return boolean 恒 true（已入批）
-    local function batchAppend(tex, x, y, w, h, r, g, b, a)
+    --- 追加一条绘制（22B/条，Stage B）
+    --
+    -- 载荷 = 14B 旧格式 + 8B 子区域（u16 sx, sy, sw, sh；无 src → 0xFFFF）。
+    -- 22B 旧格式**不再存在**（同一 change 内 Lua/host.gd 两侧同步，无兼容
+    -- 窗口 —— host.gd 的解码按 22B stride，见其 _batch_flush 注释）。
+    local function batchAppend(tex, x, y, w, h, r, g, b, a, src)
         local slot = batchTexIndex[tex]
         if slot == nil then
             slot = #batchTexList + 1
@@ -268,11 +335,24 @@ local function build(Bridge, shared)
             batchTexList[slot] = tex
         end
 
-        if x < 0 then x = 0 elseif x > 65535 then x = 65535 end
-        if y < 0 then y = 0 elseif y > 65535 then y = 65535 end
+        if x < -32768 then x = -32768 elseif x > 32767 then x = 32767 end
+        if y < -32768 then y = -32768 elseif y > 32767 then y = 32767 end
         if w < 0 then w = 0 elseif w > 65535 then w = 65535 end
         if h < 0 then h = 0 elseif h > 65535 then h = 65535 end
 
+        local sx, sy, sw, sh = 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF
+        if type(src) == "table" and src.w and src.h then
+            sx = src.x or 0
+            sy = src.y or 0
+            sw = src.w
+            sh = src.h
+            if sx < 0 then sx = 0 elseif sx > 65534 then sx = 65534 end
+            if sy < 0 then sy = 0 elseif sy > 65534 then sy = 65534 end
+            if sw < 0 then sw = 0 elseif sw > 65534 then sw = 65534 end
+            if sh < 0 then sh = 0 elseif sh > 65534 then sh = 65534 end
+        end
+
+        -- Lua 的 % 对正除数返回非负：-30 % 65536 = 65506（补码正确）
         batchCount = batchCount + 1
         batchBuf[batchCount] = string.char(
             x % 256, math.floor(x / 256) % 256,
@@ -280,7 +360,11 @@ local function build(Bridge, shared)
             w % 256, math.floor(w / 256) % 256,
             h % 256, math.floor(h / 256) % 256,
             r, g, b, a,
-            slot % 256, math.floor(slot / 256) % 256)
+            slot % 256, math.floor(slot / 256) % 256,
+            sx % 256, math.floor(sx / 256) % 256,
+            sy % 256, math.floor(sy / 256) % 256,
+            sw % 256, math.floor(sw / 256) % 256,
+            sh % 256, math.floor(sh / 256) % 256)
         return true
     end
 
@@ -323,13 +407,32 @@ local function build(Bridge, shared)
         return r, g, b, a
     end
 
-    local function drawTexture(tex, x, y, w, h, color)
+    local function drawTexture(tex, x, y, w, h, color, src)
         if tex == nil then return false end
+
+        -- **_draw() 之外的绘制一律丢弃（契约语义：Godot 反正会丢）**
+        --
+        -- 为什么必须早退而不是照旧调出去：旧代码仍会真的调
+        -- `node:draw_texture_rect`，Godot 每次在控制台打 **6 行**
+        -- "Drawing is only allowed inside this node's _draw()" 错误。
+        -- 实测（2026-11-27 桌面）：开场剧情的旧式 DrawSMap 调用
+        -- （script/jymain.lua:1570 → map.drawScene → drawHandle）走 update
+        -- 协程路径，一段开场就 1.7 万次调用 → 12.8 万行错误日志，控制台
+        -- I/O 把帧时间拖到 220ms —— 开场从 25s 涨到 121s（全量验证
+        -- 「开场剧情能推进到空闲」超时 FAIL 的真凶）。
+        --
+        -- 画面不受影响：帧回调内的状态绘制每帧本来就完整重画一遍
+        -- （这些 update 侧绘制在 Godot 上从来都是画了也被丢弃）。
+        --
+        -- **不要**在这里 gate beginBatch（update 侧批次会攒到 0 条，
+        -- endBatch 自然空操作；若在 beginBatch 上拒绝，RenderBatch 会把
+        -- 「不支持」永久缓存，真正要批处理的主地图就再也进不了批次）。
+        if shared.drawLoop ~= true then return false end
 
         -- **批次内只编码，不跨语言**（见上方 beginBatch 的性能数据）
         if batchActive then
             local r, g, b, a = colorToRGBA(color)
-            return batchAppend(tex, x, y, w, h, r, g, b, a)
+            return batchAppend(tex, x, y, w, h, r, g, b, a, src)
         end
 
         local node = Bridge.node()
@@ -337,6 +440,15 @@ local function build(Bridge, shared)
 
         local rect = newRect2(x, y, w, h)
         if rect == nil then return false end
+
+        -- PNG 图集句柄（Stage B）：src = sheet 内子区域 → region 绘制
+        if type(src) == "table" and src.w and src.h then
+            local region = newRect2(src.x, src.y, src.w, src.h)
+            if region ~= nil then
+                node:draw_texture_rect_region(tex, rect, region, color)
+                return true
+            end
+        end
 
         node:draw_texture_rect(tex, rect, false, color)
         return true
@@ -390,6 +502,13 @@ local function build(Bridge, shared)
 
         local handle = Bridge.textureFromRGBA(w, h, rgbaBytes)
         if not handle then return nil end
+        -- **帧像素源**（godot-map-cache-and-png-atlas Stage A）：把解码出的
+        -- RGBA 原样留给瓦片缓存做 CPU 合成（Image.blend_rect）。弱键引用
+        -- 句柄纹理 —— 纹理被 GC（CleanMemory / 档案重载）时条目自动消失，
+        -- 不需要额外的生命周期代码。
+        if shared.pixelSource then
+            shared.pixelSource[handle.tex] = { w = w, h = h, rgba = rgbaBytes }
+        end
         return attachAnchor(handle, opts)
     end
 
@@ -409,6 +528,36 @@ local function build(Bridge, shared)
         local handle = Bridge.textureFromEncoded(bytes, formatHint)
         if not handle then return nil end
         return attachAnchor(handle, opts)
+    end
+
+    --- 直接从文件路径创建纹理（**可选快路径**，Stage B 图集 sheet 用）
+    --
+    -- **为什么需要**：PNG 图集的 sheet 有 5MB+。走 `EA.file.read` 把字节
+    -- 拉进 Lua，会在 Bridge.fromPBA 的 **PBA→Lua string base64 逐段解码
+    -- 循环**里耗掉 ~5s（纯 Lua 处理 6.7MB base64 文本，实测 dec.ms=5190）
+    -- —— 比 RLE 懒解码还慢。本方法把「读文件 + 解码 + 建纹理」全部留在
+    -- Godot 侧（ResourceLoader / Image:load，全 C 路径），Lua 只传路径。
+    --
+    -- 契约层面是**可选能力**（engine_api.lua 里声明为 optional）：没有它
+    -- 的引擎（LÖVE/测试桩）由调用方回退到 read + createFromEncoded。
+    --
+    -- @param path string 文件路径（相对 res://，与 EA.file.read 同一解析）
+    -- @return table|nil handle { w, h, tex }
+    function M.createSheetFromFile(path)
+        if type(path) ~= "string" or path == "" then return nil end
+        local handle = Bridge.textureFromFile(path)
+        if not handle then return nil end
+        -- **sheet 像素源**（Stage A 瓦片缓存的 CPU 合成需要）：图集句柄的
+        -- tex 是整张 sheet 纹理，缓存 consume 按 src 子区域从这张 Image 里
+        -- blend。get_image() 把 GPU 纹理读回 CPU —— 每 sheet 只此一次
+        -- （弱键缓存），后续 consume 直接复用。
+        if shared.pixelSource and handle.tex ~= nil then
+            local okImg, img = pcall(function() return handle.tex:get_image() end)
+            if okImg and img ~= nil then
+                shared.pixelSource[handle.tex] = { w = handle.w, h = handle.h, img = img }
+            end
+        end
+        return handle
     end
 
     --- 绘制一张独立图片文件（整屏图：开场 / 结局 / 死亡画面）
@@ -500,7 +649,7 @@ local function build(Bridge, shared)
             color = opaqueColor(r, g, b)
         end
 
-        return drawTexture(handle.tex, xnew, ynew, handle.w or 0, handle.h or 0, color)
+        return drawTexture(handle.tex, xnew, ynew, handle.w or 0, handle.h or 0, color, handle.src)
     end
 
     --- 绘制一个纹理句柄（染色版）
@@ -525,7 +674,7 @@ local function build(Bridge, shared)
         -- 归一化到 0-1；alpha 为 nil 时 a=1（与 LÖVE 的 `alpha ~= nil and ...` 等价）。
         local col = Bridge.color(color, alpha)
 
-        return drawTexture(handle.tex, xnew, ynew, handle.w or 0, handle.h or 0, col)
+        return drawTexture(handle.tex, xnew, ynew, handle.w or 0, handle.h or 0, col, handle.src)
     end
 
     --- 清空「按文件名缓存的整图」

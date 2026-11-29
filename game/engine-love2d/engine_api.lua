@@ -422,6 +422,20 @@ function M.sprite.createFromRGBA(w, h, rgbaBytes, opts) end
 -- @return table|nil handle { w=, h=, xoff=, yoff= }
 function M.sprite.createFromEncoded(bytes, formatHint, opts) end
 
+--- **可选能力**：直接从文件路径创建纹理（PNG 图集 sheet 快路径）
+--
+-- **可选实现**：调用方（framework/sprite_atlas 的图集加载）用
+-- `if EngineAPI.sprite.createSheetFromFile then` 探测，没有就回退到
+-- `EA.file.read + createFromEncoded`。LÖVE/测试桩不实现（它们的 read
+-- 足够快）；Godot 实现（ResourceLoader/Image:load 全 C 路径）。
+--
+-- 为什么是可选项：5MB 级 sheet 走「Lua 读字节」会在 PBA→Lua string
+-- 转换上耗秒级（Godot 实测 ~5s），传路径让引擎自己读则毫秒级。
+--
+-- @param path string 文件路径（相对路径解析与 EA.file.read 一致）
+-- @return table|nil handle { w=, h=, tex= }（tex 为引擎原生纹理对象）
+function M.sprite.createSheetFromFile(path) end
+
 --- 绘制一张独立图片文件（非 .grp 档案）
 --
 -- 与 sprite.draw 的区别：这个直接读磁盘图片（PNG/JPG 等），不经过 .idx/.grp。

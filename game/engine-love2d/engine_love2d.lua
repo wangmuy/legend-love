@@ -235,6 +235,21 @@ end
 --- 绘制独立图片文件（非 .grp 档案）
 --
 -- x/y 传 -1 表示屏幕居中（既有调用方约定）。
+--- 直接从文件路径创建纹理（可选快路径，PNG 图集 sheet 用）
+--
+-- LÖVE 的 love.graphics.newImage 本来就走 C 侧读盘+解码（love.filesystem
+-- 解析相对路径），无需绕 Lua 字节串。句柄形状与 createFromEncoded 一致。
+EngineAPI.sprite.createSheetFromFile = function(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    if not (love and love.graphics and love.graphics.newImage) then return nil end
+    local ok, img = pcall(love.graphics.newImage, path,
+        { mipmaps = false, linear = false, dpiscale = 1 })
+    if not ok or not img then return nil end
+    local w, h = img:getWidth(), img:getHeight()
+    if not w or not h or w <= 0 or h <= 0 then return nil end
+    return { img = img, w = w, h = h, xoff = 0, yoff = 0 }
+end
+
 EngineAPI.sprite.drawPictureFile = function(filename, x, y, opts)
     if type(filename) ~= "string" or filename == "" then return false end
     if not (love and love.graphics and love.graphics.newImage) then return false end
@@ -314,7 +329,20 @@ EngineAPI.sprite.drawHandle = function(handle, x, y, flags, alpha)
     if hasBit(flags, 0x2) then a = (alpha or 128) / 255 end
 
     love.graphics.setColor(r, g, b, a)
-    love.graphics.draw(handle.img, xnew, ynew)
+    -- PNG 图集句柄（Stage B）：src = 图集内子区域 → Quad 绘制；
+    -- Quad 按 handle 缓存（同一帧反复画，只建一次）。无 src 行为不变。
+    if type(handle.src) == "table" and handle.src.w and handle.src.h then
+        local quad = handle._quad
+        if quad == nil then
+            quad = love.graphics.newQuad(handle.src.x, handle.src.y,
+                handle.src.w, handle.src.h,
+                handle.img:getWidth(), handle.img:getHeight())
+            handle._quad = quad
+        end
+        love.graphics.draw(handle.img, quad, xnew, ynew)
+    else
+        love.graphics.draw(handle.img, xnew, ynew)
+    end
     love.graphics.setColor(1, 1, 1, 1)
     return true
 end
@@ -330,7 +358,19 @@ EngineAPI.sprite.drawHandleTinted = function(handle, x, y, color, alpha)
     end
     local a = (alpha ~= nil) and (alpha / 255) or 1
     love.graphics.setColor(r, g, b, a)
-    love.graphics.draw(handle.img, xnew, ynew)
+    -- 图集子区域（同 drawHandle 的 src → Quad）
+    if type(handle.src) == "table" and handle.src.w and handle.src.h then
+        local quad = handle._quad
+        if quad == nil then
+            quad = love.graphics.newQuad(handle.src.x, handle.src.y,
+                handle.src.w, handle.src.h,
+                handle.img:getWidth(), handle.img:getHeight())
+            handle._quad = quad
+        end
+        love.graphics.draw(handle.img, quad, xnew, ynew)
+    else
+        love.graphics.draw(handle.img, xnew, ynew)
+    end
     love.graphics.setColor(1, 1, 1, 1)
     return true
 end
@@ -958,9 +998,25 @@ EngineAPI.font.measureText = function(str, size, fontName)
     if not okFont or not font then return nil end
     local okW, w = pcall(font.getWidth, font, str)
     if not okW or type(w) ~= "number" then return nil end
-    -- 合理性下限：一号字最窄也有约 0.4em（simsun 全角 1em、半角 0.5em；
-    -- 即使换非等宽字体，任何单字符也不会窄于 0.4em）
-    local minExpected = #str * size * 0.4
+    -- 合理性下限：按**显示宽度**（汉字 1.0em / ASCII 0.5em）估算，取 0.4 倍。
+    -- 旧判据 `#str*size*0.4` 按 UTF-8 字节数算，汉字 3 字节 → 下限 1.2em/字，
+    -- 比真实字宽（1.0em）还高，纯中文文本永远被误判为垃圾值退回 em 估算，
+    -- 非 simsun 字体的真实度量在 LÖVE 下就永远用不上。
+    local ems = 0
+    local i, len = 1, #str
+    while i <= len do
+        local b = str:byte(i)
+        if b < 0x80 then
+            ems = ems + 0.5
+            i = i + 1
+        else
+            local j = i + 1
+            while j <= len and str:byte(j) >= 0x80 and str:byte(j) < 0xC0 do j = j + 1 end
+            ems = ems + 1
+            i = j
+        end
+    end
+    local minExpected = ems * size * 0.4
     if w < minExpected then return nil end
     return w
 end

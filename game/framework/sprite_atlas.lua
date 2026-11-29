@@ -59,11 +59,186 @@ local atlases = {}
 --     usage = string,        -- "avatar" | nil（影响 PNG 帧的锚点，ADR-PORT-014）
 --   }
 -- @return table|nil atlas 对象
+-- ---------------------------------------------------------------------------
+-- PNG 图集优先（REQ-PA-001，godot-map-cache-and-png-atlas Stage B Task 6）
+--
+-- data/atlas/<name>.lua 是转换工具（engine-godot/tools/rle_to_atlas.gd）产出
+-- 的 manifest：source（.grp 名）/ bytes（.grp 字节数 = 指纹）/ sheets（PNG
+-- 文件列表）/ frames（slot → {x,y,w,h,xoff,yoff,sheet}，nil = 该帧转换失败）。
+--
+-- 命中（manifest 存在且 bytes 与当前 .grp 一致）→ **不读 .idx/.grp**，帧句柄
+-- 是图集 PNG 的子区域（每张 sheet 只创建一次纹理）。
+--
+-- **为什么**：Godot 上 RLE 路径每帧 decode ~8ms + createFromRGBA ~14ms
+-- （PUC Lua 5.1 解释执行 + 逐纹理上传），进图首帧 0.9~2s 的突发全在这
+-- （2026-11-28 实测：dec.ms=4070/dec.n=493、tex.ms=7842/tex.n=553）。
+-- 图集把纹理创建摊薄成「每 sheet 一次」，解码交给 Godot 的 C PNG 解码器。
+--
+-- 未命中（MOD 覆盖 .grp / 图集缺失 / 引擎不能读）→ 静默走 RLE 老路，
+-- 行为与没有图集时完全一致（REQ-PA-001 的回退要求）。
+-- ---------------------------------------------------------------------------
+local ATLAS_DIR = "data/atlas/"
+
+-- **前向声明**：frameToSlot 定义在后面的「帧解码」小节，但本节的
+-- getHandlePng 就要用它。先声明再赋值（不能在定义处写 local，那会
+-- 断开作用域链接 —— 与 battle_flow_coroutines 的协程声明同款约定）。
+local frameToSlot
+
+--- 从 grpFile 路径推导图集名（basename，去扩展名）
+-- @return string|nil
+local function atlasNameOf(grpFile)
+    if type(grpFile) ~= "string" or grpFile == "" then return nil end
+    local name = grpFile:gsub("^.*[\\/]", ""):gsub("%.%w+$", "")
+    if name == "" then return nil end
+    return name
+end
+
+--- 读 manifest 并校验指纹（REQ-PA-001）
+--
+-- 指纹 = manifest.bytes 与当前 .grp 的实际字节数一致。MOD 覆盖了 .grp
+-- → 大小不同 → 未命中 → RLE 回退。
+--
+-- @return table|nil manifest（校验通过）
+local function loadManifest(name, grpFile)
+    local EngineAPI = rawget(_G, "EngineAPI")
+    if not EngineAPI or not EngineAPI.file or not EngineAPI.file.read then
+        return nil
+    end
+    local okRead, text = pcall(EngineAPI.file.read, ATLAS_DIR .. name .. ".lua")
+    if not okRead or type(text) ~= "string" or #text == 0 then return nil end
+
+    -- Lua 5.1 是 loadstring，5.2+ 是 load；两个引擎的解释器版本可能不同。
+    -- **必须 rawget**：Godot 的严格全局模式给 _G 装的元表会对「未声明全局
+    -- 读」抛错（B64_ENC 同类事故）—— 解释器若没有 loadstring，裸读直接
+    -- 把调用协程炸死（实测：--inputdiag 冻结在 Init_SMap 的首次图集加载，
+    -- cos=(empty)、status 停在 0）。rawget 绕过元表，不存在就是 nil。
+    local loadFn = rawget(_G, "loadstring") or rawget(_G, "load")
+    if type(loadFn) ~= "function" then return nil end
+    local chunk = loadFn(text, ATLAS_DIR .. name .. ".lua")
+    if type(chunk) ~= "function" then return nil end
+    local okRun, manifest = pcall(chunk)
+    if not okRun or type(manifest) ~= "table" then return nil end
+    if type(manifest.frames) ~= "table" or type(manifest.sheets) ~= "table" then
+        return nil
+    end
+
+    -- 指纹校验：.grp 大小必须与转换时一致
+    local okSize, size = pcall(EngineAPI.file.getSize, grpFile)
+    if not okSize or type(size) ~= "number" or size ~= manifest.bytes then
+        return nil
+    end
+    return manifest
+end
+
+--- 尝试按 PNG 图集构建 atlas（未命中返回 nil → 调用方走 RLE）
+local function tryLoadPngAtlas(atlasId, opts)
+    local name = atlasNameOf(opts and opts.grpFile)
+    if not name then return nil end
+    local manifest = loadManifest(name, opts.grpFile)
+    if not manifest then return nil end
+
+    -- frameCount：manifest 的 frames 带 nil 洞（转换失败的帧），# 不可靠。
+    -- 取最大非 nil 槽位 —— 之后的槽位必然是转换失败（nil），与
+    -- 「RLE 解码也失败返回 nil」的行为一致。
+    local frameCount = 0
+    for k in pairs(manifest.frames) do
+        if k > frameCount then frameCount = k end
+    end
+    if frameCount == 0 then return nil end
+
+    return {
+        id = atlasId,
+        pngMode = true,
+        name = name,
+        manifest = manifest,
+        usage = opts.usage,
+        sheets = {},    -- sheet 序号 → sheet 句柄 { tex, w, h }（懒加载）
+        cache = {},     -- slot → 子区域句柄
+        meta = {},
+        frameCount = frameCount,
+    }
+end
+
+--- PNG 图集模式取帧句柄（getHandle 的图集分支）
+--
+-- 句柄 = { w, h, xoff, yoff, tex=<sheet 纹理>, src={x,y,w,h} }。
+-- drawHandle/drawHandleTinted 按 src 取子区域（Godot draw_texture_rect_region /
+-- LÖVE Quad）；无 src 的句柄行为不变。
+local function getHandlePng(atlas, frameId)
+    local slot = frameToSlot(frameId)
+    if not slot or slot < 1 or slot > atlas.frameCount then return nil end
+
+    local cached = atlas.cache[slot]
+    if cached then return cached end
+
+    local f = atlas.manifest.frames[slot]
+    if not f then return nil end   -- 转换失败的帧
+
+    local sheetHandle = atlas.sheets[f.sheet]
+    if not sheetHandle then
+        local EngineAPI = rawget(_G, "EngineAPI")
+        if not EngineAPI or not EngineAPI.sprite or not EngineAPI.file then
+            return nil
+        end
+        local entry = atlas.manifest.sheets[f.sheet]
+        if type(entry) ~= "table" or type(entry.file) ~= "string" then return nil end
+
+        -- **快路径优先**：引擎实现了 createSheetFromFile（Godot）→ 全程
+        -- C 侧读盘+解码+建纹理，Lua 只传路径。5MB sheet 走 read+decode
+        -- 会卡在 PBA→Lua string 转换 ~5s（2026-11-28 实测），比 RLE 还慢。
+        -- 慢路径（LÖVE/测试桩）：EA.file.read + createFromEncoded。
+        local okCreate, sh = false, nil
+        if type(EngineAPI.sprite.createSheetFromFile) == "function" then
+            okCreate, sh = pcall(EngineAPI.sprite.createSheetFromFile, entry.file)
+        end
+        -- **引擎无关句柄检查**：Godot 句柄 = {tex=...}，LÖVE 句柄 = {img=...}。
+        -- 此前只查 sh.tex → LÖVE 的成功结果被当失败 → 每瓦片走慢路径
+        -- （read 2.4MB 图集 + createFromEncoded ≈ 700ms）且返回 nil →
+        -- 瓦片不绘制 + 场景绘制 106 秒（用户实测 LÖVE 卡死）。
+        local function validSheet(h)
+            return type(h) == "table" and (h.tex ~= nil or h.img ~= nil)
+        end
+        if not okCreate or not validSheet(sh) then
+            if not EngineAPI.sprite.createFromEncoded then return nil end
+            local okRead, bytes = pcall(EngineAPI.file.read, entry.file)
+            if not okRead or type(bytes) ~= "string" or #bytes == 0 then return nil end
+            okCreate, sh = pcall(EngineAPI.sprite.createFromEncoded, bytes, "png")
+        end
+        if not okCreate or not validSheet(sh) then return nil end
+        sheetHandle = sh
+        atlas.sheets[f.sheet] = sheetHandle
+    end
+
+    -- 子区域句柄：tex = sheet 纹理，src = 图集内矩形（drawHandle 按 src 取子区域）
+    --
+    -- **引擎原生字段必须透传**（Godot 认 .tex、LÖVE 认 .img）——
+    -- 这里不猜测字段名，把 sheet 句柄的全部字段先抄进来，再用本帧的
+    -- 尺寸/锚点/src 覆盖（sheet 句柄的 w/h 是整张图集的尺寸，必须覆盖）。
+    local handle = {}
+    for k, v in pairs(sheetHandle) do handle[k] = v end
+    handle.w = f.w
+    handle.h = f.h
+    handle.xoff = f.xoff
+    handle.yoff = f.yoff
+    handle.src = { x = f.x, y = f.y, w = f.w, h = f.h }
+    atlas.cache[slot] = handle
+    atlas.meta[slot] = { w = f.w, h = f.h, xoff = f.xoff, yoff = f.yoff }
+    return handle
+end
+
 function SpriteAtlas.load(atlasId, opts)
     if type(atlasId) ~= "number" then return nil end
     opts = opts or {}
     if type(opts.idxFile) ~= "string" or type(opts.grpFile) ~= "string" then
         return nil
+    end
+
+    -- **优先 PNG 图集**（REQ-PA-001）：命中且指纹一致 → 不读 .idx/.grp，
+    -- 帧纹理来自图集 PNG 的子区域；未命中 → 走下面的 RLE 老路。
+    local pngAtlas = tryLoadPngAtlas(atlasId, opts)
+    if pngAtlas then
+        atlases[atlasId] = pngAtlas
+        return pngAtlas
     end
 
     local EngineAPI = rawget(_G, "EngineAPI")
@@ -163,7 +338,7 @@ end
 -- （lib_love.lua 的 PicLoadCache / PicGetXY 都是 `math.floor(picid/2)` + 1）。
 -- 所以这不是"动画帧号算术"（ADR-PORT-015 禁止的那种），
 -- 而是**容器编号约定**，必须在本层消化。
-local function frameToSlot(frameId)
+frameToSlot = function(frameId)
     if type(frameId) ~= "number" or frameId < 0 then return nil end
     return math.floor(frameId / 2) + 1
 end
@@ -201,6 +376,11 @@ end
 function SpriteAtlas.getHandle(atlasId, frameId)
     local atlas = atlases[atlasId]
     if not atlas then return nil end
+
+    -- PNG 图集模式：子区域句柄，不走 RLE 解码
+    if atlas.pngMode then
+        return getHandlePng(atlas, frameId)
+    end
 
     local slot = frameToSlot(frameId)
     if not slot or slot < 1 or slot > atlas.frameCount then return nil end
@@ -273,6 +453,18 @@ function SpriteAtlas.getMeta(atlasId, frameId)
     if not atlas then return nil end
     local slot = frameToSlot(frameId)
     if not slot then return nil end
+
+    -- PNG 图集模式：尺寸/锚点直接来自 manifest（转换时从 RLE 帧头抄下，
+    -- 与 decodeAnchors 的 RLE 分支返回值一致）
+    if atlas.pngMode then
+        local cachedMeta = atlas.meta[slot]
+        if cachedMeta then return cachedMeta end
+        local f = atlas.manifest.frames[slot]
+        if not f then return nil end
+        local meta = { w = f.w, h = f.h, xoff = f.xoff, yoff = f.yoff }
+        atlas.meta[slot] = meta
+        return meta
+    end
 
     local cachedMeta = atlas.meta[slot]
     if cachedMeta then return cachedMeta end
