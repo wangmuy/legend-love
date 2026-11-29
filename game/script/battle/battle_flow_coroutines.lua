@@ -317,7 +317,6 @@ War_AutoCoroutine = function()
     local pid = WAR.Person[id]["人物编号"]
     
     WAR.ShowHead = 1
-    WarDrawMap(0)
     scheduler:waitForTime(CC.WarAutoDelay / 1000)
     
     if CC.AutoWarShowHead ~= 1 then
@@ -923,9 +922,7 @@ War_MovePersonCoroutine = function(x, y)
         
         SetWarMap(WAR.Person[WAR.CurID]["坐标X"], WAR.Person[WAR.CurID]["坐标Y"], 2, WAR.CurID)
         SetWarMap(WAR.Person[WAR.CurID]["坐标X"], WAR.Person[WAR.CurID]["坐标Y"], 5, WAR.Person[WAR.CurID]["贴图"])
-        
-        WarDrawMap(0)
-        
+
         if i < movenum then
             scheduler:waitForTime(frameTime)
         end
@@ -1117,11 +1114,18 @@ War_ShowFightCoroutine = function(pid, wugong, wugongtype, level, x, y, eft)
             local dy = HitXY[i][2] - y0
             local ll = string.len(HitXY[i][3])
             local w = ll * CC.DefaultFont / 2 + 1
+            local groundX = CC.XScale * (dx - dy) + CC.ScreenW / 2
+            local groundY = CC.YScale * (dx + dy) + CC.ScreenH / 2
+            local meta = SpriteAtlas.getMeta(0, WAR.Person[i]["贴图"] or 0)
+            local centerX = groundX - (meta and meta.xoff or 0) + (meta and meta.w or 0) / 2
+            local textX = math.floor(centerX - w / 2)
             clips[i] = {
-                x1 = CC.XScale * (dx - dy) + CC.ScreenW / 2,
-                y1 = CC.YScale * (dx + dy) + CC.ScreenH / 2,
-                x2 = CC.XScale * (dx - dy) + CC.ScreenW / 2 + w,
-                y2 = CC.YScale * (dx + dy) + CC.ScreenH / 2 + CC.DefaultFont + 1
+                personId = i,
+                x1 = textX,
+                y1 = groundY,
+                x2 = textX + w,
+                y2 = groundY + CC.DefaultFont + 1,
+                yoff = meta and meta.yoff or 0,
             }
         end
         
@@ -1134,7 +1138,7 @@ War_ShowFightCoroutine = function(pid, wugong, wugongtype, level, x, y, eft)
         -- 显示伤害数字 15 帧
         local frameTime = (CC.Frame or 50) / 1000
         for i = 1, 15 do
-            WAR.HitYOffset = i * 2 + 65
+            WAR.HitRise = i * 2
             WAR.DrawMode = 5
             scheduler:waitForTime(frameTime)
         end
@@ -1143,7 +1147,7 @@ War_ShowFightCoroutine = function(pid, wugong, wugongtype, level, x, y, eft)
         WAR.HitClips = nil
         WAR.HitNum = nil
         WAR.HitEffect = nil
-        WAR.HitYOffset = nil
+        WAR.HitRise = nil
     end
     
     WAR.DrawMode = nil

@@ -1113,12 +1113,13 @@ handlers["GAME_WMAP"] = {
                 WarDrawMap(4, WAR.AnimPic, WAR.AnimType or 0, WAR.AnimEffect or -1)
             elseif drawMode == 5 and WAR.HitNumbers then
                 WarDrawMap(0)
-                local y_off = WAR.HitYOffset or 0
+                local rise = WAR.HitRise or 0
                 local effectColor = WAR.EffectColor and WAR.EffectColor[WAR.HitEffect] or C_WHITE
                 for j = 0, WAR.HitNum - 1 do
-                    if WAR.HitClips[j] then
-                        RenderFacade.text(WAR.HitClips[j].x1, WAR.HitClips[j].y1 - y_off, 
-                            WAR.HitNumbers[j][3], effectColor, CC.DefaultFont)
+                    local clip = WAR.HitClips[j]
+                    if clip then
+                        local y = clip.y1 - (clip.yoff or 0) - CC.DefaultFont - 4 - rise
+                        RenderFacade.text(clip.x1, y, WAR.HitNumbers[j][3], effectColor, CC.DefaultFont)
                     end
                 end
             else

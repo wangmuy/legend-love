@@ -215,6 +215,27 @@ function TestWarCoroutineWiring.testBattleRenderMigratedToNative()
         "应改用 EngineAPI.map.drawBattle（对应原 lib.DrawWarMap）")
 end
 
+function TestWarCoroutineWiring.testCoroutinesDoNotDrawOutsideStateMachine()
+    print("\n=== Test: 战斗协程不重复调用 WarDrawMap ===")
+    local src = readSource("script/battle/battle_flow_coroutines.lua")
+    TestHelper.assertNotNil(src, "应能读到战斗协程源码")
+    TestHelper.assertEquals(nil, stripComments(src):find("WarDrawMap", 1, true),
+        "绘制只能由 game_states 的权威帧回调触发，协程只更新战斗状态")
+end
+
+function TestWarCoroutineWiring.testDamageClipsCaptureRecipientAnchor()
+    print("\n=== Test: 伤害数字采集受击者自己的贴图锚点 ===")
+    local src = readSource("script/battle/battle_flow_coroutines.lua")
+    TestHelper.assertNotNil(src, "应能读到战斗协程源码")
+    local code = stripComments(src)
+    TestHelper.assertNotNil(code:find('SpriteAtlas.getMeta(0, WAR.Person[i]["贴图"]', 1, true),
+        "伤害数字必须读取受击者当前贴图元数据")
+    TestHelper.assertNotNil(code:find("yoff = meta and meta.yoff or 0", 1, true),
+        "每个伤害数字 clip 必须保存受击者自己的 yoff")
+    TestHelper.assertEquals(nil, code:find("i * 2 + 65", 1, true),
+        "不得恢复固定 65 像素偏移")
+end
+
 -- ------------------------------------------------------------ 套件入口
 
 function TestWarCoroutineWiring.runAll()
@@ -230,6 +251,8 @@ function TestWarCoroutineWiring.runAll()
     TestWarCoroutineWiring.testForwardCallsThrough()
     TestWarCoroutineWiring.testWarMainLoadsBothSpriteSystems()
     TestWarCoroutineWiring.testBattleRenderMigratedToNative()
+    TestWarCoroutineWiring.testCoroutinesDoNotDrawOutsideStateMachine()
+    TestWarCoroutineWiring.testDamageClipsCaptureRecipientAnchor()
 
     return TestHelper.printSummary()
 end

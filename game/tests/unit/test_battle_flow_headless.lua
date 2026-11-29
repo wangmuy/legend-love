@@ -511,6 +511,77 @@ function TestBattleFlowHeadless.testWarShowHeadNoCrash()
     TestHelper.assertTrue(ok, "WarShowHead 应不崩，实测: " .. tostring(err))
 end
 
+-- ------------------------------------------------------------ 伤害数字定位
+
+function TestBattleFlowHeadless.testDamageNumbersUseRecipientSpriteAnchor()
+    print("\n=== Test: 伤害数字按受击者贴图锚点定位 ===")
+    local saved = {
+        CC = rawget(_G, "CC"),
+        JY = rawget(_G, "JY"),
+        WAR = rawget(_G, "WAR"),
+        GAME_WMAP = rawget(_G, "GAME_WMAP"),
+        WarDrawMap = rawget(_G, "WarDrawMap"),
+        gameStates = package.loaded["framework.game_states"],
+    }
+    local CC = saved.CC or {}
+    local oldFont = CC.DefaultFont
+    local JY = saved.JY or {}
+    local oldStatus = JY.Status
+    CC.DefaultFont = 20
+    JY.Status = 5
+    rawset(_G, "CC", CC)
+    rawset(_G, "JY", JY)
+    rawset(_G, "GAME_WMAP", 5)
+    rawset(_G, "WAR", {
+        CurID = 0,
+        Person = { [0] = {} },
+        DrawMode = 5,
+        HitNum = 2,
+        HitRise = 6,
+        HitEffect = 1,
+        EffectColor = { [1] = 0xFFFFFF },
+        HitNumbers = {
+            [0] = { 0, 0, "+12" },
+            [1] = { 0, 0, "-34" },
+        },
+        HitClips = {
+            [0] = { personId = 0, x1 = 400, y1 = 300, yoff = 40 },
+            [1] = { personId = 1, x1 = 500, y1 = 360, yoff = 80 },
+        },
+    })
+
+    local mapCalls = 0
+    rawset(_G, "WarDrawMap", function() mapCalls = mapCalls + 1 end)
+    local RenderFacade = require("framework.render_facade")
+    local oldText = RenderFacade.text
+    local calls = {}
+    RenderFacade.text = function(x, y, str, color, size)
+        calls[#calls + 1] = { x = x, y = y, str = str, color = color, size = size }
+    end
+    package.loaded["framework.game_states"] = nil
+    local handler = require("framework.game_states").getHandler("GAME_WMAP")
+    local ok, err = pcall(handler.draw)
+
+    RenderFacade.text = oldText
+    package.loaded["framework.game_states"] = saved.gameStates
+    rawset(_G, "CC", saved.CC)
+    rawset(_G, "JY", saved.JY)
+    rawset(_G, "WAR", saved.WAR)
+    rawset(_G, "GAME_WMAP", saved.GAME_WMAP)
+    rawset(_G, "WarDrawMap", saved.WarDrawMap)
+    CC.DefaultFont = oldFont
+    JY.Status = oldStatus
+
+    TestHelper.assertTrue(ok, "GAME_WMAP.draw 应能绘制伤害数字，实测: " .. tostring(err))
+    if not ok then return end
+    TestHelper.assertEquals(1, mapCalls, "伤害数字帧应先绘制战斗地图")
+    TestHelper.assertEquals(2, #calls, "两个受击者应各绘制一个伤害数字")
+    TestHelper.assertEquals(230, calls[1].y, "第一人的文字应在其贴图顶部上方")
+    TestHelper.assertEquals(250, calls[2].y, "第二个人必须使用自己的 yoff，不能共用固定偏移")
+    TestHelper.assertEquals(400, calls[1].x, "第一人的伤害数字应使用居中后的 x")
+    TestHelper.assertEquals(500, calls[2].x, "第二人的伤害数字应使用自己的中心 x")
+end
+
 -- ------------------------------------------------------------ 套件入口
 
 function TestBattleFlowHeadless.runAll()
@@ -606,6 +677,7 @@ function TestBattleFlowHeadless.runAll()
     TestBattleFlowHeadless.testWarDrawMapCallChainNoCrash()
     TestBattleFlowHeadless.testWarCalPersonPicReturnsFrame()
     TestBattleFlowHeadless.testWarShowHeadNoCrash()
+    TestBattleFlowHeadless.testDamageNumbersUseRecipientSpriteAnchor()
 
     return TestHelper.printSummary()
 end
