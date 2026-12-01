@@ -531,27 +531,39 @@ function TestMapRender.testSparseBattleMatchesFullLoopWithOffsetCamera()
                 return true
             end
             EA.map.getBattleDrawCells = sparse and function() return cells end or nil
-            MR.drawBattle(flag, 25, 12, 7, 2, 9)
+            MR.drawBattleGround(25, 12)
+            MR.drawBattleOverlay(flag, 25, 12, 7, 2, 9)
             return calls
         end
         local full, sparse = capture(false), capture(true)
-        TestHelper.assertEquals(#full, #sparse, "flag=" .. flag .. " 绘制条数应一致")
         local mismatch
-        for i = 1, #full do
-            local a, b = full[i], sparse[i]
-            if a[1] ~= b[1] or a[2] ~= b[2] or a[3] ~= b[3]
-                or a[4] ~= b[4] or a[5] ~= b[5] then
-                mismatch = i
-                break
+        if #full ~= #sparse then
+            mismatch = 1
+            for i = 1, math.max(#full, #sparse) do
+                local a, b = full[i], sparse[i]
+                if a == nil or b == nil or a[1] ~= b[1] or a[2] ~= b[2] or a[3] ~= b[3]
+                    or a[4] ~= b[4] or a[5] ~= b[5] then
+                    mismatch = i
+                    break
+                end
+            end
+        else
+            for i = 1, #full do
+                local a, b = full[i], sparse[i]
+                if a[1] ~= b[1] or a[2] ~= b[2] or a[3] ~= b[3]
+                    or a[4] ~= b[4] or a[5] ~= b[5] then
+                    mismatch = i
+                    break
+                end
             end
         end
         TestHelper.assertNil(mismatch,
             "flag=" .. flag .. " 首个差异=" .. tostring(mismatch)
             .. (mismatch and string.format(" full=%s,%s,%s,%s,%s sparse=%s,%s,%s,%s,%s",
-                tostring(full[mismatch][1]), tostring(full[mismatch][2]), tostring(full[mismatch][3]),
-                tostring(full[mismatch][4]), tostring(full[mismatch][5]),
-                tostring(sparse[mismatch][1]), tostring(sparse[mismatch][2]), tostring(sparse[mismatch][3]),
-                tostring(sparse[mismatch][4]), tostring(sparse[mismatch][5])) or ""))
+                tostring(full[mismatch] and full[mismatch][1]), tostring(full[mismatch] and full[mismatch][2]), tostring(full[mismatch] and full[mismatch][3]),
+                tostring(full[mismatch] and full[mismatch][4]), tostring(full[mismatch] and full[mismatch][5]),
+                tostring(sparse[mismatch] and sparse[mismatch][1]), tostring(sparse[mismatch] and sparse[mismatch][2]), tostring(sparse[mismatch] and sparse[mismatch][3]),
+                tostring(sparse[mismatch] and sparse[mismatch][4]), tostring(sparse[mismatch] and sparse[mismatch][5])) or ""))
     end
 end
 

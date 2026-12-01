@@ -27,10 +27,10 @@ local AnimationDefs = {}
 -- 方向编号 → 方向键名（仅用于生成序列 id）
 -- 原版 JY.Base["人方向"] 取值 0..3
 AnimationDefs.DIRECTIONS = {
-    [0] = "down",
-    [1] = "up",
+    [0] = "up",
+    [1] = "right",
     [2] = "left",
-    [3] = "right",
+    [3] = "down",
 }
 
 -- 主角行走帧数（原版 GetMyPic 的硬编码：`MyCurrentPic > 6` 时复位为 1）

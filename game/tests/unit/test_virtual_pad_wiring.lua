@@ -149,6 +149,7 @@ function TestVirtualPadWiring.testHeldTouchEnqueuesRepeatedActions()
 
         now = 10.299
         adapter.pollVirtualPad()
+        TestHelper.assertEquals(true, VP.isHeld("ui.accept"), "触摸期间必须保持按住状态")
         TestHelper.assertEquals(nil, IM.getActionEvent(), "重复延迟前不得产生动作")
         now = 10.3
         adapter.pollVirtualPad()
@@ -164,6 +165,7 @@ function TestVirtualPadWiring.testHeldTouchEnqueuesRepeatedActions()
 
         ET.input._touches = {}
         adapter.pollVirtualPad()
+        TestHelper.assertEquals(false, VP.isHeld("ui.accept"), "松手后必须清除按住状态")
         ET.input._touches = { { id = 7, x = cx, y = cy } }
         now = 10.31
         adapter.pollVirtualPad()

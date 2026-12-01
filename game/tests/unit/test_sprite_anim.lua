@@ -349,12 +349,12 @@ end
 function TestSpriteAnim.testSequenceIdSelection()
     print("\n=== Test: sequenceId 选择逻辑 ===")
     local SA, AD = fresh()
-    TestHelper.assertEquals("person.walk.down", AD.sequenceId(0, false, true),
-        "方向 0 行走 → walk.down")
-    TestHelper.assertEquals("person.stand.down", AD.sequenceId(0, false, false),
-        "方向 0 站立 → stand.down")
-    TestHelper.assertEquals("person.boat.up", AD.sequenceId(1, true, true),
-        "方向 1 乘船 → boat.up")
+    TestHelper.assertEquals("person.walk.up", AD.sequenceId(0, false, true),
+        "方向 0 行走 → walk.up")
+    TestHelper.assertEquals("person.stand.up", AD.sequenceId(0, false, false),
+        "方向 0 站立 → stand.up")
+    TestHelper.assertEquals("person.boat.right", AD.sequenceId(1, true, true),
+        "方向 1 乘船 → boat.right")
     TestHelper.assertEquals(nil, AD.sequenceId(9, false, true), "非法方向返回 nil")
 end
 
@@ -366,12 +366,12 @@ function TestSpriteAnim.testEndToEndPlayback()
     local h = SA.createHandle()
     TestHelper.assertTrue(SA.play(h, "person.walk.right"), "应能播放 right 方向行走")
 
-    -- 方向 3 行走 = 100 + 3*7 + 1..6 = 122..127
-    TestHelper.assertEquals(122, SA.getFrameId(h), "起始帧应为 122")
+    -- 方向 1 行走 = 100 + 1*7 + 1..6 = 108..113
+    TestHelper.assertEquals(108, SA.getFrameId(h), "起始帧应为 108")
     SA.update(1 / 15 + 0.001)
-    TestHelper.assertEquals(123, SA.getFrameId(h), "推进后应为 123")
+    TestHelper.assertEquals(109, SA.getFrameId(h), "推进后应为 109")
     SA.update(1 / 15 + 0.001)
-    TestHelper.assertEquals(124, SA.getFrameId(h), "再推进应为 124")
+    TestHelper.assertEquals(110, SA.getFrameId(h), "再推进应为 110")
 end
 
 -- ------------------------------------------------------------ 套件入口
@@ -383,14 +383,14 @@ function TestSpriteAnim.testWalkFpsZeroFreezes()
     local SA, AD = fresh()
     AD.defineAll({ myStartPic = 100, boatStartPic = 200, walkFps = 0 })
 
-    local seq = SA.getSequence("person.walk.down")
+    local seq = SA.getSequence("person.walk.up")
     TestHelper.assertNotNil(seq, "序列应存在")
     -- defineAll 把 walkFps=0 翻译成极小 fps（等价冻结）
     TestHelper.assertTrue(seq.fps < 0.01,
         "walkFps=0 应翻译成极小 fps，实测 " .. tostring(seq.fps))
 
     local h = SA.createHandle()
-    SA.play(h, "person.walk.down")
+    SA.play(h, "person.walk.up")
     SA.update(1.0)
     TestHelper.assertEquals(101, SA.getFrameId(h),
         "冻结时推进 1 秒帧号不变（应仍为 101）")
@@ -401,7 +401,7 @@ function TestSpriteAnim.testWalkFpsConfigurable()
     local SA, AD = fresh()
     AD.defineAll({ myStartPic = 100, boatStartPic = 200, walkFps = 30 })
 
-    local seq = SA.getSequence("person.walk.down")
+    local seq = SA.getSequence("person.walk.up")
     TestHelper.assertEquals(30, seq.fps, "fps 应等于传入的 30")
 end
 
@@ -427,7 +427,7 @@ function TestSpriteAnim.testGameHooksAnimationPath()
 
     -- 加上 preferredFrameId → 优先走它
     local h = SA.createHandle()
-    SA.play(h, "person.walk.down")
+    SA.play(h, "person.walk.up")
     GH.register({
         preferredFrameId = function() return SA.getFrameId(h) end,
     })
@@ -455,11 +455,11 @@ function TestSpriteAnim.testGameHooksAdvanceAndStop()
 
     local curSeq = nil
     GH.register({
-        advanceWalkAnim = function() curSeq = "person.walk.down" return true end,
+        advanceWalkAnim = function() curSeq = "person.walk.up" return true end,
         stopWalkAnim    = function() curSeq = "person.stand.down" return true end,
     })
     TestHelper.assertTrue(GH.advanceWalkAnim(), "advance 应返回 true")
-    TestHelper.assertEquals("person.walk.down", curSeq, "advance 切到 walk 序列")
+    TestHelper.assertEquals("person.walk.up", curSeq, "advance 切到 walk 序列")
     TestHelper.assertTrue(GH.stopWalkAnim(), "stop 应返回 true")
     TestHelper.assertEquals("person.stand.down", curSeq, "stop 切到 stand 序列")
 

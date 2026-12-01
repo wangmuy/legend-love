@@ -317,8 +317,11 @@ function JYMainAdapter.initCoroutine()
                     -- 只在序列变化时重播（否则每步都重播会永远停在第一帧）
                     local playingSeq = rawget(_G, "__walkAnimSeqId")
                     if playingSeq ~= seqId then
-                        SpriteAnim.play(h, seqId)
-                        rawset(_G, "__walkAnimSeqId", seqId)
+                        local played = SpriteAnim.play(h, seqId)
+                        if played then
+                            rawset(_G, "__walkAnimSeqId", seqId)
+                        end
+                        return played
                     end
                     return true
                 end,
@@ -359,8 +362,11 @@ function JYMainAdapter.initCoroutine()
                     end
                     local playingSeq = rawget(_G, "__walkAnimSeqId")
                     if playingSeq ~= seqId then
-                        SpriteAnim.play(h, seqId)
-                        rawset(_G, "__walkAnimSeqId", seqId)
+                        local played = SpriteAnim.play(h, seqId)
+                        if played then
+                            rawset(_G, "__walkAnimSeqId", seqId)
+                        end
+                        return played
                     end
                     return true
                 end,
@@ -1533,6 +1539,15 @@ function JYMainAdapter.update(dt)
             noInputSec = noInputSec + dt
         end
         local holdingDir = false
+        local okVP, VirtualPad = pcall(require, "framework.virtual_pad")
+        if okVP and VirtualPad and VirtualPad.isEnabled() then
+            for _, action in ipairs({ "ui.up", "ui.down", "ui.left", "ui.right" }) do
+                if VirtualPad.isHeld(action) then
+                    holdingDir = true
+                    break
+                end
+            end
+        end
         do
             local okIM, IM = pcall(require, "framework.input_manager")
             if okIM and IM then

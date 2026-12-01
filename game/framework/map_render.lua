@@ -103,14 +103,31 @@ function MapRender.buildingSort(x, y, mypic)
 
     local CONFIG = rawget(_G, "CONFIG") or {}
     local CC = rawget(_G, "CC") or {}
+    local mainView = EngineAPI.map._getMainTileView and EngineAPI.map._getMainTileView()
+    local function getMainTile(x, y, layer)
+        local rows = mainView and mainView[layer + 1]
+        local row = rows and rows[y + 1]
+        local value = row and row[x + 1]
+        if value == nil then
+            value = EngineAPI.map.getTile(x, y, layer)
+            if rows ~= nil then
+                if row == nil then
+                    row = {}
+                    rows[y + 1] = row
+                end
+                row[x + 1] = value
+            end
+        end
+        return value
+    end
     local rangex=math.floor(math.floor(CONFIG.Width/(2*CONFIG.XScale))/2)+1+CONFIG.MMapAddX
     local rangey=math.floor(math.floor(CONFIG.Height/(2*CONFIG.YScale))/2)+1
 
     local range=rangex+rangey+CONFIG.MMapAddY
 
-    local bak=EngineAPI.map.getTile(x,y,2)
-    local bakx=EngineAPI.map.getTile(x,y,3)
-    local baky=EngineAPI.map.getTile(x,y,4)
+    local bak=getMainTile(x,y,2)
+    local bakx=getMainTile(x,y,3)
+    local baky=getMainTile(x,y,4)
 
     local xmin=limitX(x-range,1,CC.MWidth-1)
     local xmax=limitX(x+range,1,CC.MWidth-1)
@@ -128,8 +145,8 @@ function MapRender.buildingSort(x, y, mypic)
     for i=xmin,xmax do
         local dy = ymin
         for j=ymin,ymax do
-            local ij3 = EngineAPI.map.getTile(i,j,3)
-            local ij4 = EngineAPI.map.getTile(i,j,4)
+            local ij3 = getMainTile(i,j,3)
+            local ij4 = getMainTile(i,j,4)
             if ij3~=0 and ij4~=0 then
                 seenbefore = false
                 for k=0,p-1 do
@@ -140,8 +157,8 @@ function MapRender.buildingSort(x, y, mypic)
                         if k==p-1 then break end
 
                         for m=j-1,dy,-1 do
-                            local im3=EngineAPI.map.getTile(i,m,3)
-                            local im4=EngineAPI.map.getTile(i,m,4)
+                            local im3=getMainTile(i,m,3)
+                            local im4=getMainTile(i,m,4)
                             if im3~=0 and im4~=0 then
                                 if im3~=ij3 or im4~=ij4 then
                                     if im3~=buildList[idxk].x or im4~=buildList[idxk].y then
@@ -171,7 +188,7 @@ function MapRender.buildingSort(x, y, mypic)
                     buildList[idxp] = newBuilding()
                     buildList[idxp].x =ij3
                     buildList[idxp].y =ij4
-                    buildList[idxp].num =EngineAPI.map.getTile(buildList[idxp].x,buildList[idxp].y,2)
+                    buildList[idxp].num =getMainTile(buildList[idxp].x,buildList[idxp].y,2)
                     p=p+1
                 end
             end
@@ -297,6 +314,23 @@ function MapRender.drawMain(x, y, mypic)
 
     local CONFIG = rawget(_G, "CONFIG") or {}
     local CC = rawget(_G, "CC") or {}
+    local mainView = EngineAPI.map._getMainTileView and EngineAPI.map._getMainTileView()
+    local function getMainTile(x, y, layer)
+        local rows = mainView and mainView[layer + 1]
+        local row = rows and rows[y + 1]
+        local value = row and row[x + 1]
+        if value == nil then
+            value = EngineAPI.map.getTile(x, y, layer)
+            if rows ~= nil then
+                if row == nil then
+                    row = {}
+                    rows[y + 1] = row
+                end
+                row[x + 1] = value
+            end
+        end
+        return value
+    end
 
     -- 原实现用 love.graphics.getScissor() 取两次（一次存快照、一次算循环范围）。
     -- framework 只需一次 —— 契约返回的就是当前 clip。
@@ -341,11 +375,11 @@ function MapRender.drawMain(x, y, mypic)
                 local x1 = CONFIG.XScale * (i1 - j1) + math.floor(CONFIG.Width / 2)
                 local y1 = CONFIG.YScale * (i1 + j1) + math.floor(CONFIG.Height / 2)
                 if (x + i1) >= 0 and (x + i1) < CC.MWidth and (y + j1) >= 0 and (y + j1) < CC.MHeight then
-                    local picnum = EngineAPI.map.getTile(x + i1, y + j1, 0)
+                    local picnum = getMainTile(x + i1, y + j1, 0)
                     if picnum > 0 then
                         drawTile(picnum, x1, y1)
                     end
-                    picnum = EngineAPI.map.getTile(x + i1, y + j1, 1)
+                    picnum = getMainTile(x + i1, y + j1, 1)
                     if picnum > 0 then
                         drawTile(picnum, x1, y1)
                     end
@@ -408,6 +442,21 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
     local sceneSize = EngineAPI.map.getSceneSize and EngineAPI.map.getSceneSize()
                       or { w = CC.SWidth or 64, h = CC.SHeight or 64 }
     local SXMax, SYMax = sceneSize.w or 64, sceneSize.h or 64
+    local tileView = EngineAPI.map._getSceneTileView and EngineAPI.map._getSceneTileView(sceneid)
+    local eventViews = {}
+    local function getSceneTile(x, y, layer)
+        local rows = tileView and tileView[layer + 1]
+        local row = rows and rows[y + 1]
+        return row and row[x + 1] or 0
+    end
+    local function getEventPic(eventId)
+        local view = eventViews[eventId]
+        if view == nil and EngineAPI.map._getSceneEventView then
+            view = EngineAPI.map._getSceneEventView(sceneid, eventId)
+            eventViews[eventId] = view
+        end
+        return view and view[8] or EngineAPI.map.getSceneEventData(sceneid, eventId, 7)
+    end
 
     local oldClip = EngineAPI.render.getClip()
     local rect = oldClip or { x = 0, y = 0, w = CONFIG.Width, h = CONFIG.Height }
@@ -444,7 +493,7 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
             local yy = y + j1 + yoff
 
             if (xx >= 0) and (xx < SXMax) and (yy >= 0) and (yy < SYMax) then
-                local d0 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 0)
+                local d0 = getSceneTile(xx, yy, 0)
                 if d0 > 0 then
                     drawTile(d0, x1, y1)
                 end
@@ -465,11 +514,11 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
             local yy = y + j1 + yoff
 
             if (xx >= 0) and (xx < SXMax) and (yy >= 0) and (yy < SYMax) then
-                local d1 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 1)
-                local d2 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 2)
-                local d3 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 3)
-                local d4 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 4)
-                local d5 = EngineAPI.map.getSceneTile(sceneid, xx, yy, 5)
+                local d1 = getSceneTile(xx, yy, 1)
+                local d2 = getSceneTile(xx, yy, 2)
+                local d3 = getSceneTile(xx, yy, 3)
+                local d4 = getSceneTile(xx, yy, 4)
+                local d5 = getSceneTile(xx, yy, 5)
 
                 if d1 > 0 then
                     drawTile(d1, x1, y1 - d4)          -- 建筑
@@ -478,7 +527,7 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
                     drawTile(d2, x1, y1 - d5)          -- 空中
                 end
                 if d3 >= 0 then                        -- 事件
-                    local picnum = EngineAPI.map.getSceneEventData(sceneid, d3, 7)
+                    local picnum = getEventPic(d3)
                     if picnum > 0 then
                         drawTile(picnum, x1, y1 - d4)
                     end
@@ -531,6 +580,14 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
     local battleSize = EngineAPI.map.getBattleSize and EngineAPI.map.getBattleSize()
                        or { w = 64, h = 64 }
     local WarXMax, WarYMax = battleSize.w or 64, battleSize.h or 64
+    local battleView = EngineAPI.map._getBattleTileView and EngineAPI.map._getBattleTileView()
+    local function getBattleTile(x, y, layer)
+        local rows = battleView and battleView[layer + 1]
+        local row = rows and rows[y + 1]
+        local value = row and row[x + 1]
+        if value == nil then value = EngineAPI.map.getBattleTile(x, y, layer) end
+        return value
+    end
 
     local rect = EngineAPI.render.getClip()
                   or { x = 0, y = 0, w = CONFIG.Width, h = CONFIG.Height }
@@ -567,7 +624,7 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
             local xx = x + i1
             local yy = y + j1
             if (xx >= 0) and (xx < WarXMax) and (yy >= 0) and (yy < WarYMax) then
-                local num = EngineAPI.map.getBattleTile(xx, yy, 0)
+                local num = getBattleTile(xx, yy, 0)
                 if num > 0 then
                     drawTile(num, x1, y1)       -- 地面
                 end
@@ -593,7 +650,7 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
                 local xx = x + i1
                 local yy = y + j1
                 if (xx >= 0) and (xx < WarXMax) and (yy >= 0) and (yy < WarYMax) then
-                    if EngineAPI.map.getBattleTile(xx, yy, 3) < 128 then
+                    if getBattleTile(xx, yy, 3) < 128 then
                         local showflag
                         if flag == 1 then
                             showflag = 2 + 4
@@ -619,20 +676,20 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
 
     -- 绘战斗建筑和人
     local function drawBattleCell(xx, yy, x1, y1, cell)
-        local num = cell and cell.building or EngineAPI.map.getBattleTile(xx, yy, 1)
+        local num = cell and cell.building or getBattleTile(xx, yy, 1)
         if num > 0 then
             drawTile(num, x1, y1)
         end
 
-        num = cell and cell.fighter or EngineAPI.map.getBattleTile(xx, yy, 2)
+        num = cell and cell.fighter or getBattleTile(xx, yy, 2)
         if num >= 0 then
-            local pic = cell and cell.picture or EngineAPI.map.getBattleTile(xx, yy, 5)
+            local pic = cell and cell.picture or getBattleTile(xx, yy, 5)
             if pic >= 0 then
                 if flag == 0 or flag == 1 or flag == 2 or flag == 5 then
                     -- 人物常规显示
                     drawTile(pic, x1, y1)
                 elseif flag == 3 then
-                    local hit = cell and cell.effect or EngineAPI.map.getBattleTile(xx, yy, 4)
+                    local hit = cell and cell.effect or getBattleTile(xx, yy, 4)
                     if hit > 1 then    -- 命中
                         drawTile(pic, x1, y1, 4 + 2, 255)                  -- 变黑
                     else
@@ -654,25 +711,26 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
         end
 
         if flag == 4 and v3 >= 0 then       -- 武功效果
-            local effect = cell and cell.effect or EngineAPI.map.getBattleTile(xx, yy, 4)
+            local effect = cell and cell.effect or getBattleTile(xx, yy, 4)
             if effect > 0 then
                 drawTileFrom(3, v3, x1, y1)
             end
         end
     end
 
-    if EngineAPI.map.getBattleDrawCells then
+    if part == "overlay" and EngineAPI.map.getBattleDrawCells then
         for _, cell in ipairs(EngineAPI.map.getBattleDrawCells()) do
             local xx, yy = cell.x, cell.y
-            local sum = xx + yy
-            local i = (xx - yy + sum % 2) / 2
-            local depth = sum - x - y
+            local dx = xx - x
+            local dy = yy - y
+            local depth = dx + dy
+            local i = (dx - dy + depth % 2) / 2
             local visible = cell.building > 0
                 or (cell.fighter >= 0 and cell.picture >= 0)
                 or (flag == 4 and v3 >= 0 and cell.effect > 0)
             if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
                 and i >= istart and i <= iend then
-                local x1 = CONFIG.XScale * ((xx - x) - (yy - y)) + math.floor(CONFIG.Width / 2)
+                local x1 = CONFIG.XScale * (dx - dy) + math.floor(CONFIG.Width / 2)
                 local y1 = CONFIG.YScale * depth + math.floor(CONFIG.Height / 2)
                 drawBattleCell(xx, yy, x1, y1, cell)
             end
