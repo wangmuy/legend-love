@@ -210,6 +210,9 @@ local function build(bridge, sh)
     -- 定义处必须写 `MapCache = {...}` 而不是 `local MapCache = {...}`。
     local MapCache, BattleCache, BattleGroundCache
     local battleMapVersion, battleGroundVersion = 0, 0
+    local sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
+    local battleDrawCells = nil
+    local mainTileView = nil
 
     -- **云抑制开关**（capture 专用）：true 时 M.drawClouds 直通返回，
     -- 让 MR.drawMain 的云绘制不进瓦片缓存的 CPU 合成（半透明像素在
@@ -245,6 +248,7 @@ local function build(bridge, sh)
     function M.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile,
                         width, height, x, y)
         MapCache:reset()
+        mainTileView = nil
         local D = data()
         D.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile,
                    width, height, x, y)
@@ -254,6 +258,7 @@ local function build(bridge, sh)
     --- 载入场景 S* / D*
     function M.loadScene(sFile, tmpFile, num, width, height, dFile, dNum1, dNum2)
         MapCache:reset()
+        sceneTileViews, sceneEventViews = {}, {}
         local D = data()
         D.loadScene(sFile, tmpFile, num, width, height, dFile, dNum1, dNum2)
         recordSize("scene", D.getSceneSize and D.getSceneSize())
@@ -271,6 +276,8 @@ local function build(bridge, sh)
         BattleGroundCache:reset()
         battleMapVersion = 0
         battleGroundVersion = 0
+        battleTileView = nil
+        battleDrawCells = nil
         local D = data()
         D.loadBattle(idxFile, grpFile, mapId, num, width, height)
         recordSize("battle", D.getBattleSize and D.getBattleSize())
@@ -281,6 +288,9 @@ local function build(bridge, sh)
         MapCache:reset()
         BattleCache:reset()
         BattleGroundCache:reset()
+        sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
+        battleDrawCells = nil
+        mainTileView = nil
         data().unload()
     end
 
@@ -291,7 +301,22 @@ local function build(bridge, sh)
 
     --- 写主地图瓦片（buildingSort 的临时占用 + 立即恢复）
     function M.setTile(x, y, layer, value)
-        return data().setTile(x, y, layer, value)
+        local result = data().setTile(x, y, layer, value)
+        local rows = mainTileView and mainTileView[layer + 1]
+        if rows ~= nil then
+            local row = rows[y + 1]
+            if row == nil then
+                row = {}
+                rows[y + 1] = row
+            end
+            row[x + 1] = value
+        end
+        return result
+    end
+
+    function M._getMainTileView()
+        if mainTileView == nil then mainTileView = {} end
+        return mainTileView
     end
 
     --- 读场景瓦片（layer 0..5；sceneId < 0 静默返回 0）
@@ -301,6 +326,7 @@ local function build(bridge, sh)
 
     --- 写场景瓦片（layer 0..5）
     function M.setSceneTile(sceneId, x, y, layer, value)
+        sceneTileViews[sceneId] = nil
         -- 事件动画（instruct_27 的 SetD）会改场景瓦片 → 缓存脏标记
         -- （REQ-MC-004；下一帧 drawScene 全量重合成）
         MapCache.dirty = true
@@ -314,6 +340,7 @@ local function build(bridge, sh)
 
     --- 写场景事件字段（改完要 saveScene 才落盘）
     function M.setSceneEventData(sceneId, eventId, field, value)
+        sceneEventViews[sceneId] = nil
         -- **事件数据写入 → 缓存脏标记**（用户实测：客栈外景左侧横条带）：
         -- DtoSMap 每 4 帧对动态事件调 SetD(i,7,p3)（事件精灵图号随动画帧变），
         -- 事件精灵在 drawScene 的事件层按 D 数据绘制 —— 数据变了缓存不失效，
@@ -335,6 +362,8 @@ local function build(bridge, sh)
 
     --- 写战斗地图瓦片（layer 0..5）
     function M.setBattleTile(x, y, layer, value)
+        battleTileView = nil
+        battleDrawCells = nil
         local D = data()
         if D.getBattleTile(x, y, layer) ~= value then
             battleMapVersion = battleMapVersion + 1
@@ -347,11 +376,99 @@ local function build(bridge, sh)
 
     --- 把战斗地图某层整层填成给定值（回合开始清移动范围/命中效果）
     function M.clearBattleTile(layer, value)
+        battleTileView = nil
+        battleDrawCells = nil
         battleMapVersion = battleMapVersion + 1
         if layer == 0 then
             battleGroundVersion = battleGroundVersion + 1
         end
         return data().clearBattleTile(layer, value)
+    end
+
+    function M._getSceneTileView(sceneId)
+        local view = sceneTileViews[sceneId]
+        if view ~= nil then return view end
+        local D = data()
+        local size = D.getSceneSize and D.getSceneSize() or { w = 64, h = 64 }
+        view = {}
+        for layer = 0, 5 do
+            local rows = {}
+            for y = 0, (size.h or 64) - 1 do
+                local row = {}
+                for x = 0, (size.w or 64) - 1 do
+                    row[x + 1] = D.getSceneTile(sceneId, x, y, layer)
+                end
+                rows[y + 1] = row
+            end
+            view[layer + 1] = rows
+        end
+        sceneTileViews[sceneId] = view
+        return view
+    end
+
+    function M._getSceneEventView(sceneId, eventId)
+        local events = sceneEventViews[sceneId]
+        if events == nil then
+            events = {}
+            sceneEventViews[sceneId] = events
+        end
+        local view = events[eventId]
+        if view == nil then
+            local D = data()
+            view = {}
+            for field = 0, 10 do
+                view[field + 1] = D.getSceneEventData(sceneId, eventId, field)
+            end
+            events[eventId] = view
+        end
+        return view
+    end
+
+    function M._getBattleTileView()
+        if battleTileView ~= nil then return battleTileView end
+        local D = data()
+        local size = D.getBattleSize and D.getBattleSize() or { w = 64, h = 64 }
+        local view = {}
+        for layer = 0, 5 do
+            local rows = {}
+            for y = 0, (size.h or 64) - 1 do
+                local row = {}
+                for x = 0, (size.w or 64) - 1 do
+                    row[x + 1] = D.getBattleTile(x, y, layer)
+                end
+                rows[y + 1] = row
+            end
+            view[layer + 1] = rows
+        end
+        battleTileView = view
+        return view
+    end
+
+    function M.getBattleDrawCells()
+        if battleDrawCells ~= nil then return battleDrawCells end
+        local view = M._getBattleTileView()
+        local cells = {}
+        for y = 0, #view[1] - 1 do
+            local buildings, fighters, effects, pictures = view[2][y + 1], view[3][y + 1],
+                view[5][y + 1], view[6][y + 1]
+            for x = 0, #buildings - 1 do
+                local building, fighter = buildings[x + 1], fighters[x + 1]
+                local effect, picture = effects[x + 1], pictures[x + 1]
+                if building > 0 or (fighter >= 0 and picture >= 0) or effect > 0 then
+                    cells[#cells + 1] = {
+                        x = x, y = y, building = building,
+                        fighter = fighter, picture = picture, effect = effect,
+                    }
+                end
+            end
+        end
+        table.sort(cells, function(a, b)
+            local asum, bsum = a.x + a.y, b.x + b.y
+            if asum == bsum then return a.x - a.y < b.x - b.y end
+            return asum < bsum
+        end)
+        battleDrawCells = cells
+        return cells
     end
 
     --- 场景地图尺寸（map_render 的循环边界）
@@ -463,6 +580,7 @@ local function build(bridge, sh)
         lastX = nil, lastY = nil, lastPic = nil,
         lastScene = nil, lastOffX = nil, lastOffY = nil,
         dirty = false, image = nil, texture = nil, w = 0, h = 0,
+        nativeGpu = true, gpuKey = "main_map",
     }
 
     --- 缓存是否启用（CONFIG.MapCache = 0 可关；默认开）
@@ -487,6 +605,18 @@ local function build(bridge, sh)
         self.pendingTexList = nil
         self.pendingKey = nil
         self.pendingNext = nil
+        self.dynamicSignature = nil
+    end
+
+    function MapCache:advanceGpu()
+        if self.gpuCaptured then
+            self.gpuReady = true
+            self.gpuCaptured = false
+        elseif self.nativeGpu and not self.gpuActive and self.texture ~= nil then
+            self.gpuRetries = (self.gpuRetries or 0) + 1
+            self.texture, self.image = nil, nil
+            if self.gpuRetries > 2 then self.nativeGpu = false end
+        end
     end
 
     --- 确保缓存表面（屏幕尺寸变化时重建）
@@ -737,11 +867,11 @@ local function build(bridge, sh)
         return true
     end
 
-    function MapCache:drawQuad()
+    function MapCache:drawQuad(offsetX, offsetY)
         local node = bridge.node()
         if node and self.texture then
-            node:draw_texture_rect(self.texture, Rect2(0, 0, self.w, self.h),
-                false, Color(1, 1, 1, 1))
+            node:draw_texture_rect(self.texture, Rect2(offsetX or 0, offsetY or 0,
+                self.w, self.h), false, Color(1, 1, 1, 1))
         end
     end
 
@@ -767,7 +897,10 @@ local function build(bridge, sh)
         self.lastV1, self.lastV2, self.lastV3 = nil, nil, nil
         self.lastVersion = nil
         self.seenVersion = nil
+        self.lastDrawSignature = nil
+        self.stableFrames = 0
         self.lastW, self.lastH = nil, nil
+        self.slideFrames = 0
     end
 
     function BattleCache:advance()
@@ -796,6 +929,7 @@ local function build(bridge, sh)
         -- 路线）会编译成全局读 —— 严格全局模式下抛 "undeclared variable
         -- MR"（2026-11-28 实测 fatalCount=1089 的三处错误之一）。
         local MR = mapRender()
+        MapCache:advanceGpu()
         -- 视口缓存路线（REQ-MC-001）：命中帧 1 个 quad；镜头移动全量重合成；
         -- 仅主角贴图帧变化时只重合成主角区域。CONFIG.MapCache=0 走原路线。
         --
@@ -813,7 +947,6 @@ local function build(bridge, sh)
             local moved = (playerX ~= MapCache.lastX) or (playerY ~= MapCache.lastY)
             local picChanged = (playerPic ~= MapCache.lastPic)
             local w, h = bridge.width(), bridge.height()
-            local cx, cy = math.floor(w / 2), math.floor(h / 2)
             local needFull = moved or MapCache.dirty or not MapCache.texture
             -- **云不进缓存**（2026-11-28 实测 MMAP 缓存diff diff=3957px）：
             -- 云帧有大量**半透明**像素（软边），capture 的 CPU 合成走
@@ -839,22 +972,27 @@ local function build(bridge, sh)
                     MapCache.lastX, MapCache.lastY, MapCache.lastPic =
                         playerX, playerY, playerPic
                     MapCache:drawQuad()
+                    if MapCache.gpuActive and not MapCache.gpuReady then
+                        MR.drawMain(playerX, playerY, playerPic)
+                    end
                     M.drawClouds(playerX, playerY)   -- 云实时画在缓存之上
                     return
                 end
             elseif picChanged then
-                -- 主角区域：南向多扩 ~370px（精灵只向上延伸，南侧建筑探入
-                -- 主角区域，不扩会被区域重合成抹掉 —— 见 ADR-MC-3 说明）
+                -- GPU 的 UPDATE_ONCE 会清空整张缓存，不能沿用 CPU 的区域重合成。
                 local captured = false
                 withCloudsSuppressed(function()
-                    captured = MapCache:capture({ cx - 160, cy - 224, cx + 160, cy + 370 }, function()
+                    captured = MapCache:capture({ 0, 0, w, h }, function()
                         MR.drawMain(playerX, playerY, playerPic)
                     end)
                 end)
                 if captured then
                     MapCache.lastPic = playerPic
                     MapCache:drawQuad()
-                    M.drawClouds(playerX, playerY)   -- 云实时画在缓存之上
+                    if MapCache.gpuActive and not MapCache.gpuReady then
+                        MR.drawMain(playerX, playerY, playerPic)
+                    end
+                    M.drawClouds(playerX, playerY)
                     return
                 end
             else
@@ -870,6 +1008,7 @@ local function build(bridge, sh)
     --- 绘制场景地图（地面层 → 建筑/空中/事件/主角，两趟循环）
     function M.drawScene(sceneId, x, y, offX, offY, playerPic)
         local MR = mapRender()
+        MapCache:advanceGpu()
         if type(MR.drawScene) ~= "function" then
             error("map_render.drawScene missing", 2)
         end
@@ -892,6 +1031,16 @@ local function build(bridge, sh)
                     sceneId, x, y, offX, offY, playerPic, tostring(changed)))
             end
             if changed or not MapCache.texture then
+                local dynamicOnly = MapCache.texture ~= nil and sceneId == MapCache.lastScene
+                    and not MapCache.dirty
+                    and (rawget(_G, "CONFIG") or {}).SMapDynamicDirect ~= false
+                local signature = table.concat({ x, y, offX, offY, playerPic }, ":")
+                if dynamicOnly and MapCache.dynamicSignature ~= signature then
+                    MapCache.dynamicSignature = signature
+                    MR.drawScene(sceneId, x, y, offX, offY, playerPic)
+                    return
+                end
+                MapCache.dynamicSignature = nil
                 if MapCache:capture({ 0, 0, w, h }, function()
                     MR.drawScene(sceneId, x, y, offX, offY, playerPic)
                 end) then
@@ -901,6 +1050,9 @@ local function build(bridge, sh)
                     MapCache.lastOffX, MapCache.lastOffY = offX, offY
                     MapCache.lastPic = playerPic
                     MapCache:drawQuad()
+                    if MapCache.gpuActive and not MapCache.gpuReady then
+                        MR.drawScene(sceneId, x, y, offX, offY, playerPic)
+                    end
                     return
                 end
             else
@@ -911,6 +1063,22 @@ local function build(bridge, sh)
         MR.drawScene(sceneId, x, y, offX, offY, playerPic)
     end
 
+    local function battle_cache_shift_offset(oldX, oldY, x, y)
+        local dx = (oldX or x) - x
+        local dy = (oldY or y) - y
+        local cfg = rawget(_G, "CONFIG") or {}
+        return (cfg.XScale or 32) * (dx - dy), (cfg.YScale or 18) * (dx + dy)
+    end
+
+    --- 平移复用旧贴图的安全上限（格数）：缓存只覆盖上一帧的可视区，
+    --- 镜头跳太远会在屏幕边缘露出没画过的黑边。超过就老实重画。
+    local MAX_STALE_SHIFT = 2
+    local function battle_cache_shift_ok(oldX, oldY, x, y)
+        if oldX == nil or oldY == nil then return x == nil or y == nil end
+        return math.abs(oldX - x) <= MAX_STALE_SHIFT
+            and math.abs(oldY - y) <= MAX_STALE_SHIFT
+    end
+
     local function drawCachedBattleGround(MR, x, y)
         local version = battleGroundVersion
         local w, h = bridge.width(), bridge.height()
@@ -919,6 +1087,11 @@ local function build(bridge, sh)
             or BattleGroundCache.lastVersion ~= version
             or BattleGroundCache.dirty or not BattleGroundCache.texture
         local cacheHit = not changed
+        local oldGroundX, oldGroundY = BattleGroundCache.lastX, BattleGroundCache.lastY
+        local had_ground = BattleGroundCache.texture ~= nil
+            and BattleGroundCache.lastVersion == version
+            and BattleGroundCache.lastW == w and BattleGroundCache.lastH == h
+            and battle_cache_shift_ok(oldGroundX, oldGroundY, x, y)
         if changed then
             cacheHit = BattleGroundCache:capture({ 0, 0, w, h }, function()
                 MR.drawBattleGround(x, y)
@@ -930,11 +1103,39 @@ local function build(bridge, sh)
                 BattleGroundCache.lastVersion = version
             end
         end
-        if cacheHit and (not BattleGroundCache.gpuActive or BattleGroundCache.gpuReady) then
-            BattleGroundCache:drawQuad()
+        if cacheHit and (not BattleGroundCache.gpuActive or BattleGroundCache.gpuReady
+                or had_ground) then
+            if BattleGroundCache.gpuActive and not BattleGroundCache.gpuReady
+                    and had_ground then
+                local ox, oy = battle_cache_shift_offset(
+                    oldGroundX, oldGroundY, x, y)
+                BattleGroundCache:drawQuad(ox, oy)
+            else
+                BattleGroundCache:drawQuad()
+            end
         else
             MR.drawBattleGround(x, y)
         end
+    end
+
+    local function battle_overlay_matches(cache, flag, x, y, w, h, v1, v2, v3)
+        return cache ~= nil and cache.texture ~= nil
+            and cache.lastFlag == flag and cache.lastX == x and cache.lastY == y
+            and cache.lastW == w and cache.lastH == h
+            and cache.lastV1 == v1 and cache.lastV2 == v2
+            and cache.lastV3 == v3
+    end
+
+    --- 「镜头平移后仍可复用」判定：flag/尺寸/附加参数与瓦片版本一致，
+    --- 仅镜头 (x,y) 变化 —— 此时旧贴图整张按等距投影平移即为正确画面，
+    --- 可省掉一次全量 overlay 重绘（真机一次约 200ms）。
+    local function battle_overlay_stale(cache, flag, w, h, v1, v2, v3, version)
+        return cache ~= nil and cache.texture ~= nil
+            and cache.lastFlag == flag
+            and cache.lastW == w and cache.lastH == h
+            and cache.lastV1 == v1 and cache.lastV2 == v2
+            and cache.lastV3 == v3
+            and cache.lastVersion == version
     end
 
     --- 绘制战斗地图（flag 0..5 见 map_render.drawBattle 的注释）
@@ -963,15 +1164,28 @@ local function build(bridge, sh)
             end
         end
         BattleCache.seenVersion = version
-        if BattleCache.pendingPayload ~= nil and BattleCache:advance() then
-            local key = BattleCache.pendingKey
-            BattleCache.pendingKey = nil
-            BattleCache.dirty = false
-            BattleCache.lastFlag = key.flag
-            BattleCache.lastX, BattleCache.lastY = key.x, key.y
-            BattleCache.lastW, BattleCache.lastH = key.w, key.h
-            BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = key.v1, key.v2, key.v3
-            BattleCache.lastVersion = key.version
+        local overlayOldX, overlayOldY = BattleCache.lastX, BattleCache.lastY
+        local overlayStale = battle_overlay_stale(
+            BattleCache, flag, w, h, v1, v2, v3, version)
+            and battle_cache_shift_ok(overlayOldX, overlayOldY, x, y)
+        local pending_ready = false
+        if BattleCache.pendingPayload ~= nil then
+            pending_ready = BattleCache:advance()
+            if pending_ready then
+                local key = BattleCache.pendingKey
+                BattleCache.pendingKey = nil
+                BattleCache.dirty = false
+                BattleCache.lastFlag = key.flag
+                BattleCache.lastX, BattleCache.lastY = key.x, key.y
+                BattleCache.lastW, BattleCache.lastH = key.w, key.h
+                BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = key.v1, key.v2, key.v3
+                BattleCache.lastVersion = key.version
+            elseif overlayStale then
+                drawCachedBattleGround(MR, x, y)
+                local ox, oy = battle_cache_shift_offset(overlayOldX, overlayOldY, x, y)
+                BattleCache:drawQuad(ox, oy)
+                return
+            end
         end
         if flag == 0 or flag == 5 then
             local hit = BattleCache.texture and BattleCache.lastVersion == version
@@ -985,14 +1199,25 @@ local function build(bridge, sh)
                 BattleCache:drawQuad()
                 return
             end
-            -- 地面已由 BattleGroundCache 单独缓存；这里只捕获透明覆盖层，
-            -- 避免每张静态战斗帧把 6000+ 地面格重复合成一次。
-            if BattleCache.pendingPayload == nil then
+            local signature = table.concat({ version, x, y, w, h, flag, v1, v2, v3 }, ":")
+            if BattleCache.lastDrawSignature == signature then
+                BattleCache.stableFrames = (BattleCache.stableFrames or 0) + 1
+            else
+                BattleCache.lastDrawSignature = signature
+                BattleCache.stableFrames = 1
+            end
+            -- 3 帧（真机 ~115ms）静止才捕获：行走 burst 的 50ms 步进间隙
+            -- 不再触发 239ms 级的捕获尖峰，菜单思考等长静帧仍会落缓存。
+            if BattleCache.stableFrames >= 3 and BattleCache.pendingPayload == nil then
                 BattleCache.deferCapture = true
                 BattleCache.pendingKey = {
                     flag = flag, x = x, y = y, w = w, h = h,
                     v1 = v1, v2 = v2, v3 = v3, version = version,
                 }
+                local overlayOldX, overlayOldY = BattleCache.lastX, BattleCache.lastY
+                local had_overlay = battle_overlay_stale(
+                    BattleCache, flag, w, h, v1, v2, v3, version)
+                    and battle_cache_shift_ok(overlayOldX, overlayOldY, x, y)
                 local captured = BattleCache:capture({ 0, 0, w, h }, function()
                     MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
                 end)
@@ -1006,7 +1231,11 @@ local function build(bridge, sh)
                     BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = v1, v2, v3
                     BattleCache.lastVersion = version
                     drawCachedBattleGround(MR, x, y)
-                    if not BattleCache.gpuActive or BattleCache.gpuReady then
+                    if BattleCache.gpuActive and not BattleCache.gpuReady
+                            and had_overlay then
+                        local ox, oy = battle_cache_shift_offset(overlayOldX, overlayOldY, x, y)
+                        BattleCache:drawQuad(ox, oy)
+                    elseif not BattleCache.gpuActive or BattleCache.gpuReady then
                         BattleCache:drawQuad()
                     else
                         MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
@@ -1016,6 +1245,26 @@ local function build(bridge, sh)
                     BattleCache.pendingKey = nil
                 end
             end
+        end
+        -- 行走动画帧：瓦片版本变了（角色每步都改层2/5）但其余参数一致、
+        -- 镜头平移 ≤ MAX_STALE_SHIFT 时，先按平移复用旧覆盖层贴图
+        -- （姿态滞后 ≤2 帧），限制真机每帧 ~200ms 的全量 overlay 重绘。
+        if flag == 0 or flag == 5 then
+            local slide_base = BattleCache.texture ~= nil
+                and BattleCache.lastFlag == flag
+                and BattleCache.lastW == w and BattleCache.lastH == h
+                and BattleCache.lastV1 == v1 and BattleCache.lastV2 == v2
+                and BattleCache.lastV3 == v3
+                and battle_cache_shift_ok(overlayOldX, overlayOldY, x, y)
+            if slide_base and (BattleCache.slideFrames or 0) < 2 then
+                BattleCache.slideFrames = (BattleCache.slideFrames or 0) + 1
+                drawCachedBattleGround(MR, x, y)
+                local sx, sy = battle_cache_shift_offset(
+                    overlayOldX, overlayOldY, x, y)
+                BattleCache:drawQuad(sx, sy)
+                return
+            end
+            BattleCache.slideFrames = 0
         end
         drawCachedBattleGround(MR, x, y)
         MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
