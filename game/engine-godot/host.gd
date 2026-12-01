@@ -1,16 +1,76 @@
 extends Node2D
 
+const CACHE_MULTIMESH_SHADER := preload("res://engine-godot/cache_multimesh.gdshader")
+
 class CacheCanvas extends Node2D:
 	var commands: Array = []
 	var opaque := false
 	var cache_size := Vector2i.ZERO
+	var _batch_nodes: Array[MultiMeshInstance2D] = []
+
+	func set_commands(value: Array) -> void:
+		commands = value
+		var runs: Array = []
+		var current = null
+		for command in commands:
+			if command == null:
+				continue
+			var texture: Texture2D = command[0]
+			if current == null or current.texture != texture:
+				current = { "texture": texture, "items": [] }
+				runs.append(current)
+			current.items.append(command)
+		for i in range(runs.size()):
+			var run = runs[i]
+			var node: MultiMeshInstance2D
+			if i < _batch_nodes.size():
+				node = _batch_nodes[i]
+			else:
+				node = MultiMeshInstance2D.new()
+				node.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+				var material := ShaderMaterial.new()
+				material.shader = CACHE_MULTIMESH_SHADER
+				node.material = material
+				var multimesh := MultiMesh.new()
+				multimesh.transform_format = MultiMesh.TRANSFORM_2D
+				multimesh.use_colors = true
+				multimesh.use_custom_data = true
+				multimesh.mesh = QuadMesh.new()
+				node.multimesh = multimesh
+				add_child(node)
+				_batch_nodes.append(node)
+			node.visible = true
+			node.texture = run.texture
+			var multimesh: MultiMesh = node.multimesh
+			var items: Array = run.items
+			# instance_count 只增不减（扩容 = 重新分配缓冲），实际提交条数交给
+			# visible_instance_count —— 战斗每回合重建缓存，省掉反复 malloc。
+			if multimesh.instance_count < items.size():
+				multimesh.instance_count = items.size()
+			multimesh.visible_instance_count = items.size()
+			var tex_w := float(run.texture.get_width())
+			var tex_h := float(run.texture.get_height())
+			(node.material as ShaderMaterial).set_shader_parameter(
+				"tex_size", Vector2(tex_w, tex_h))
+			for j in range(items.size()):
+				var command = items[j]
+				var rect: Rect2 = command[1]
+				var source: Rect2 = command[2]
+				var transform := Transform2D(0.0, rect.size, 0.0,
+					rect.position + rect.size * 0.5)
+				multimesh.set_instance_transform_2d(j, transform)
+				multimesh.set_instance_color(j, command[3])
+				# custom_data 放像素单位源矩形：非 2 的幂图集（2042x1989）下
+				# CPU 归一化会在 float32 里丢精度，GPU 反乘后 floor 少一个纹素。
+				multimesh.set_instance_custom_data(j, Color(
+					source.position.x, source.position.y,
+					source.size.x, source.size.y))
+		for i in range(runs.size(), _batch_nodes.size()):
+			_batch_nodes[i].visible = false
 
 	func _draw() -> void:
 		if opaque:
 			draw_rect(Rect2(0, 0, cache_size.x, cache_size.y), Color.BLACK)
-		for command in commands:
-			if command != null:
-				draw_texture_rect_region(command[0], command[1], command[2], command[3])
 
 # Godot 宿主 —— 把 Godot 的能力桥接给 Lua，并驱动 Lua 的每帧循环。
 #
@@ -419,7 +479,7 @@ func _cache_render(cache_key: String, b64: String, textures: Array, opaque: bool
 		if sw == 0xFFFF or sh == 0xFFFF:
 			source_rect = Rect2(0, 0, texture.get_width(), texture.get_height())
 		commands[i] = [texture, Rect2(x, y, w, h), source_rect, col]
-	canvas.commands = commands
+	canvas.set_commands(commands)
 	canvas.opaque = opaque
 	viewport.transparent_bg = not opaque
 	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
