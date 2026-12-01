@@ -270,6 +270,13 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
     return fired
 end
 
+function VirtualPad.isHeld(action)
+    for _, b in ipairs(buttons) do
+        if b.action == action then return b.pressed == true end
+    end
+    return false
+end
+
 --- 清空按下状态（场景切换等）
 function VirtualPad.reset()
     for _, b in ipairs(buttons) do

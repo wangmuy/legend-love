@@ -94,6 +94,34 @@ func _ready() -> void:
 	check(anim.size() >= 2 and anim[1] == "5.0", "animation-final-frame", str(animation))
 	check(anim.size() >= 3 and float(anim[2]) < 50.0, "wall-clock-consistency", str(animation))
 
+	var walking = eval_lua("""
+		local SA = require('framework.sprite_anim')
+		local AD = require('framework.animation_defs')
+		local GH = require('framework.game_hooks')
+		if not SA.getSequence('person.walk.up') then
+			AD.defineAll({myStartPic = CC.MyStartPic, boatStartPic = CC.BoatStartPic, walkFps = 20})
+		end
+		local oldDir, oldH, oldSeq = JY.Base['人方向'], __walkAnimHandle, __walkAnimSeqId
+		JY.Base['人方向'] = 0
+		__walkAnimHandle, __walkAnimSeqId = nil, nil
+		local started = GH.advanceWalkAnim()
+		local frames, unique = {}, {}
+		for step = 1, 5 do
+			SA.update(0.06)
+			local frame = GH.getMyPic()
+			frames[#frames + 1] = tostring(frame)
+			unique[frame] = true
+		end
+		local count = 0
+		for _ in pairs(unique) do count = count + 1 end
+		JY.Base['人方向'] = oldDir
+		__walkAnimHandle, __walkAnimSeqId = oldH, oldSeq
+		return tostring(started) .. '|' .. count .. '|' .. table.concat(frames, ',')
+	""")
+	var walk_parts = str(walking).split("|")
+	check(walk_parts.size() == 3 and walk_parts[0] == "true" and int(walk_parts[1]) >= 3,
+		"walk-frame-chain-advances", str(walking))
+
 	eval_lua("__ANDROID_TOUCH.count = 0 __ANDROID_TOUCH.repeats = 0 __ANDROID_TOUCH.firstRepeat = false")
 	var start_msec := Time.get_ticks_msec()
 	var start_frame: int = host.get("_frame")
@@ -124,6 +152,22 @@ func _ready() -> void:
 	var tap_parts = tap.split("|")
 	check(tap_parts.size() == 2 and tap_parts[0] == "1" and tap_parts[1] == "0", "touch-repress-delay", tap)
 
+	var direction_held := str(eval_lua("""
+		local VP = require('framework.virtual_pad')
+		local x, y = VP.buttonCenter(VP.getLayout()[1], EngineAPI.render.getWidth(), EngineAPI.render.getHeight())
+		VP.update({{id = 99, x = x, y = y}}, EngineAPI.render.getWidth(), EngineAPI.render.getHeight(),
+			EngineAPI.time.getTimeSeconds(), function() end)
+		return tostring(VP.isHeld('ui.up'))
+	"""))
+	var direction_released := str(eval_lua("""
+		local VP = require('framework.virtual_pad')
+		VP.update({}, EngineAPI.render.getWidth(), EngineAPI.render.getHeight(),
+			EngineAPI.time.getTimeSeconds(), function() end)
+		return tostring(VP.isHeld('ui.up'))
+	"""))
+	check(direction_held == "true", "direction-held-state", direction_held)
+	check(direction_released == "false", "direction-released-state", direction_released)
+
 	var elapsed_ms := maxi(1, Time.get_ticks_msec() - start_msec)
 	var frames: int = host.get("_frame") - start_frame
 	result_lines.append("device=%s" % str(eval_lua("return EngineAPI.system.getOS()")))
@@ -131,6 +175,7 @@ func _ready() -> void:
 	result_lines.append("heldMs=%d" % elapsed_ms)
 	result_lines.append("holdFps=%.1f" % (float(frames) * 1000.0 / float(elapsed_ms)))
 	result_lines.append("held=%s" % held)
+	result_lines.append("walk=%s" % walking)
 	result_lines.append("tap=%s" % tap)
 	finish(0)
 

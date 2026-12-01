@@ -452,6 +452,74 @@ Host → EngineAPI → VirtualPad → InputManager 链路发送 `InputEventScree
 - 桌面与真机验证完成后仍有已知 LuaState/Time 关停缺陷 exit 139；断言已完整输出，
   不影响本轮输入、动画与 APK 校验结论。
 
+### 2.12 战斗缓存 MultiMesh 批渲染与像素一致性修复（2026-12-01）
+
+#### 战斗慢根因回顾
+
+真机战斗一帧里覆盖层（人物/特效/选格符）大量走 `draw_texture_rect_region` 立即模式，
+每次地形变化还要整屏 GPU 回读重建缓存；90 帧混合采样中出现约 15 次全量覆盖层重绘
+（单次 ~224 ms）与 3 次缓存回读（单次 ~299 ms），把平均帧率压到 25.8 fps、最长卡顿 686 ms。
+
+#### 修复一：缓存画布改 MultiMesh 批量提交
+
+`BattleGroundCache` / `BattleCache` 两块持久 SubViewport 的 `CacheCanvas` 不再逐条
+`draw_texture_rect_region`，而是把 22 字节绘制命令解码后一次性写入
+MultiMeshInstance2D（QuadMesh + `cache_multimesh.gdshader`），每帧只重建实例数组。
+同时 `map.lua` 增加平移陈旧复用：视口滚动 ≤2 瓦片（`MAX_STALE_SHIFT=2`）时直接按
+`(XScale*(dx-dy), YScale*(dx+dy))` 偏移复用旧缓存，避免每步整屏回读。
+
+#### 修复二：compatibility 渲染器的线性采样
+
+回归出现 4 个 `WMAP缓存diff` 像素门失败（差异 ~43 万像素）。二分 + 隔离微测试定位到
+两个叠加根因：
+
+1. **gl_compatibility 下 ShaderMaterial 的采样恒为线性过滤**——节点
+   `texture_filter=NEAREST` 和 shader 里 `filter_nearest` sampler hint 都不生效，
+   与立即模式的逐像素 NEAREST 不一致。修复：shader 片元里手动
+   `texture(TEXTURE, (floor(p)+0.5)/tex_size)` 吸附到纹素中心。
+2. **非 2 幂图集（战斗 2042×1989）上的归一化精度丢失**——CPU 侧 `src/tex_w`
+   归一化的源矩形经 float32 到 GPU 反乘后 floor 少一个纹素，整个地面缓存 +1px 错位。
+   修复：`INSTANCE_CUSTOM` 直接传像素单位源矩形。
+
+另外 `textureSize(TEXTURE,0)` 在 canvas_item + gl_compatibility 下返回垃圾值
+（差异率 94%），改为 CPU 侧 `set_shader_parameter("tex_size", ...)` 显式传入。
+
+#### 桌面回归结果
+
+- `--battle` 完整验证：**断言 33 PASS / 0 FAIL，10 张截图，FATAL=0**，
+  4 个 `WMAP缓存diff@*` 像素门全过（缓存 vs 直绘逐像素一致）。
+- 战斗混合帧率 **46.6 fps**（frame=21.46ms, draw_calls=7, prim=1658），
+  稳定帧率 **62.0 fps**（frame=16.12ms, draw_calls=17, prim=206）。
+- 完整 Lua 回归：**4591/4591 PASS，0 FAIL**。
+
+#### 修复三：行走期 overlay 平移复用（slide reuse）
+
+真机第一轮复测（仅 MultiMesh + ≤2 格 stale 平移）：混合 26.0 fps、稳定 46.1 fps、
+p50=20.9ms —— 典型帧已与桌面持平，但均值被少量尖峰拖低：90 帧混合采样里仍有
+15 次直接 overlay 全量重绘（行走每步 `battleMapVersion` 必变，版本相等门失效）
+与 3 次 BattleCache 捕获（239ms/次）。
+
+针对性改动：
+
+1. `drawBattle` 回退路径新增 slide reuse —— 版本不同但 flag/尺寸/附加参数一致且
+   镜头平移 ≤2 格时，先按平移复用旧覆盖层（姿态滞后 ≤2 帧后强制刷新，
+   `slideFrames` 计数，`reset()` 清零）。
+2. 稳定捕获阈值 `stableFrames ≥ 2` 提至 `≥ 3`，避开 50ms/步的行走 burst 间隙。
+
+#### 真机（MI MAX 2）结果
+
+基线（2026-11-30）：混合 25.8 fps、最长帧 686 ms。
+
+| 轮次 | 混合 fps | 稳定 fps | p50 | p90 | max | 断言 |
+|------|---------|---------|-----|-----|-----|------|
+| MultiMesh+stale 平移 | 26.0 | 46.1 | 20.9ms | 29.7ms | 618ms | 33 PASS / 0 FAIL |
+| + slide reuse | **31.2** | **52.6** | **16.9ms** | 26.8ms | 633ms | 33 PASS / 0 FAIL |
+
+slide reuse 轮：`battle n=2 total=457ms`、`ground n=1 total=242ms`，
+`全程无 FATAL fatalCount=0`，4 个 `WMAP缓存diff@*` 像素门全部逐像素一致，
+截图 10 张均非黑屏（标题 12.9%、开场后 75.7% 非黑像素）。
+典型帧 16.9ms 已接近 60fps；残余 max 尖峰集中在开战首帧地面重建与地形变化捕获。
+
 ## 3. 发现的问题
 
 ### 问题 #1（严重，引擎侧）：进程退出必段错误，退出码 139

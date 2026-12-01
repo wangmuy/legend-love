@@ -1164,7 +1164,19 @@ return __VERIFY.perfReset()
 			lua_str("return tostring(__battleCacheStats.ground.quadN)"),
 			lua_str("return tostring(__VERIFY.drawHandle)")])
 		check("战斗稳定帧率 ≥ 45fps", idle.fps >= 45.0, "fps=%.1f" % idle.fps)
+		lua_eval("""
+local Boot = require('framework.boot')
+rawset(_G, '__battleDiffSavedBootUpdate', Boot.update)
+Boot.update = function() end
+return true
+""")
 		await cache_diff_check("WMAP缓存diff@我方回合")
+		lua_eval("""
+local Boot = require('framework.boot')
+Boot.update = rawget(_G, '__battleDiffSavedBootUpdate')
+rawset(_G, '__battleDiffSavedBootUpdate', nil)
+return true
+""")
 		# 移动范围回归：选格与人物必须使用同一镜头相对投影。
 		lua_eval("""
 	local V = rawget(_G, '__VERIFY')
@@ -1438,8 +1450,66 @@ func drain_dialogue(budget_ms: int) -> bool:
 		budget_ms, n, lua_state_line()])
 	return false
 
+## 缓存是否还在「过渡态」：GPU capture 还没出图（gpuCaptured）、CPU 分块
+## 还没消费完（pendingPayload）、或版本没追平（lastVersion ~= seenVersion）。
+## 过渡帧画的是上一张贴图，与直绘帧必然不同 → diff 门前要先等它 idle。
+##
+## ⚠ 本文件会把 EA.map.drawBattle / drawMain / drawScene 换成计时包装闭包，
+## 缓存对象因此挂在**包装函数的 upvalue 里**（mapDraw 等），必须递归展开，
+## 否则一层都找不到缓存、永远报 idle（实测踩过）。
+const CACHE_BUSY_LUA := """
+local EA = rawget(_G, 'EngineAPI')
+if not EA or not EA.map then return 'idle' end
+local names = { MapCache = true, BattleCache = true, BattleGroundCache = true }
+local seen, busy = {}, false
+local function walk(fn, depth)
+	if depth > 3 or type(fn) ~= 'function' then return end
+	for i = 1, 80 do
+		local n, v = debug.getupvalue(fn, i)
+		if n == nil then break end
+		if names[n] then
+			if not seen[v] then
+				seen[v] = true
+				if v.pendingPayload ~= nil or v.gpuCaptured then busy = true end
+				if v.lastVersion ~= nil and v.seenVersion ~= nil
+					and v.lastVersion ~= v.seenVersion then busy = true end
+			end
+		elseif type(v) == 'function' then
+			walk(v, depth + 1)
+		end
+	end
+end
+for _, fn in ipairs({ EA.map.drawMain, EA.map.drawScene, EA.map.drawBattle }) do
+	walk(fn, 0)
+end
+if busy then return 'busy' end
+return 'idle|' .. tostring((function() local c = 0 for _ in pairs(seen) do c = c + 1 end return c end)())
+"""
+
 ## REQ-MC-003 像素 diff 门：缓存帧 vs 直接路线帧必须逐像素一致。
 ## 期间冻结云层（云每帧漂移会造成云像素的假差异）。
+##
+## **必须先等缓存落定**：capture 进行中的那一帧画的是上一张贴图（真机上
+## 省掉一次全量重绘，见 map.lua 的 battle_cache_shift_*），与直绘帧必然不同。
+## busy 判定在帧绘制之后读取，读到 idle 时下一帧必定走命中分支（命中后不再
+## 触发 capture），因此 idle 之后再截帧就是「稳定缓存帧」。
+func cache_settled() -> bool:
+	var last := ""
+	for _i in range(240):
+		last = lua_str(CACHE_BUSY_LUA)
+		if last.begins_with("idle"):
+			if not _cacheSettleLogged:
+				_cacheSettleLogged = true
+				verify_print("*[VERIFY]* 缓存落定探针: ", last)
+			return true
+		await get_tree().process_frame
+	verify_print("*[VERIFY]* 缓存 240 帧内未落定（diff 帧可能含过渡贴图） last=%s" % last)
+	return false
+
+var _cacheSettleLogged := false
+
+var _diffDumpSeq := 0
+
 func cache_diff_check(tag: String) -> void:
 	# **云先冻结再截 A**：云 40ms 一漂，A/B 之间不冻结会有 ~800px 的假差异
 	# （实测 MMAP 缓存diff diff=877 px，全是云的位置差）。
@@ -1455,6 +1525,7 @@ func cache_diff_check(tag: String) -> void:
 	# 遗漏；仍非 0 → capture 与直绘的渲染差异。
 	if OS.get_environment("DIFF_FRESH") == "1":
 		lua_eval("return rawget(_G, 'EngineAPI').map._mapCacheReset()")
+	await cache_settled()
 	await RenderingServer.frame_post_draw
 	var a: Image = get_viewport().get_texture().get_image()
 	var cloudA := lua_str("return __VERIFY.cloudDump()")
@@ -1477,6 +1548,10 @@ func cache_diff_check(tag: String) -> void:
 	if a.get_data() == b.get_data():
 		check(tag + " 缓存vs直接 逐像素一致", true, "%dx%d" % [a.get_width(), a.get_height()])
 	else:
+		if OS.get_environment("DIFF_DUMP") == "1":
+			_diffDumpSeq += 1
+			a.save_png("res://engine-godot/verify_shots/diffA_%02d.png" % _diffDumpSeq)
+			b.save_png("res://engine-godot/verify_shots/diffB_%02d.png" % _diffDumpSeq)
 		var diff := 0
 		var da: PackedByteArray = a.get_data()
 		var db: PackedByteArray = b.get_data()
