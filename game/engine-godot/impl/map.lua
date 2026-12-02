@@ -972,11 +972,10 @@ local function build(bridge, sh)
 
     BattleAnimDynCache = setmetatable({
         opaque = false,
+        -- CPU 路径：每帧重合成深度带内的全部格。实测 GPU 路径（MultiMesh
+        -- 每帧重建实例数组）在真机反而更慢（8fps vs 12fps），因为 890 次
+        -- cache_render 命令解码 + 实例重建比 GDScript 侧 blend 更贵。
         nativeGpu = false, gpuKey = "battle_anim_dyn",
-        -- **GDScript 批 + base64**：深度带分割后载荷只有 ~170 条（~3.7KB），
-        -- base64 往返只要 ~2.5ms；而 Lua 原生 blend 循环每条都要
-        -- Image.blend_rect + Vector2i 两次跨语言调用（~340 次，真机 ~15ms）。
-        -- 载荷变小之后，**一次跨语言调用**反而比几百次便宜。
         nativeBlend = true,
         maskBinary = true,
         smallSurface = true,

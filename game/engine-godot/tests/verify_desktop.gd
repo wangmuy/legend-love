@@ -2826,6 +2826,41 @@ function V.microbench(n)
 	--   4416 次真画 ≈ (58.5ms - 15.0ms) = 43.5ms → ≈9.8µs/次
 	-- （其中 Rect2+Color 构造约 2.3µs，来自下面两项微基准）
 	bench("lua_noop", function(i) local x = i * 2 end)
+
+	-- ===== 真机武功动画的关键路径成本（本轮新增）=====
+	-- 1) 跨语言调用自身：EA.time.getTime() 每次都是一次 Lua->C++ 边界
+	bench("EA.time.getTime", function(i) EA.time.getTime() end)
+	-- 2) 22B 载荷编码：drawHandle 每条精灵一次 string.char(22 args)
+	bench("string.char22", function(i)
+		string.char(i % 256, 0, i % 256, 0, 36, 0, 18, 0,
+			255, 255, 255, 255, i % 8, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	end)
+	-- 3) base64：真机武功一帧的载荷约 19.6KB
+	local big = string.rep(string.char(1, 2, 3, 4, 5, 6, 7, 10), 2500)
+	bench("b64encode_20KB", function(i) B.b64encode(big) end)
+	-- 4) Image.blend_rect：GDScript 合成路径每条精灵一次跨语言
+	local ImageRef = B.global("Image")
+	local Vector2iRef = B.global("Vector2i")
+	local Rect2iRef = B.global("Rect2i")
+	if ImageRef and Vector2iRef and Rect2iRef then
+		local okimg, dest = pcall(function()
+			return ImageRef.create and ImageRef.create(400, 300, false, 5)
+				or ImageRef:create(400, 300, false, 5)
+		end)
+		local okim2, src = pcall(function()
+			return ImageRef.create and ImageRef.create(36, 18, false, 5)
+				or ImageRef:create(36, 18, false, 5)
+		end)
+		if okimg and okim2 and dest and src then
+			local oksr, sr = pcall(function() return Rect2iRef(0, 0, 36, 18) end)
+			if oksr then
+				bench("Image.blend_rect", function(i)
+					local ok, v = pcall(function() return Vector2iRef(i % 100, i % 50) end)
+					if ok then dest.blend_rect(src, sr, v) end
+				end)
+			end
+		end
+	end
 	return table.concat(out, "  ")
 end
 
