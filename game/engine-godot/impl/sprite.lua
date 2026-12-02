@@ -50,7 +50,7 @@ local function build(Bridge, shared)
                 shared.frameImage[tex] = src.img
                 return src.img
             end
-            img = Image.create_from_data(src.w, src.h, false, Image.FORMAT_RGBA8,
+            img = Image:create_from_data(src.w, src.h, false, Image.FORMAT_RGBA8,
                 Bridge.toPBA(src.rgba))
             if img == nil then return nil end
             shared.frameImage[tex] = img
@@ -428,6 +428,23 @@ local function build(Bridge, shared)
         -- endBatch 自然空操作；若在 beginBatch 上拒绝，RenderBatch 会把
         -- 「不支持」永久缓存，真正要批处理的主地图就再也进不了批次）。
         if shared.drawLoop ~= true then return false end
+
+        -- **区域捕获时，clip 外的精灵连编码都省掉**（武功动画 flag=4 热路径）。
+        -- 缓存区域重合成（map.lua 的 capture(clip, ...)）会先 setClip(区域) 再跑
+        -- 绘制清单；此前 batchAppend 仍把全图 ~1600 片瓦片逐条 string.char 编码，
+        -- 到 consume 才按 clip 丢弃 —— Lua 侧（Godot 是纯 Lua 5.4，无 JIT）
+        -- 编码成本 10ms/帧白扔。这里按 clip 求交，完全在区域外的精灵直接不编码；
+        -- 跨边界的仍编码，由 consume/cacheBlend 做逐像素裁剪，输出逐位不变。
+        --
+        -- 注意用 shared.clip（capture 里 setClip 写入）而不是 shared.batchCapture
+        -- 是否存在：普通帧 UI 的 Cls 也会设 clip，行为一致（被裁掉的本来就不画）。
+        local clip = shared.clip
+        if clip ~= nil then
+            local cx, cy, cw, ch = clip.x, clip.y, clip.w, clip.h
+            if x >= cx + cw or x + w <= cx or y >= cy + ch or y + h <= cy then
+                return false
+            end
+        end
 
         -- **批次内只编码，不跨语言**（见上方 beginBatch 的性能数据）
         if batchActive then

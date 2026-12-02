@@ -571,7 +571,7 @@ end
 --   旧实现（`PicLoadCache`）里 black(0x4) 和 alpha(0x2) **独立**判断
 --   → a = 255/255 = 1；新实现（`drawHandle`）里 black 优先、alpha 忽略
 --   → 默认 a = 1。**两者像素结果相同**，所以迁移后不会变。
-local function drawBattlePart(flag, x, y, v1, v2, v3, part)
+local function drawBattlePart(flag, x, y, v1, v2, v3, part, skipDynamic, cellWindow)
     local EngineAPI = api()
     if not EngineAPI or not EngineAPI.map or not EngineAPI.render then return end
 
@@ -728,6 +728,13 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part)
             local visible = cell.building > 0
                 or (cell.fighter >= 0 and cell.picture >= 0)
                 or (flag == 4 and v3 >= 0 and cell.effect > 0)
+            if skipDynamic and ((xx == x and yy == y)
+                    or (flag == 4 and v3 >= 0 and cell.effect > 0)) then
+                visible = false
+            end
+            if cellWindow and (math.abs(dx) > cellWindow or math.abs(dy) > cellWindow) then
+                visible = false
+            end
             if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
                 and i >= istart and i <= iend then
                 local x1 = CONFIG.XScale * (dx - dy) + math.floor(CONFIG.Width / 2)
@@ -763,8 +770,8 @@ function MapRender.drawBattleGround(x, y)
     drawBattlePart(0, x, y, 0, 0, -1, "ground")
 end
 
-function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3)
-    drawBattlePart(flag, x, y, v1, v2, v3, "overlay")
+function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3, skipDynamic, cellWindow)
+    drawBattlePart(flag, x, y, v1, v2, v3, "overlay", skipDynamic, cellWindow)
 end
 
 --- 重置排序状态（测试用）

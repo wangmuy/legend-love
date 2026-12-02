@@ -208,8 +208,12 @@ local function build(bridge, sh)
     -- 装的元表）抛 "attempt read read to undeclared variable MapCache"
     -- （2026-11-28 实测：--inputdiag 冻结在 init 协程，boot 即死）。
     -- 定义处必须写 `MapCache = {...}` 而不是 `local MapCache = {...}`。
-    local MapCache, BattleCache, BattleGroundCache
+    local MapCache, BattleCache, BattleGroundCache, BattleAnimCache
     local battleMapVersion, battleGroundVersion = 0, 0
+    -- 几何版本：只在建筑/人物/效果格（层 1/2/4）变化时递增，**不含层 5 姿态**。
+    -- 武功动画（flag=4）每帧只改层 5 姿态与全局特效帧 v3，几何不变 ——
+    -- 据此判定动画缓存可复用，仅重合成动态区域（见 drawBattleAnimCached）。
+    local battleGeomVersion = 0
     local sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
     local battleDrawCells = nil
     local mainTileView = nil
@@ -274,8 +278,11 @@ local function build(bridge, sh)
         MapCache:reset()
         BattleCache:reset()
         BattleGroundCache:reset()
+        BattleAnimCache:reset()
+        BattleAnimDynCache:reset()
         battleMapVersion = 0
         battleGroundVersion = 0
+        battleGeomVersion = 0
         battleTileView = nil
         battleDrawCells = nil
         local D = data()
@@ -288,6 +295,8 @@ local function build(bridge, sh)
         MapCache:reset()
         BattleCache:reset()
         BattleGroundCache:reset()
+        BattleAnimCache:reset()
+        BattleAnimDynCache:reset()
         sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
         battleDrawCells = nil
         mainTileView = nil
@@ -370,6 +379,14 @@ local function build(bridge, sh)
             if layer == 0 then
                 battleGroundVersion = battleGroundVersion + 1
             end
+            -- 层2（战斗人编号）不是几何：WarSetPerson 每帧清层2 再写回同一批
+            -- 格子，ID 变但格子集合/建筑/特效不变。把它算进几何版本会让武功
+            -- 动画缓存 key 每帧变 → 永续全屏捕获（实测 32fps 的根因）。
+            -- 层2 写入落在新格子时 map_data 会置全量脏并重建稀疏表，
+            -- 那时若要刷缓存，flag=0/5 仍有 battleMapVersion 兜底。
+            if layer == 1 or layer == 4 then
+                battleGeomVersion = battleGeomVersion + 1
+            end
         end
         return D.setBattleTile(x, y, layer, value)
     end
@@ -381,6 +398,11 @@ local function build(bridge, sh)
         battleMapVersion = battleMapVersion + 1
         if layer == 0 then
             battleGroundVersion = battleGroundVersion + 1
+        end
+        -- 同 setBattleTile：层2 清写只是人物 ID 变更，不算几何变化
+        -- （WarSetPerson 每帧都做，否则武功动画缓存永远落不到区域复用）。
+        if layer == 1 or layer == 4 then
+            battleGeomVersion = battleGeomVersion + 1
         end
         return data().clearBattleTile(layer, value)
     end
@@ -444,31 +466,14 @@ local function build(bridge, sh)
         return view
     end
 
+    -- **必须委托给 map_data 的缓存版**：本文件前面（约 366 行）已有一个同名
+    -- 定义委托给 data().getBattleDrawCells()，但 Lua 后定义覆盖前定义 —— 此处
+    -- 旧实现每次都从 _getBattleTileView() 全量重建 6 层视图 + 排序。而
+    -- WarSetPerson 每帧清/写层2/5 → battleTileView 置 nil → 每帧全量重建
+    -- （真机 ~6ms/帧，武功动画 32fps 的主因）。map_data 版对层2/5 走
+    -- 「就地刷新 fighter/picture」快路径，几何不变时零重建。
     function M.getBattleDrawCells()
-        if battleDrawCells ~= nil then return battleDrawCells end
-        local view = M._getBattleTileView()
-        local cells = {}
-        for y = 0, #view[1] - 1 do
-            local buildings, fighters, effects, pictures = view[2][y + 1], view[3][y + 1],
-                view[5][y + 1], view[6][y + 1]
-            for x = 0, #buildings - 1 do
-                local building, fighter = buildings[x + 1], fighters[x + 1]
-                local effect, picture = effects[x + 1], pictures[x + 1]
-                if building > 0 or (fighter >= 0 and picture >= 0) or effect > 0 then
-                    cells[#cells + 1] = {
-                        x = x, y = y, building = building,
-                        fighter = fighter, picture = picture, effect = effect,
-                    }
-                end
-            end
-        end
-        table.sort(cells, function(a, b)
-            local asum, bsum = a.x + a.y, b.x + b.y
-            if asum == bsum then return a.x - a.y < b.x - b.y end
-            return asum < bsum
-        end)
-        battleDrawCells = cells
-        return cells
+        return data().getBattleDrawCells()
     end
 
     --- 场景地图尺寸（map_render 的循环边界）
@@ -732,13 +737,16 @@ local function build(bridge, sh)
         -- 否则会把整张图集糊进缓存（frameImageOf 返回的是 sheet Image）。
         local frameImageOf = shared.frameImageOf
         local frameImages = {}
+        local ox = self.originX or 0
+        local oy = self.originY or 0
         if self.nativeBlend and type(Bridge.cacheBlend) == "function" then
             local sources = {}
             for slot, tex in pairs(texList) do
                 sources[slot + 1] = frameImageOf(tex)
             end
             -- 整批留在 GDScript 合成，避免每个瓦片跨 Lua/C++ 边界。
-            if Bridge.cacheBlend(img, payload, sources, first, last, cx1, cy1, cx2, cy2, self.maskBinary == true) then
+            if Bridge.cacheBlend(img, payload, sources, first, last, cx1, cy1, cx2, cy2,
+                    self.maskBinary == true, ox, oy) then
                 return
             end
         end
@@ -798,7 +806,7 @@ local function build(bridge, sh)
                             end
                             srcRect = Rect2i(0, 0, source.get_width(), source.get_height())
                         end
-                        img:blend_rect(source, srcRect, Vector2i(dx1, dy1))
+                        img:blend_rect(source, srcRect, Vector2i(dx1 - ox, dy1 - oy))
                     end
                 end
             end
@@ -920,6 +928,64 @@ local function build(bridge, sh)
             pcall(shared.cacheDumpHook, self.image)
         end
         return true
+    end
+
+    -- 武功动画（flag=4）覆盖层缓存：**强制 CPU 合成**（nativeGpu=false）。
+    -- GPU MultiMesh 是 UPDATE_ONCE，每次渲染清空整张缓存，无法做区域重合成；
+    -- CPU 路线 capture 只清 clip 区域再 blend 区域命令，可逐帧只重合成动态区。
+    -- 武功动画的两层缓存（真机 11fps → 60fps 的关键）：
+    --   BattleAnimCache    = 整屏静态层，只在「几何/区域变化」时捕获并上传一次；
+    --                         捕获后把动态区域抹成透明，交给动态层覆盖。
+    --   BattleAnimDynCache = 区域尺寸动态层，每帧只重合成十几个动态格，
+    --                         上传 ~0.4MB 而非整屏 3MB（Adreno 整屏上传 100ms+）。
+    -- 两层叠加 = 逐像素等价于整屏立即模式（静态区来自静态层，动态区来自动态层）。
+    BattleAnimCache = setmetatable({
+        opaque = false,
+        nativeGpu = false, gpuKey = "battle_anim_static",
+        nativeBlend = true,
+        maskBinary = true,
+        lastKey = nil,
+    }, { __index = MapCache })
+
+    function BattleAnimCache:reset()
+        MapCache.reset(self)
+        self.lastKey = nil
+    end
+
+    BattleAnimDynCache = setmetatable({
+        opaque = false,
+        nativeGpu = false, gpuKey = "battle_anim_dyn",
+        -- 走 Lua 原生 blend 循环（consume 的 fallback）：避开 GDScript 批 + base64
+        -- 往返。真机纯 Lua 5.4 下 1000 次 Image.blend_rect ≈ 10ms，
+        -- 而「Lua→base64→GDScript 解码→blend」往返 ≈ 45ms（实测）。
+        nativeBlend = false,
+        maskBinary = true,
+        smallSurface = true,
+        originX = 0, originY = 0,
+    }, { __index = MapCache })
+
+    function BattleAnimDynCache:reset()
+        MapCache.reset(self)
+        self.originX, self.originY = 0, 0
+    end
+
+    function BattleAnimDynCache:ensureSurface()
+        local w = self.surfaceW or bridge.width()
+        local h = self.surfaceH or bridge.height()
+        if self.image == nil or self.w ~= w or self.h ~= h then
+            self.w, self.h = w, h
+            self.image = Image:create(w, h, false, Image.FORMAT_RGBA8)
+            self.image:fill(Color(0, 0, 0, 0))
+            self.texture = ImageTexture:create_from_image(self.image)
+        end
+        return self.image ~= nil and self.texture ~= nil
+    end
+
+    function BattleAnimDynCache:capture(clip, drawFn)
+        self.surfaceW = math.max(1, clip[3] - clip[1])
+        self.surfaceH = math.max(1, clip[4] - clip[2])
+        self.originX, self.originY = clip[1], clip[2]
+        return MapCache.capture(self, clip, drawFn)
     end
 
     --- 绘制主地图（地面 + 表层 + 建筑深度排序 + 云）
@@ -1138,6 +1204,128 @@ local function build(bridge, sh)
             and cache.lastVersion == version
     end
 
+
+    -- 武功动画区域：主角格 + 所有效果格的屏幕外接框 + 边距（纳入向上延伸的
+    -- 精灵与南侧探入的建筑）。只含几何/区域相关的量进 key，v1/v3 每帧变不进 key。
+    -- 动态精灵的真实屏幕包围盒：用 SpriteAtlas.getMeta 的 w/h/xoff/yoff，
+    -- 只覆盖主角替身帧与特效帧实际占用的像素。静态层已跳过这些格，
+    -- 所以区域可以每帧随帧号变化（动态层本来就每帧重捕获）。
+    local _SA = nil
+    local function spriteAtlas()
+        if _SA == nil then
+            local ok, m = pcall(require, "framework.sprite_atlas")
+            _SA = ok and m or false
+        end
+        return _SA or nil
+    end
+    local function computeAnimRegion(x, y, w, h, v1, v2, v3)
+        local cfg = rawget(_G, "CONFIG") or {}
+        local XS, YS = cfg.XScale or 18, cfg.YScale or 9
+        local hw, hh = math.floor(w / 2), math.floor(h / 2)
+        local sa = spriteAtlas()
+        local minx, miny, maxx, maxy
+        for _, cell in ipairs(M.getBattleDrawCells()) do
+            local isHero = (cell.x == x and cell.y == y)
+            local isEffect = (v3 ~= nil and v3 >= 0 and cell.effect and cell.effect > 0)
+            if isHero or isEffect then
+                local aid, fid = 0, cell.picture
+                if isEffect then aid, fid = 3, v3
+                elseif v2 and v2 ~= 0 then aid, fid = v2, v1 end
+                local meta = sa and sa.getMeta and sa.getMeta(aid, fid)
+                if meta and (meta.w or 0) > 0 and (meta.h or 0) > 0 then
+                    local dx, dy = cell.x - x, cell.y - y
+                    local sx = XS * (dx - dy) + hw
+                    local sy = YS * (dx + dy) + hh
+                    local rx = math.floor(sx - (meta.xoff or 0)) - 2
+                    local ry = math.floor(sy - (meta.yoff or 0)) - 2
+                    local rw, rh = (meta.w or 0) + 4, (meta.h or 0) + 4
+                    if minx == nil or rx < minx then minx = rx end
+                    if miny == nil or ry < miny then miny = ry end
+                    if rx + rw > (maxx or -1) then maxx = rx + rw end
+                    if ry + rh > (maxy or -1) then maxy = ry + rh end
+                end
+            end
+        end
+        if minx == nil then return nil end
+        local x1 = math.max(0, minx)
+        local y1 = math.max(0, miny)
+        local x2 = math.min(w, maxx)
+        local y2 = math.min(h, maxy)
+        if x2 <= x1 or y2 <= y1 then return nil end
+        return { x1, y1, x2, y2 }
+    end
+
+    -- flag=4 武功动画：整屏静态层（排除窗口）只在几何变化时捕获一次；
+    -- 窗口内格子（含主角/特效）每帧重画到区域尺寸纹理。两层叠加 =
+    -- 逐像素等价于整屏立即模式，但每帧只编码 ~81 格而非 ~1000 格。
+    local function drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
+        local region = computeAnimRegion(x, y, w, h, v1, v2, v3)
+        if region == nil then
+            drawCachedBattleGround(MR, x, y)
+            MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+            return
+        end
+        -- **v1（AnimPic 替身帧）与 v3（AnimEffect 特效帧）不进 key**：它们
+        -- 每帧都变，正是动态层要刷新的内容。v2（替身档案号）/几何版本/区域
+        -- 决定静态层是否需要整屏重捕获。
+        local key = table.concat({
+            x, y, w, h, battleGeomVersion, v2,
+        }, ":")
+        local full = BattleAnimCache.lastKey ~= key
+            or BattleAnimCache.dirty or BattleAnimCache.texture == nil
+
+        -- ① 静态层：整屏捕获一次，随后把区域抹成透明（交给区域层）。
+        -- 真机整屏 texture:update ~100ms 只付这一次。
+        if full then
+            local okStatic = BattleAnimCache:capture({ 0, 0, w, h }, function()
+                -- 静态层不含主角/特效格：它们的锚点都在区域内，整帧由区域层画，
+                -- 避免上一帧特效残留到区域外（v3 不进 key 时的串帧）。
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, true)
+            end)
+            if okStatic then
+                BattleAnimCache.lastKey = key
+                BattleAnimCache.dirty = false
+            else
+                drawCachedBattleGround(MR, x, y)
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+                return
+            end
+        end
+
+        -- ② 区域层：每帧重合成区域内全部格（保持原版 z-order，逐像素一致），
+        -- 但只上传区域尺寸纹理（~0.4MB），避免真机整屏上传 100ms+。
+        local okDyn = BattleAnimDynCache:capture(region, function()
+            MR.drawBattleOverlay(flag, x, y, v1, v2, v3, false, 9)
+        end)
+        drawCachedBattleGround(MR, x, y)
+        if okDyn then
+            BattleAnimCache:drawQuad()
+            BattleAnimDynCache:drawQuad(region[1], region[2])
+        else
+            MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+        end
+    end
+
+    local function battle_overlay_matches(cache, flag, x, y, w, h, v1, v2, v3)
+        return cache ~= nil and cache.texture ~= nil
+            and cache.lastFlag == flag and cache.lastX == x and cache.lastY == y
+            and cache.lastW == w and cache.lastH == h
+            and cache.lastV1 == v1 and cache.lastV2 == v2
+            and cache.lastV3 == v3
+    end
+
+    --- 「镜头平移后仍可复用」判定：flag/尺寸/附加参数与瓦片版本一致，
+    --- 仅镜头 (x,y) 变化 —— 此时旧贴图整张按等距投影平移即为正确画面，
+    --- 可省掉一次全量 overlay 重绘（真机一次约 200ms）。
+    local function battle_overlay_stale(cache, flag, w, h, v1, v2, v3, version)
+        return cache ~= nil and cache.texture ~= nil
+            and cache.lastFlag == flag
+            and cache.lastW == w and cache.lastH == h
+            and cache.lastV1 == v1 and cache.lastV2 == v2
+            and cache.lastV3 == v3
+            and cache.lastVersion == version
+    end
+
     --- 绘制战斗地图（flag 0..5 见 map_render.drawBattle 的注释）
     function M.drawBattle(flag, x, y, v1, v2, v3)
         local MR = mapRender()
@@ -1164,6 +1352,10 @@ local function build(bridge, sh)
             end
         end
         BattleCache.seenVersion = version
+        if flag == 4 then
+            drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
+            return
+        end
         local overlayOldX, overlayOldY = BattleCache.lastX, BattleCache.lastY
         local overlayStale = battle_overlay_stale(
             BattleCache, flag, w, h, v1, v2, v3, version)

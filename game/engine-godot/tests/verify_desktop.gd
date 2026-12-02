@@ -1293,6 +1293,149 @@ return true
 		verify_print("*[VERIFY]* 推进后 WAR: ", lua_str("return __VERIFY.warInfo()"))
 		await shot("07c_battle_after")
 
+		# === 武功招式动画帧率剖析（flag=4）===
+		# 既有混合/稳定采样都在攻击之前，武功动画帧从未被帧率采样过。
+		# 这里真实播放一段长特效武功并采样，定位「武功招式很慢」的每帧成本。
+		section("场景 7b：武功招式动画帧率（flag=4）")
+		lua_eval("""
+local V = rawget(_G, '__VERIFY')
+local EA = rawget(_G, 'EngineAPI')
+V.battleMapCalls, V.battleHeadCalls = 0, 0
+V.battleFlags, V.battleLayers = {}, {}
+V.battleGroundDrawCalls, V.battleOverlayDrawCalls = 0, 0
+V.battleMapMs, V.battleGroundMs, V.battleOverlayMs = 0, 0, 0
+for _, s in pairs(rawget(_G, '__battleCacheStats')) do
+	s.n, s.total, s.max, s.deferred = 0, 0, 0, 0
+	s.consumeN, s.consume, s.consumeMax = 0, 0, 0, 0
+	s.advanceN, s.advance, s.advanceMax = 0, 0, 0, 0
+	s.quadN = 0
+end
+local B = require('engine-godot.godot_bridge')
+if not V._b64Probe then
+	V._b64Probe = true
+	local ob64, oflush = B.b64encode, B.batchFlush
+	B.b64encode = function(s)
+		local t = EA.time.getTime()
+		local r = ob64(s)
+		V.b64Us = (V.b64Us or 0) + (EA.time.getTime() - t)
+		V.b64N = (V.b64N or 0) + 1
+		return r
+	end
+	B.batchFlush = function(...)
+		local t = EA.time.getTime()
+		local r = oflush(...)
+		V.flushUs = (V.flushUs or 0) + (EA.time.getTime() - t)
+		V.flushN = (V.flushN or 0) + 1
+		return r
+	end
+end
+if not V._cellsProbe then
+	V._cellsProbe = true
+	local oc = EA.map.getBattleDrawCells
+	EA.map.getBattleDrawCells = function(...)
+		local t = EA.time.getTime()
+		local r = oc(...)
+		V.cellsUs = (V.cellsUs or 0) + (EA.time.getTime() - t)
+		V.cellsN = (V.cellsN or 0) + 1
+		return r
+	end
+end
+V.b64Us, V.b64N, V.flushUs, V.flushN = 0, 0, 0, 0
+V.cellsUs, V.cellsN = 0, 0
+return __VERIFY.perfReset()
+""")
+		var winfo := lua_str("return __VERIFY.playWugongAnim()")
+		verify_print("*[VERIFY]* 武功动画: ", winfo)
+		var in_anim := await wait_until("WAR and WAR.DrawMode == 4", 120, 2)
+		var wfps := await sample_frames(60)
+		verify_print("*[VERIFY]* 武功帧率: observed=%s fps=%.1f frame=%.2fms process=%.2fms draw_calls=%.0f prim=%.0f" % [
+			str(in_anim), wfps.fps, wfps.frame_ms, wfps.proc_ms, wfps.draw_calls, wfps.primitives])
+		verify_print("*[VERIFY]* 武功 CPU: update=%.2fms/f draw=%.2fms/f(%d) drawHandle=%.0f/f map=%.2fms/f ground=%.2fms/f overlay=%.2fms/f" % [
+			lua_num("return __VERIFY.upd_us / 1000 / math.max(1, __VERIFY.upd_n)"),
+			lua_num("return __VERIFY.draw_us / 1000 / math.max(1, __VERIFY.draw_n)"),
+			int(lua_num("return __VERIFY.draw_n")),
+			lua_num("return __VERIFY.drawHandle / 60"),
+			lua_num("return __VERIFY.battleMapMs / 60"),
+			lua_num("return __VERIFY.battleGroundMs / 60"),
+			lua_num("return __VERIFY.battleOverlayMs / 60")])
+		verify_print("*[VERIFY]* 武功绘制(60帧): flags=%s ground=%s overlay=%s battleQuad=%s groundQuad=%s" % [
+			lua_str("return __VERIFY.tableCounts(__VERIFY.battleFlags)"),
+			lua_str("return tostring(__VERIFY.battleGroundDrawCalls)"),
+			lua_str("return tostring(__VERIFY.battleOverlayDrawCalls)"),
+			lua_str("return tostring(__battleCacheStats.battle.quadN)"),
+			lua_str("return tostring(__battleCacheStats.ground.quadN)")])
+		verify_print("*[VERIFY]* 武功缓存: battle n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms | ground n=%s total=%.1fms max=%.1fms consume=%s/%.1f/%.1fms" % [
+			lua_str("return tostring(__battleCacheStats.battle.n)"),
+			lua_num("return __battleCacheStats.battle.total"), lua_num("return __battleCacheStats.battle.max"),
+			lua_str("return tostring(__battleCacheStats.battle.consumeN)"),
+			lua_num("return __battleCacheStats.battle.consume"), lua_num("return __battleCacheStats.battle.consumeMax"),
+			lua_str("return tostring(__battleCacheStats.ground.n)"),
+			lua_num("return __battleCacheStats.ground.total"), lua_num("return __battleCacheStats.ground.max"),
+			lua_str("return tostring(__battleCacheStats.ground.consumeN)"),
+			lua_num("return __battleCacheStats.ground.consume"), lua_num("return __battleCacheStats.ground.consumeMax")])
+		verify_print("*[VERIFY]* 武功帧分布: p50=%.2fms p90=%.2fms max=%.2fms" % [
+			wfps.p50_ms, wfps.p90_ms, wfps.max_ms])
+		verify_print("*[VERIFY]* 武功批处理子成本: b64=%.2fms/f(%d) flush=%.2fms/f(%d) flush-b64=%.2fms/f overlay-flush=%.2fms/f" % [
+			lua_num("return (__VERIFY.b64Us or 0) / 60"),
+			int(lua_num("return __VERIFY.b64N or 0")),
+			lua_num("return (__VERIFY.flushUs or 0) / 60"),
+			int(lua_num("return __VERIFY.flushN or 0")),
+			lua_num("return ((__VERIFY.flushUs or 0) - (__VERIFY.b64Us or 0)) / 60"),
+			lua_num("return (__VERIFY.battleOverlayMs - (__VERIFY.flushUs or 0)) / 60")])
+		verify_print("*[VERIFY]* 武功Lua子成本: cells=%.2fms/f(%d) drawloop=%.2fms/f" % [
+			lua_num("return (__VERIFY.cellsUs or 0) / 60"),
+			int(lua_num("return __VERIFY.cellsN or 0")),
+			lua_num("return (__VERIFY.battleOverlayMs - (__VERIFY.flushUs or 0) - (__VERIFY.cellsUs or 0)) / 60")])
+		await shot("07g_battle_wugong")
+
+		# === 武功动画缓存像素一致性门（flag=4 区域重合成 vs 直绘）===
+		# 冻结到一个固定中段帧，等缓存落定后截 A（缓存），关 MapCache 截 B（直绘）。
+		await wait_until("WAR and WAR.DrawMode == 0", 120, 3)
+		var sinfo := lua_str("return __VERIFY.setStaticWugongFrame()")
+		verify_print("*[VERIFY]* 武功静态帧: ", sinfo)
+		await wait(8)
+		await RenderingServer.frame_post_draw
+		var wa: Image = get_viewport().get_texture().get_image()
+		lua_eval("local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 0 end return true")
+		await wait(3)
+		await RenderingServer.frame_post_draw
+		var wb: Image = get_viewport().get_texture().get_image()
+		lua_eval("local cfg = rawget(_G, 'CONFIG') if cfg then cfg.MapCache = 1 end return true")
+		await wait(3)
+		if wa == null or wb == null:
+			check("WMAP缓存diff@武功动画 截图失败", false, "null image")
+		else:
+			var same := wa.get_data() == wb.get_data()
+			if same:
+				check("WMAP缓存diff@武功动画 缓存vs直接 逐像素一致", true,
+					"%dx%d" % [wa.get_width(), wa.get_height()])
+			else:
+				var da: PackedByteArray = wa.get_data()
+				var db: PackedByteArray = wb.get_data()
+				var diff := 0
+				var minx := 999999
+				var maxx := -1
+				var miny := 999999
+				var maxy := -1
+				var ww := wa.get_width()
+				var samples := PackedStringArray()
+				for i in range(0, da.size(), 4):
+					if da[i] != db[i] or da[i + 1] != db[i + 1] or da[i + 2] != db[i + 2]:
+						diff += 1
+						var px := (i / 4) % ww
+						var py := (i / 4) / ww
+						if px < minx: minx = px
+						if px > maxx: maxx = px
+						if py < miny: miny = py
+						if py > maxy: maxy = py
+						if samples.size() < 4:
+							samples.append("(%d,%d)A=%d,%d,%d B=%d,%d,%d" % [
+								px, py, da[i], da[i + 1], da[i + 2], db[i], db[i + 1], db[i + 2]])
+				check("WMAP缓存diff@武功动画 缓存vs直接 逐像素一致", false,
+					"diff=%d px bbox=(%d,%d)-(%d,%d) 样本: %s" % [
+						diff, minx, miny, maxx, maxy, " | ".join(samples)])
+		await shot("07h_battle_wugong_static")
+
 	# 不再强制切状态：实测 forceState 离开 GAME_WMAP 会让进程段错误
 	# （报告「发现的问题 #1」）。战斗协程正常结算后会自己回 prevState。
 	verify_print("*[VERIFY]* 战斗收尾：不强制切状态（避免已知段错误），直接结束验证")
@@ -2962,6 +3105,100 @@ function V.startBattle(warid)
 	end, "verify_battle")
 	sched:start(co)
 	return true
+end
+
+-- 测试夹具：真实播放一段「武功招式」动画（flag=4），用于帧率剖析。
+-- 用户报「武功招式很慢」，但既有战斗采样只覆盖入场/行走/空闲，flag=4 动画帧
+-- 从未被帧率采样过。本 helper 不依赖具体武功数据：直接复刻 War_ShowFightCoroutine
+-- 的渲染相关循环（逐帧改 AnimPic/AnimEffect + 写层5/层4 + WarSetPerson + waitForTime），
+-- 走的是与真实武功完全相同的 drawBattle(4)→drawBattleOverlay(4)→drawTileFrom(3,v3)
+-- 渲染路径，并挑一个特效帧数 >=15 的 eft（动画更长，贴近用户感知的「大招」）。
+-- 返回诊断串；失败返回原因。仅改运行时数值。
+function V.playWugongAnim()
+	local WAR = rawget(_G, "WAR")
+	if not (WAR and WAR.Person) then return "no WAR" end
+	local EA = rawget(_G, "EngineAPI")
+	local idx = nil
+	for i = 0, (WAR.PersonNum or 0) - 1 do
+		local bp = WAR.Person[i]
+		if bp and bp["我方"] == true and bp["死亡"] == false then idx = i break end
+	end
+	if idx == nil then return "no ally" end
+	WAR.CurID = idx
+	local bp = WAR.Person[idx]
+	local x, y = bp["坐标X"], bp["坐标Y"]
+	local basePic = bp["贴图"] or 0
+	-- 挑一个长特效 eft
+	local eft, frames = nil, 0
+	for e = 0, 60 do
+		local n = CC.Effect and CC.Effect[e] or 0
+		if n >= 15 then eft = e frames = n break end
+	end
+	if not eft then return "no long effect" end
+	local starteft = 0
+	for i = 0, eft - 1 do starteft = starteft + (CC.Effect[i] or 0) end
+	-- 在角色周围写一片命中效果（层4），让 getBattleDrawCells 含特效格
+	for dx = -2, 2 do
+		for dy = -2, 2 do
+			EA.map.setBattleTile(x + dx, y + dy, 4, 2)
+		end
+	end
+	local CS = REQ("framework.coroutine_scheduler")
+	local sched = CS.getInstance()
+	local co = sched:create(function()
+		for i = 0, frames + 1 do
+			WAR.DrawMode = 4
+			WAR.AnimPic = basePic + (i % 4) * 2
+			WAR.AnimType = 0
+			WAR.AnimEffect = (i < 2) and -1 or (starteft + i - 1) * 2
+			EA.map.setBattleTile(x, y, 5, WAR.AnimPic)
+			if type(WarSetPerson) == "function" then WarSetPerson() end
+			sched:waitForTime((CC.Frame or 50) / 1000)
+		end
+		WAR.DrawMode = 0
+		WAR.AnimPic, WAR.AnimType, WAR.AnimEffect = nil, nil, nil
+	end, "verify_wugong")
+	sched:start(co)
+	return string.format("idx=%d eft=%d frames=%d xy=(%d,%d)", idx, eft, frames + 2, x, y)
+end
+
+-- 测试夹具：把武功动画冻结在一个固定中段帧（flag=4，无协程），供像素 diff 门
+-- 对比「区域重合成缓存」与「直绘」。与 playWugongAnim 同样的层4/层5 写法，
+-- 但 AnimPic/AnimEffect 固定不动，缓存落定后 A/B 帧才可比。
+function V.setStaticWugongFrame()
+	local WAR = rawget(_G, "WAR")
+	if not (WAR and WAR.Person) then return "no WAR" end
+	local EA = rawget(_G, "EngineAPI")
+	local idx = nil
+	for i = 0, (WAR.PersonNum or 0) - 1 do
+		local bp = WAR.Person[i]
+		if bp and bp["我方"] == true and bp["死亡"] == false then idx = i break end
+	end
+	if idx == nil then return "no ally" end
+	WAR.CurID = idx
+	local bp = WAR.Person[idx]
+	local x, y = bp["坐标X"], bp["坐标Y"]
+	local basePic = bp["贴图"] or 0
+	local eft = nil
+	for e = 0, 60 do
+		local n = CC.Effect and CC.Effect[e] or 0
+		if n >= 15 then eft = e break end
+	end
+	if not eft then return "no long effect" end
+	local starteft = 0
+	for i = 0, eft - 1 do starteft = starteft + (CC.Effect[i] or 0) end
+	for dx = -2, 2 do
+		for dy = -2, 2 do
+			EA.map.setBattleTile(x + dx, y + dy, 4, 2)
+		end
+	end
+	WAR.DrawMode = 4
+	WAR.AnimPic = basePic + 2
+	WAR.AnimType = 0
+	WAR.AnimEffect = (starteft + 5) * 2
+	EA.map.setBattleTile(x, y, 5, WAR.AnimPic)
+	if type(WarSetPerson) == "function" then WarSetPerson() end
+	return string.format("static idx=%d eft=%d xy=(%d,%d)", idx, eft, x, y)
 end
 
 -- 单个人物的生命/受伤（战斗前诊断用）

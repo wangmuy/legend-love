@@ -305,7 +305,8 @@ function B.batchFlush(payload, texArr)
     return false
 end
 
-function B.cacheBlend(dest, payload, sources, firstIndex, lastIndex, cx1, cy1, cx2, cy2, maskBinary)
+function B.cacheBlend(dest, payload, sources, firstIndex, lastIndex, cx1, cy1, cx2, cy2,
+                      maskBinary, originX, originY)
     local g = G()
     local blend = g and g.cache_blend
     if blend == nil or type(payload) ~= "string" or #payload == 0 then return false end
@@ -319,7 +320,8 @@ function B.cacheBlend(dest, payload, sources, firstIndex, lastIndex, cx1, cy1, c
     end
     local b64 = B.b64encode(payload)
     if b64 == "" then return false end
-    local ok, r = pcall(blend, dest, b64, sources, first, last, cx1, cy1, cx2, cy2, maskBinary == true)
+    local ok, r = pcall(blend, dest, b64, sources, first, last, cx1, cy1, cx2, cy2,
+        maskBinary == true, originX or 0, originY or 0)
     if ok then return r == true end
     return false
 end
@@ -347,10 +349,8 @@ function B.b64encode(s)
     while i + 2 <= n do
         local b1, b2, b3 = s:byte(i, i + 2)
         local v = b1 * 65536 + b2 * 256 + b3
-        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
-        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
-        oi = oi + 1; out[oi] = enc[math.floor(v / 64) % 64]
-        oi = oi + 1; out[oi] = enc[v % 64]
+        oi = oi + 1
+        out[oi] = enc[v >> 18] .. enc[(v >> 12) & 63] .. enc[(v >> 6) & 63] .. enc[v & 63]
         i = i + 3
     end
     local rem = n - i + 1

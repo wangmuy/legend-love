@@ -629,6 +629,14 @@ local battleNum = 0   -- 原 War_Num（应为 6）
 local warmap = {}
 local battleDrawCells
 local battleDrawCellsDirty = true
+-- 层2（人物编号）/层5（人物贴图/姿态）变化时置位：格子的几何（x/y/建筑/效果）
+-- 不变，只需就地刷新 fighter/picture，免去全图扫描 + 排序。
+-- 武功动画每帧 WarSetPerson() 会清层2/5 再写回同一批格子 —— 走快路径后
+-- 从 ~6ms/帧的全量重建+排序降到 ~0.05ms/帧的原地刷新。
+local battleDrawCellsPicDirty = false
+-- 稀疏格索引：格子键 (y*battleW+x) → cell 对象，全量重建时一并建好，
+-- 供 setBattleTile 判断「层2/5 写入是否落在已有格」决定是否可走快路径。
+local battleDrawCellIndex
 
 --- 读 .idx 里第 mapId 张地图的起始字节偏移
 --
@@ -696,6 +704,8 @@ function M.loadBattle(idxFile, grpFile, mapId, num, width, height)
 
     warmap = loadTable16(grpFile, size, offset)
     battleDrawCellsDirty = true
+    battleDrawCellIndex = nil
+    battleDrawCellsPicDirty = false
     logf("LoadWarMap: mapid=%s %dx%d x %d 层（%d 元素，偏移 %d）",
         tostring(mapId), battleW, battleH, battleNum, size, offset)
 end
@@ -727,8 +737,20 @@ end
 --- 返回建筑、人物和武功效果的非空格，按原等距循环顺序排列。
 -- 调用方只读；瓦片变化后下一次调用会重建。
 function M.getBattleDrawCells()
-    if not battleDrawCellsDirty then return battleDrawCells or {} end
+    if not battleDrawCellsDirty then
+        if battleDrawCellsPicDirty and battleDrawCells then
+            local area = battleW * battleH
+            for _, cell in ipairs(battleDrawCells) do
+                local base = cell.y * battleW + cell.x + 1
+                cell.fighter = warmap[area * 2 + base] or -1
+                cell.picture = warmap[area * 5 + base] or -1
+            end
+            battleDrawCellsPicDirty = false
+        end
+        return battleDrawCells or {}
+    end
     local cells = {}
+    local index = {}
     local area = battleW * battleH
     for y = 0, battleH - 1 do
         for x = 0, battleW - 1 do
@@ -739,8 +761,10 @@ function M.getBattleDrawCells()
             local picture = warmap[area * 5 + base] or 0
             local person = fighter >= 0 and picture >= 0
             if building > 0 or person or effect > 0 then
-                cells[#cells + 1] = { x = x, y = y, building = building,
+                local cell = { x = x, y = y, building = building,
                     fighter = fighter, picture = picture, effect = effect }
+                cells[#cells + 1] = cell
+                index[y * battleW + x] = cell
             end
         end
     end
@@ -750,7 +774,9 @@ function M.getBattleDrawCells()
         return asum < bsum
     end)
     battleDrawCells = cells
+    battleDrawCellIndex = index
     battleDrawCellsDirty = false
+    battleDrawCellsPicDirty = false
     return cells
 end
 
@@ -772,8 +798,19 @@ function M.setBattleTile(x, y, layer, value)
     end
 
     local idx = battleW * battleH * layer + y * battleW + x + 1
+    local old = warmap[idx]
     warmap[idx] = value
-    if layer == 1 or layer == 2 or layer == 4 or layer == 5 then
+    if old == value then return end
+    if layer == 2 or layer == 5 then
+        -- 人物编号/贴图：落在已有稀疏格上只需就地刷新 fighter/picture；
+        -- 新格子（人物换位到空格）才触发全量重建+排序。
+        local cell = battleDrawCellIndex and battleDrawCellIndex[y * battleW + x]
+        if cell then
+            battleDrawCellsPicDirty = true
+        else
+            battleDrawCellsDirty = true
+        end
+    elseif layer == 1 or layer == 4 then
         battleDrawCellsDirty = true
     end
 end
@@ -793,7 +830,13 @@ function M.clearBattleTile(layer, value)
         warmap[idx] = value
         idx = idx + 1
     end
-    if layer == 1 or layer == 2 or layer == 4 or layer == 5 then
+    if layer == 2 or layer == 5 then
+        -- 清层2/5 只改已有格的 fighter/picture 值，格子集合（建筑/效果）不变：
+        -- 变空的格子由 drawBattlePart 的 visible 判定跳过即可。
+        -- 武功动画每帧 WarSetPerson() 都清层2/5，走快路径避免全量重建+排序。
+        -- 真正的「人物换位到新格」由紧随其后的 setBattleTile 发现并置全量脏。
+        battleDrawCellsPicDirty = true
+    elseif layer == 1 or layer == 4 then
         battleDrawCellsDirty = true
     end
 end

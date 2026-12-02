@@ -356,7 +356,8 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 	return true
 
 func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
-		last_index: int, cx1: int, cy1: int, cx2: int, cy2: int, mask_binary: bool) -> bool:
+		last_index: int, cx1: int, cy1: int, cx2: int, cy2: int, mask_binary: bool,
+		ox: int = 0, oy: int = 0) -> bool:
 	if dest == null or b64.is_empty():
 		return false
 	var bytes := Marshalls.base64_to_raw(b64)
@@ -413,9 +414,9 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 				binary = source.get_region(full_rect).detect_alpha() == 1
 				rects[full_rect] = binary
 			if binary:
-				dest.blit_rect_mask(source, source, src_rect, Vector2i(dx1, dy1))
+				dest.blit_rect_mask(source, source, src_rect, Vector2i(dx1 - ox, dy1 - oy))
 				continue
-		dest.blend_rect(source, src_rect, Vector2i(dx1, dy1))
+		dest.blend_rect(source, src_rect, Vector2i(dx1 - ox, dy1 - oy))
 	return true
 
 var _cache_viewports := {}
