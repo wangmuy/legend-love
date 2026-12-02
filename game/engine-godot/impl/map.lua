@@ -209,6 +209,7 @@ local function build(bridge, sh)
     -- （2026-11-28 实测：--inputdiag 冻结在 init 协程，boot 即死）。
     -- 定义处必须写 `MapCache = {...}` 而不是 `local MapCache = {...}`。
     local MapCache, BattleCache, BattleGroundCache, BattleAnimCache
+    local BattleAnimDynCache, BattleAnimFrontCache
     local battleMapVersion, battleGroundVersion = 0, 0
     -- 几何版本：只在建筑/人物/效果格（层 1/2/4）变化时递增，**不含层 5 姿态**。
     -- 武功动画（flag=4）每帧只改层 5 姿态与全局特效帧 v3，几何不变 ——
@@ -280,6 +281,7 @@ local function build(bridge, sh)
         BattleGroundCache:reset()
         BattleAnimCache:reset()
         BattleAnimDynCache:reset()
+        BattleAnimFrontCache:reset()
         battleMapVersion = 0
         battleGroundVersion = 0
         battleGeomVersion = 0
@@ -297,6 +299,7 @@ local function build(bridge, sh)
         BattleGroundCache:reset()
         BattleAnimCache:reset()
         BattleAnimDynCache:reset()
+        BattleAnimFrontCache:reset()
         sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
         battleDrawCells = nil
         mainTileView = nil
@@ -941,7 +944,10 @@ local function build(bridge, sh)
     -- 两层叠加 = 逐像素等价于整屏立即模式（静态区来自静态层，动态区来自动态层）。
     BattleAnimCache = setmetatable({
         opaque = false,
-        nativeGpu = false, gpuKey = "battle_anim_static",
+        -- **GPU 缓存**（SubViewport + MultiMesh）：后层/前层是静态内容，
+        -- 走 GPU 就没有「整屏 CPU 合成 + 3MB texture:update」这一步 ——
+        -- 真机上那一步是 200ms 级尖峰（实测 p90=155ms）。
+        nativeGpu = true, gpuKey = "battle_anim_back",
         nativeBlend = true,
         maskBinary = true,
         lastKey = nil,
@@ -952,13 +958,26 @@ local function build(bridge, sh)
         self.lastKey = nil
     end
 
+    -- 前层（深度 > band.dmax 的格子）：整屏、只在 full 时捕获一次
+    BattleAnimFrontCache = setmetatable({
+        opaque = false,
+        nativeGpu = true, gpuKey = "battle_anim_front",
+        nativeBlend = true,
+        maskBinary = true,
+    }, { __index = MapCache })
+
+    function BattleAnimFrontCache:reset()
+        MapCache.reset(self)
+    end
+
     BattleAnimDynCache = setmetatable({
         opaque = false,
         nativeGpu = false, gpuKey = "battle_anim_dyn",
-        -- 走 Lua 原生 blend 循环（consume 的 fallback）：避开 GDScript 批 + base64
-        -- 往返。真机纯 Lua 5.4 下 1000 次 Image.blend_rect ≈ 10ms，
-        -- 而「Lua→base64→GDScript 解码→blend」往返 ≈ 45ms（实测）。
-        nativeBlend = false,
+        -- **GDScript 批 + base64**：深度带分割后载荷只有 ~170 条（~3.7KB），
+        -- base64 往返只要 ~2.5ms；而 Lua 原生 blend 循环每条都要
+        -- Image.blend_rect + Vector2i 两次跨语言调用（~340 次，真机 ~15ms）。
+        -- 载荷变小之后，**一次跨语言调用**反而比几百次便宜。
+        nativeBlend = true,
         maskBinary = true,
         smallSurface = true,
         originX = 0, originY = 0,
@@ -1218,89 +1237,107 @@ local function build(bridge, sh)
         end
         return _SA or nil
     end
-    local function computeAnimRegion(x, y, w, h, v1, v2, v3)
+    -- 武功动画的**深度带**（相对深度 [dmin,dmax]）与**区域**。
+    --
+    -- cells 已按 (x+y, x-y) 排序 ⇒ 深度带是连续的一段。把绘制序列按深度
+    -- 切成「后层 / 动态层 / 前层」三段，三段拼起来的顺序 == 原版的一次绘制
+    -- 顺序 ⇒ 逐像素一致。按屏幕区域切则会破坏深度交错（区域外的格子本该
+    -- 夹在区域内的两格之间）——这是先前像素 diff 的根因。
+    local function computeAnimBand(x, y, w, h)
         local cfg = rawget(_G, "CONFIG") or {}
         local XS, YS = cfg.XScale or 18, cfg.YScale or 9
         local hw, hh = math.floor(w / 2), math.floor(h / 2)
-        local sa = spriteAtlas()
+        local cells = M.getBattleDrawCells()
+        local dmin, dmax
         local minx, miny, maxx, maxy
-        for _, cell in ipairs(M.getBattleDrawCells()) do
-            local isHero = (cell.x == x and cell.y == y)
-            local isEffect = (v3 ~= nil and v3 >= 0 and cell.effect and cell.effect > 0)
-            if isHero or isEffect then
-                local aid, fid = 0, cell.picture
-                if isEffect then aid, fid = 3, v3
-                elseif v2 and v2 ~= 0 then aid, fid = v2, v1 end
-                local meta = sa and sa.getMeta and sa.getMeta(aid, fid)
-                if meta and (meta.w or 0) > 0 and (meta.h or 0) > 0 then
-                    local dx, dy = cell.x - x, cell.y - y
-                    local sx = XS * (dx - dy) + hw
-                    local sy = YS * (dx + dy) + hh
-                    local rx = math.floor(sx - (meta.xoff or 0)) - 2
-                    local ry = math.floor(sy - (meta.yoff or 0)) - 2
-                    local rw, rh = (meta.w or 0) + 4, (meta.h or 0) + 4
-                    if minx == nil or rx < minx then minx = rx end
-                    if miny == nil or ry < miny then miny = ry end
-                    if rx + rw > (maxx or -1) then maxx = rx + rw end
-                    if ry + rh > (maxy or -1) then maxy = ry + rh end
-                end
+        for _, cell in ipairs(cells) do
+            local dx, dy = cell.x - x, cell.y - y
+            local d = dx + dy
+            local isDyn = (cell.x == x and cell.y == y)
+                or (cell.effect and cell.effect > 0)
+            if isDyn then
+                if dmin == nil or d < dmin then dmin = d end
+                if dmax == nil or d > dmax then dmax = d end
+            end
+        end
+        if dmin == nil then return nil end
+        for _, cell in ipairs(cells) do
+            local dx, dy = cell.x - x, cell.y - y
+            local d = dx + dy
+            if d >= dmin and d <= dmax then
+                local sx = XS * (dx - dy) + hw
+                local sy = YS * (dx + dy) + hh
+                if minx == nil or sx < minx then minx = sx end
+                if maxx == nil or sx > maxx then maxx = sx end
+                if miny == nil or sy < miny then miny = sy end
+                if maxy == nil or sy > maxy then maxy = sy end
             end
         end
         if minx == nil then return nil end
-        local x1 = math.max(0, minx)
-        local y1 = math.max(0, miny)
-        local x2 = math.min(w, maxx)
-        local y2 = math.min(h, maxy)
+        local x1 = math.max(0, minx - 120)
+        local y1 = math.max(0, miny - 300)
+        local x2 = math.min(w, maxx + 120)
+        local y2 = math.min(h, maxy + 160)
         if x2 <= x1 or y2 <= y1 then return nil end
-        return { x1, y1, x2, y2 }
+        return { dmin, dmax }, { x1, y1, x2, y2 }
     end
 
     -- flag=4 武功动画：整屏静态层（排除窗口）只在几何变化时捕获一次；
     -- 窗口内格子（含主角/特效）每帧重画到区域尺寸纹理。两层叠加 =
     -- 逐像素等价于整屏立即模式，但每帧只编码 ~81 格而非 ~1000 格。
     local function drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
-        local region = computeAnimRegion(x, y, w, h, v1, v2, v3)
-        if region == nil then
+        local band, region = computeAnimBand(x, y, w, h)
+        if band == nil then
             drawCachedBattleGround(MR, x, y)
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
             return
         end
         -- **v1（AnimPic 替身帧）与 v3（AnimEffect 特效帧）不进 key**：它们
-        -- 每帧都变，正是动态层要刷新的内容。v2（替身档案号）/几何版本/区域
-        -- 决定静态层是否需要整屏重捕获。
+        -- 每帧都变，正是动态层要刷新的内容。
         local key = table.concat({
             x, y, w, h, battleGeomVersion, v2,
+            band[1], band[2],
         }, ":")
         local full = BattleAnimCache.lastKey ~= key
             or BattleAnimCache.dirty or BattleAnimCache.texture == nil
 
-        -- ① 静态层：整屏捕获一次，随后把区域抹成透明（交给区域层）。
-        -- 真机整屏 texture:update ~100ms 只付这一次。
+        -- GPU 缓存的纹理比捕获晚一帧就绪（SubViewport UPDATE_ONCE）
+        BattleAnimCache:advanceGpu()
+        BattleAnimFrontCache:advanceGpu()
+        local layersReady = BattleAnimCache.gpuReady and BattleAnimFrontCache.gpuReady
+
+        -- ① 后层（深度 < band.dmin）：整屏捕获一次（GPU，无 CPU 合成/上传）
         if full then
-            local okStatic = BattleAnimCache:capture({ 0, 0, w, h }, function()
-                -- 静态层不含主角/特效格：它们的锚点都在区域内，整帧由区域层画，
-                -- 避免上一帧特效残留到区域外（v3 不进 key 时的串帧）。
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, true)
+            local okBack = BattleAnimCache:capture({ 0, 0, w, h }, function()
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, { -100000, band[1] - 1 })
             end)
-            if okStatic then
-                BattleAnimCache.lastKey = key
-                BattleAnimCache.dirty = false
-            else
+            if not okBack then
                 drawCachedBattleGround(MR, x, y)
                 MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
                 return
             end
+            -- ③ 前层（深度 > band.dmax）：整屏捕获一次
+            local okFront = BattleAnimFrontCache:capture({ 0, 0, w, h }, function()
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, { band[2] + 1, 100000 })
+            end)
+            if not okFront then
+                drawCachedBattleGround(MR, x, y)
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+                return
+            end
+            BattleAnimCache.lastKey = key
+            BattleAnimCache.dirty = false
         end
 
-        -- ② 区域层：每帧重合成区域内全部格（保持原版 z-order，逐像素一致），
-        -- 但只上传区域尺寸纹理（~0.4MB），避免真机整屏上传 100ms+。
+        -- ② 动态层：深度带内的全部格（含主角替身帧与特效帧），每帧重画。
         local okDyn = BattleAnimDynCache:capture(region, function()
-            MR.drawBattleOverlay(flag, x, y, v1, v2, v3, false, 9)
+            MR.drawBattleOverlay(flag, x, y, v1, v2, v3, band)
         end)
         drawCachedBattleGround(MR, x, y)
-        if okDyn then
-            BattleAnimCache:drawQuad()
-            BattleAnimDynCache:drawQuad(region[1], region[2])
+        if okDyn and layersReady then
+            BattleAnimCache:drawQuad()                          -- 后层
+            BattleAnimDynCache:drawQuad(region[1], region[2])   -- 动态层
+            BattleAnimFrontCache:drawQuad()                     -- 前层
         else
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
         end

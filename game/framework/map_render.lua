@@ -571,7 +571,7 @@ end
 --   旧实现（`PicLoadCache`）里 black(0x4) 和 alpha(0x2) **独立**判断
 --   → a = 255/255 = 1；新实现（`drawHandle`）里 black 优先、alpha 忽略
 --   → 默认 a = 1。**两者像素结果相同**，所以迁移后不会变。
-local function drawBattlePart(flag, x, y, v1, v2, v3, part, skipDynamic, cellWindow)
+local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
     local EngineAPI = api()
     if not EngineAPI or not EngineAPI.map or not EngineAPI.render then return end
 
@@ -728,12 +728,14 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, skipDynamic, cellWin
             local visible = cell.building > 0
                 or (cell.fighter >= 0 and cell.picture >= 0)
                 or (flag == 4 and v3 >= 0 and cell.effect > 0)
-            if skipDynamic and ((xx == x and yy == y)
-                    or (flag == 4 and v3 >= 0 and cell.effect > 0)) then
-                visible = false
-            end
-            if cellWindow and (math.abs(dx) > cellWindow or math.abs(dy) > cellWindow) then
-                visible = false
+            -- **按深度带分层**（武功动画缓存）：band = {dmin, dmax}（相对深度）。
+            -- cells 已按 (x+y, x-y) 排序，深度带是**连续的一段**，所以
+            -- 「后层 / 动态层 / 前层」三段拼起来 == 原版的一次绘制顺序 →
+            -- 逐像素一致。按**屏幕区域**切会破坏深度交错（区域外的格子本该
+            -- 夹在区域内的两格之间），这是之前像素 diff 的根因。
+            if band then
+                local d = dx + dy
+                if d < band[1] or d > band[2] then visible = false end
             end
             if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
                 and i >= istart and i <= iend then
@@ -770,8 +772,8 @@ function MapRender.drawBattleGround(x, y)
     drawBattlePart(0, x, y, 0, 0, -1, "ground")
 end
 
-function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3, skipDynamic, cellWindow)
-    drawBattlePart(flag, x, y, v1, v2, v3, "overlay", skipDynamic, cellWindow)
+function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3, band)
+    drawBattlePart(flag, x, y, v1, v2, v3, "overlay", band)
 end
 
 --- 重置排序状态（测试用）
