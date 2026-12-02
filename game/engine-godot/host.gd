@@ -412,7 +412,9 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 		elif mask_binary:
 			var source_id: int = source.get_instance_id()
 			var full_rect := Rect2i(sx, sy, sw, sh)
-			var ck: String = "%d:%d,%d,%d,%d" % [source_id, sx, sy, sw, sh]
+			# 整数哈希键：避免每条精灵 5 个 %d 格式化 + 字符串分配
+			# （真机 ~890 次/帧，字符串构造是隐藏成本）
+			var ck: int = (source_id * 1000003 + sx * 10007 + sy * 97 + sw * 31 + sh) & 0x7FFFFFFF
 			var cached = _mask_alpha_cache.get(ck, -1)
 			if cached == -1:
 				cached = 1 if source.get_region(full_rect).detect_alpha() == 1 else 0
