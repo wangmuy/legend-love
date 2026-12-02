@@ -355,6 +355,12 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 			draw_texture_rect(tex, Rect2(x, y, w, h), false, col)
 	return true
 
+# 跨调用缓存：精灵 Image 的某个源矩形是否「二值 alpha」（实心 255 / 透明 0）。
+# 精灵素材不变 ⇒ 结果永久有效。原实现每帧 new 一个空表，导致 ~890 次
+# get_region() + detect_alpha()（每次 get_region 都分配一张 Image）——
+# 真机上的主要跨语言/CPU 开销。
+var _mask_alpha_cache: Dictionary = {}
+
 func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 		last_index: int, cx1: int, cy1: int, cx2: int, cy2: int, mask_binary: bool,
 		ox: int = 0, oy: int = 0) -> bool:
@@ -364,7 +370,6 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 	var n: int = bytes.size() / 22
 	var first: int = max(0, first_index)
 	var last: int = min(n - 1, last_index)
-	var alpha_cache := {}
 	for i in range(first, last + 1):
 		var o: int = i * 22
 		var slot: int = bytes[o + 12] | (bytes[o + 13] << 8)
@@ -406,14 +411,15 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 			src_rect = Rect2i(0, 0, source.get_width(), source.get_height())
 		elif mask_binary:
 			var source_id: int = source.get_instance_id()
-			var rects: Dictionary = alpha_cache.get(source_id, {})
-			alpha_cache[source_id] = rects
 			var full_rect := Rect2i(sx, sy, sw, sh)
-			var binary: bool = rects.get(full_rect, false)
-			if not rects.has(full_rect):
-				binary = source.get_region(full_rect).detect_alpha() == 1
-				rects[full_rect] = binary
-			if binary:
+			var ck: String = "%d:%d,%d,%d,%d" % [source_id, sx, sy, sw, sh]
+			var cached = _mask_alpha_cache.get(ck, -1)
+			if cached == -1:
+				cached = 1 if source.get_region(full_rect).detect_alpha() == 1 else 0
+				if _mask_alpha_cache.size() > 20000:
+					_mask_alpha_cache.clear()
+				_mask_alpha_cache[ck] = cached
+			if cached == 1:
 				dest.blit_rect_mask(source, source, src_rect, Vector2i(dx1 - ox, dy1 - oy))
 				continue
 		dest.blend_rect(source, src_rect, Vector2i(dx1 - ox, dy1 - oy))
