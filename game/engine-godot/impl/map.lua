@@ -1389,8 +1389,9 @@ local function build(bridge, sh)
     local function drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
         local EA = rawget(_G, "EngineAPI")
         local sp = EA and EA.sprite
-        local key = table.concat({ x, y, w, h, battleGeomVersion, v2,
-            (v3 ~= nil and v3 >= 0) and 1 or 0 }, ":")
+        -- v3 的有无只影响动态精灵（每帧重画），不改变 under/over 的静态
+        -- 记录集合；不进 key，避免动画中反复烘焙（真机 8 次 -> 4 次）。
+        local key = table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
         if AnimSplit.key ~= key then
             local sink = {}
             shared.collectResult = sink
