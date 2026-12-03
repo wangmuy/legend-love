@@ -27,6 +27,12 @@
 
 local Boot = {}
 
+-- 分代 GC（Lua 5.4 专有）：整帧会创建上万个短命字符串（22B 绘制记录、
+-- base64 中间串、table.concat 结果），默认的增量 GC 在真机上要花十几毫秒。
+-- 分代模式对「大量短命对象 + 少量长命对象」明显更省。
+-- LÖVE(LuaJIT/Lua 5.1) 不支持这个模式 → pcall 静默跳过，行为不变。
+pcall(collectgarbage, "generational")
+
 -- 宿主能力（由 install 传入，都是可选的）
 local runtime = nil
 -- 是否已安装（幂等：重复 install 只更新 runtime，不重复装配）
