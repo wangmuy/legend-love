@@ -277,6 +277,12 @@ local function build(Bridge, shared)
             batchTexList = {}
             return
         end
+        local sink = shared.collectResult
+        if type(sink) == "table" then
+            sink.payload = payload; sink.texList = batchTexList
+            batchTexIndex = {}; batchTexList = {}
+            return
+        end
         local capture = shared.batchCapture
         if type(capture) == "table" and type(capture.consume) == "function" then
             local ok, err = pcall(capture.consume, capture, payload, batchTexList)
@@ -327,7 +333,12 @@ local function build(Bridge, shared)
     -- 载荷 = 14B 旧格式 + 8B 子区域（u16 sx, sy, sw, sh；无 src → 0xFFFF）。
     -- 22B 旧格式**不再存在**（同一 change 内 Lua/host.gd 两侧同步，无兼容
     -- 窗口 —— host.gd 的解码按 22B stride，见其 _batch_flush 注释）。
+    local markDynamic = false
+    local dynamicOnly = false
+    function M.setDynamicMark(v) markDynamic = (v == true) end
+    function M.setDynamicOnly(v) dynamicOnly = (v == true) end
     local function batchAppend(tex, x, y, w, h, r, g, b, a, src)
+        if dynamicOnly and not markDynamic then return true end
         local slot = batchTexIndex[tex]
         if slot == nil then
             slot = #batchTexList + 1
@@ -352,7 +363,8 @@ local function build(Bridge, shared)
             if sh < 0 then sh = 0 elseif sh > 65534 then sh = 65534 end
         end
 
-        -- Lua 的 % 对正除数返回非负：-30 % 65536 = 65506（补码正确）
+        local slotEnc = slot
+        if markDynamic then slotEnc = slot + 32768 end
         batchCount = batchCount + 1
         batchBuf[batchCount] = string.char(
             x % 256, math.floor(x / 256) % 256,
@@ -360,7 +372,7 @@ local function build(Bridge, shared)
             w % 256, math.floor(w / 256) % 256,
             h % 256, math.floor(h / 256) % 256,
             r, g, b, a,
-            slot % 256, math.floor(slot / 256) % 256,
+            slotEnc % 256, math.floor(slotEnc / 256) % 256,
             sx % 256, math.floor(sx / 256) % 256,
             sy % 256, math.floor(sy / 256) % 256,
             sw % 256, math.floor(sw / 256) % 256,

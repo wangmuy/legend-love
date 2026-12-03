@@ -571,7 +571,7 @@ end
 --   旧实现（`PicLoadCache`）里 black(0x4) 和 alpha(0x2) **独立**判断
 --   → a = 255/255 = 1；新实现（`drawHandle`）里 black 优先、alpha 忽略
 --   → 默认 a = 1。**两者像素结果相同**，所以迁移后不会变。
-local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
+local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
     local EngineAPI = api()
     if not EngineAPI or not EngineAPI.map or not EngineAPI.render then return end
 
@@ -674,6 +674,10 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
         end
     end
 
+    local function markDyn(v)
+        local sp = EngineAPI.sprite
+        if sp and sp.setDynamicMark then sp.setDynamicMark(v) end
+    end
     -- 绘战斗建筑和人
     local function drawBattleCell(xx, yy, x1, y1, cell)
         local num = cell and cell.building or getBattleTile(xx, yy, 1)
@@ -697,12 +701,14 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
                     end
                 elseif flag == 4 then
                     if (xx == x) and (yy == y) then
+                        markDyn(true)
                         if v2 == 0 then
                             drawTile(pic, x1, y1)
                         else
                             -- 替身贴图：archive=v2, frameId=v1
                             drawTileFrom(v2, v1, x1, y1)
                         end
+                        markDyn(false)
                     else
                         drawTile(pic, x1, y1)
                     end
@@ -713,7 +719,9 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
         if flag == 4 and v3 >= 0 then       -- 武功效果
             local effect = cell and cell.effect or getBattleTile(xx, yy, 4)
             if effect > 0 then
+                markDyn(true)
                 drawTileFrom(3, v3, x1, y1)
+                markDyn(false)
             end
         end
     end
@@ -736,6 +744,11 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band)
             if band then
                 local d = dx + dy
                 if d < band[1] or d > band[2] then visible = false end
+            end
+            if dynOnly and visible then
+                local isDyn = (xx == x and yy == y)
+                    or (flag == 4 and v3 >= 0 and cell.effect and cell.effect > 0)
+                if not isDyn then visible = false end
             end
             if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
                 and i >= istart and i <= iend then
@@ -772,8 +785,8 @@ function MapRender.drawBattleGround(x, y)
     drawBattlePart(0, x, y, 0, 0, -1, "ground")
 end
 
-function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3, band)
-    drawBattlePart(flag, x, y, v1, v2, v3, "overlay", band)
+function MapRender.drawBattleOverlay(flag, x, y, v1, v2, v3, band, dynOnly)
+    drawBattlePart(flag, x, y, v1, v2, v3, "overlay", band, dynOnly)
 end
 
 --- 重置排序状态（测试用）

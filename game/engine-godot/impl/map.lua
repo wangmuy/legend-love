@@ -211,6 +211,7 @@ local function build(bridge, sh)
     local MapCache, BattleCache, BattleGroundCache, BattleAnimCache
     local BattleAnimDynCache, BattleAnimFrontCache
     local battleMapVersion, battleGroundVersion = 0, 0
+    local AnimSplit = { key = nil }
     -- 几何版本：只在建筑/人物/效果格（层 1/2/4）变化时递增，**不含层 5 姿态**。
     -- 武功动画（flag=4）每帧只改层 5 姿态与全局特效帧 v3，几何不变 ——
     -- 据此判定动画缓存可复用，仅重合成动态区域（见 drawBattleAnimCached）。
@@ -281,6 +282,7 @@ local function build(bridge, sh)
         BattleGroundCache:reset()
         BattleAnimCache:reset()
         BattleAnimDynCache:reset()
+        AnimSplit.key, AnimSplit.underTex = nil, nil
         BattleAnimFrontCache:reset()
         battleMapVersion = 0
         battleGroundVersion = 0
@@ -299,6 +301,7 @@ local function build(bridge, sh)
         BattleGroundCache:reset()
         BattleAnimCache:reset()
         BattleAnimDynCache:reset()
+        AnimSplit.key, AnimSplit.underTex = nil, nil
         BattleAnimFrontCache:reset()
         sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
         battleDrawCells = nil
@@ -1284,59 +1287,132 @@ local function build(bridge, sh)
     -- flag=4 武功动画：整屏静态层（排除窗口）只在几何变化时捕获一次；
     -- 窗口内格子（含主角/特效）每帧重画到区域尺寸纹理。两层叠加 =
     -- 逐像素等价于整屏立即模式，但每帧只编码 ~81 格而非 ~1000 格。
+    local function animRectOf(rec, o)
+        local byte = string.byte
+        local x = byte(rec, o + 1) + byte(rec, o + 2) * 256
+        if x >= 32768 then x = x - 65536 end
+        local y = byte(rec, o + 3) + byte(rec, o + 4) * 256
+        if y >= 32768 then y = y - 65536 end
+        local w = byte(rec, o + 5) + byte(rec, o + 6) * 256
+        local h = byte(rec, o + 7) + byte(rec, o + 8) * 256
+        return x, y, w, h
+    end
+    local function animRectHit(ax, ay, aw, ah, bx, by, bw, bh)
+        return not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay)
+    end
+    local function buildAnimSplit(payload, texList)
+        local byte = string.byte
+        local n = math.floor(#payload / 22)
+        if n == 0 then return nil end
+        local dyn, dx, dy, dw, dh = {}, {}, {}, {}, {}
+        for i = 0, n - 1 do
+            local o = i * 22
+            if (byte(payload, o + 13) + byte(payload, o + 14) * 256) >= 32768 then
+                local x, y, w, h = animRectOf(payload, o)
+                dyn[#dyn + 1] = i
+                dx[i], dy[i], dw[i], dh[i] = x, y, w, h
+            end
+        end
+        if #dyn == 0 then return nil end
+        local first, last = dyn[1], dyn[#dyn]
+        local under, over = {}, {}
+        for i = 0, n - 1 do
+            local o = i * 22
+            local isDyn = (byte(payload, o + 13) + byte(payload, o + 14) * 256) >= 32768
+            if not isDyn then
+                local rec = string.sub(payload, o + 1, o + 22)
+                local toUnder
+                if i < first then toUnder = true
+                elseif i > last then toUnder = false
+                else
+                    local x, y, w, h = animRectOf(payload, o)
+                    local hitAfter = false
+                    for k = 1, #dyn do
+                        local di = dyn[k]
+                        if di > i and animRectHit(x, y, w, h, dx[di], dy[di], dw[di], dh[di]) then
+                            hitAfter = true
+                            break
+                        end
+                    end
+                    toUnder = hitAfter
+                end
+                if toUnder then under[#under + 1] = rec else over[#over + 1] = rec end
+            end
+        end
+        local w, h = bridge.width(), bridge.height()
+        local stores = AnimSplit.stores or {}
+        AnimSplit.stores = stores
+        local function storeAt(idx)
+            local c = stores[idx]
+            if c == nil then
+                c = setmetatable({
+                    opaque = false, nativeGpu = false, nativeBlend = false,
+                    maskBinary = true,
+                }, { __index = MapCache })
+                function c:reset() MapCache.reset(self) end
+                function c:ensureSurface()
+                    local w2, h2 = bridge.width(), bridge.height()
+                    if self.image == nil or self.w ~= w2 or self.h ~= h2 then
+                        self.w, self.h = w2, h2
+                        self.image = Image:create(w2, h2, false, Image.FORMAT_RGBA8)
+                        self.texture = ImageTexture:create_from_image(self.image)
+                    end
+                    return self.image ~= nil and self.texture ~= nil
+                end
+                stores[idx] = c
+            end
+            return c
+        end
+        local function bake(parts, idx)
+            local c = storeAt(idx)
+            c:ensureSurface()
+            -- **每次烘焙前必须清空**：consume 是在现有 Image 上叠加，不清
+            -- 会把上一段动画的内容残留下来（幽灵精灵/错位地砖）。
+            c.image:fill(Color(0, 0, 0, 0))
+            c.clipX1, c.clipY1, c.clipX2, c.clipY2 = 0, 0, w, h
+            c.originX, c.originY = 0, 0
+            local cnt = #parts
+            if cnt > 0 then c:consume(table.concat(parts), texList, 0, cnt - 1) end
+            return ImageTexture:create_from_image(c.image)
+        end
+        print(string.format("[split] n=%d under=%d over=%d dyn=%d", n, #under, #over, #dyn))
+        return bake(under, 1), bake(over, 2), w, h
+    end
     local function drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
-        local band, region = computeAnimBand(x, y, w, h)
-        if band == nil then
-            drawCachedBattleGround(MR, x, y)
-            MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
-            return
-        end
-        -- **v1（AnimPic 替身帧）与 v3（AnimEffect 特效帧）不进 key**：它们
-        -- 每帧都变，正是动态层要刷新的内容。
-        local key = table.concat({
-            x, y, w, h, battleGeomVersion, v2,
-            band[1], band[2],
-        }, ":")
-        local full = BattleAnimCache.lastKey ~= key
-            or BattleAnimCache.dirty or BattleAnimCache.texture == nil
-
-        -- GPU 缓存的纹理比捕获晚一帧就绪（SubViewport UPDATE_ONCE）
-        BattleAnimCache:advanceGpu()
-        BattleAnimFrontCache:advanceGpu()
-        local layersReady = BattleAnimCache.gpuReady and BattleAnimFrontCache.gpuReady
-
-        -- ① 后层（深度 < band.dmin）：整屏捕获一次（GPU，无 CPU 合成/上传）
-        if full then
-            local okBack = BattleAnimCache:capture({ 0, 0, w, h }, function()
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, { -100000, band[1] - 1 })
-            end)
-            if not okBack then
-                drawCachedBattleGround(MR, x, y)
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
-                return
+        local EA = rawget(_G, "EngineAPI")
+        local sp = EA and EA.sprite
+        local key = table.concat({ x, y, w, h, battleGeomVersion, v2,
+            (v3 ~= nil and v3 >= 0) and 1 or 0 }, ":")
+        if AnimSplit.key ~= key then
+            local sink = {}
+            shared.collectResult = sink
+            local okc, errc = pcall(MR.drawBattleOverlay, flag, x, y, v1, v2, v3)
+            shared.collectResult = nil
+            if okc and sink.payload ~= nil then
+                local okb, ut, ot, sw, sh = pcall(buildAnimSplit, sink.payload, sink.texList)
+                if okb and ut ~= nil then
+                    AnimSplit.underTex, AnimSplit.overTex = ut, ot
+                    AnimSplit.w, AnimSplit.h = sw, sh
+                    AnimSplit.key = key
+                else
+                    print("[anim_split] build fail: " .. tostring(ut))
+                end
+            else
+                print("[anim_split] collect fail: " .. tostring(errc))
             end
-            -- ③ 前层（深度 > band.dmax）：整屏捕获一次
-            local okFront = BattleAnimFrontCache:capture({ 0, 0, w, h }, function()
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, { band[2] + 1, 100000 })
-            end)
-            if not okFront then
-                drawCachedBattleGround(MR, x, y)
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
-                return
-            end
-            BattleAnimCache.lastKey = key
-            BattleAnimCache.dirty = false
         end
-
-        -- ② 动态层：深度带内的全部格（含主角替身帧与特效帧），每帧重画。
-        local okDyn = BattleAnimDynCache:capture(region, function()
-            MR.drawBattleOverlay(flag, x, y, v1, v2, v3, band)
-        end)
         drawCachedBattleGround(MR, x, y)
-        if okDyn and layersReady then
-            BattleAnimCache:drawQuad()                          -- 后层
-            BattleAnimDynCache:drawQuad(region[1], region[2])   -- 动态层
-            BattleAnimFrontCache:drawQuad()                     -- 前层
+        if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil then
+            local hUnder = { tex = AnimSplit.underTex, w = AnimSplit.w, h = AnimSplit.h }
+            local hOver = { tex = AnimSplit.overTex, w = AnimSplit.w, h = AnimSplit.h }
+            local RB = require("framework.render_batch")
+            RB.wrap("tile", function()
+                sp.drawHandle(hUnder, 0, 0, 1, 255)
+                sp.setDynamicOnly(true)
+                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
+                sp.setDynamicOnly(false)
+                sp.drawHandle(hOver, 0, 0, 1, 255)
+            end)
         else
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
         end
