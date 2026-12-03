@@ -159,6 +159,10 @@ end
 -- 都必须提到这里一起声明。
 local b64Decoder
 local B64_ENC
+-- 12 位 → 2 个 base64 字符（4096 项）与单字符表。同样必须声明成 local，
+-- 否则函数体里的引用会编译成全局读（严格全局模式下直接报错、整屏变黑）。
+local B64_T2
+local B64_A
 
 --- 从文件直接读出「16 位有符号小端」整数表（**大文件专用快路径**）
 --
@@ -335,38 +339,44 @@ end
 -- @return string
 function B.b64encode(s)
     if type(s) ~= "string" or #s == 0 then return "" end
-    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    local enc = B64_ENC
-    if enc == nil then
-        enc = {}
-        for i = 1, 64 do enc[i - 1] = alphabet:sub(i, i) end
-        B64_ENC = enc
+    -- **12 位查表**：每 3 字节（24 位）拆成两个 12 位下标，各查一次
+    -- 「2 个 base64 字符」的表，只做 1 次拼接。原实现 4 次查表 + 3 次拼接，
+    -- 真机 20KB 要 6.9ms（纯 Lua 逐 3 字节循环），武功 overlay 38.8KB 就是
+    -- 13ms —— 比 GDScript 侧解码贵一个量级。
+    local T2 = B64_T2
+    if T2 == nil then
+        local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        T2 = {}
+        local A = {}
+        for v = 0, 63 do A[v] = alphabet:sub(v + 1, v + 1) end
+        B64_A = A
+        for v = 0, 4095 do
+            local a = (v >> 6) & 63
+            local b = v & 63
+            T2[v] = alphabet:sub(a + 1, a + 1) .. alphabet:sub(b + 1, b + 1)
+        end
+        B64_T2 = T2
     end
-
     local out, oi = {}, 0
     local n = #s
+    local byte = string.byte
     local i = 1
-    while i + 2 <= n do
-        local b1, b2, b3 = s:byte(i, i + 2)
+    local lim = n - 2
+    while i <= lim do
+        local b1, b2, b3 = byte(s, i, i + 2)
         local v = b1 * 65536 + b2 * 256 + b3
         oi = oi + 1
-        out[oi] = enc[v >> 18] .. enc[(v >> 12) & 63] .. enc[(v >> 6) & 63] .. enc[v & 63]
+        out[oi] = T2[v >> 12] .. T2[v & 4095]
         i = i + 3
     end
     local rem = n - i + 1
     if rem == 1 then
-        local v = s:byte(i) * 65536
-        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
-        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
-        oi = oi + 1; out[oi] = "="
-        oi = oi + 1; out[oi] = "="
+        local v = byte(s, i) * 65536
+        oi = oi + 1; out[oi] = T2[v >> 12] .. "=="
     elseif rem == 2 then
-        local b1, b2 = s:byte(i, i + 1)
+        local b1, b2 = byte(s, i, i + 1)
         local v = b1 * 65536 + b2 * 256
-        oi = oi + 1; out[oi] = enc[math.floor(v / 262144)]
-        oi = oi + 1; out[oi] = enc[math.floor(v / 4096) % 64]
-        oi = oi + 1; out[oi] = enc[math.floor(v / 64) % 64]
-        oi = oi + 1; out[oi] = "="
+        oi = oi + 1; out[oi] = T2[v >> 12] .. B64_A[(v >> 6) & 63] .. "="
     end
     return table.concat(out)
 end
