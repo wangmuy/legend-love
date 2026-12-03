@@ -297,6 +297,26 @@ GPU MultiMesh 全量重建（8~11fps）、GPU 增量补丁（11fps）。
 需要在下一帧显式释放/上传完成。切分算法本身已证明能把每帧压到 16.7ms，
 不需要重做。已回滚到验证通过的基线。
 
+### 3.15 二分定位 B 黑屏（本轮最新）
+
+逐项二分（每步都跑完整桌面像素门）：
+
+| 改动范围 | 武功像素门 |
+|---|---|
+| 只有 sprite.lua 标记/采集 + map_render.lua 标记/dynOnly | **PASS** |
+| 再加 map.lua 的 AnimSplit 声明与 reset 两行 | **PASS** |
+| 再加 buildAnimSplit + 切分绘制（direct node draw） | FAIL：A 黑 |
+| 烘焙改成「每次新建 ImageTexture」 | FAIL：A 对、B 黑 |
+| 两张纹理改成同一批次内 drawHandle | FAIL：A 对、B 黑 |
+| 新建纹理前显式 free 旧纹理 | FAIL：A 黑、B 对 |
+
+结论进一步收窄：**标记 infra 与算法都无罪，问题只在 map.lua 烘焙出的
+ImageTexture 的上传/引用时机**。现象是「刚上传过纹理的那一侧截图变黑」，
+且新建/释放纹理会互换哪一侧变黑 —— 典型的异步上传未完成就被采样。
+下一步应让烘焙产生的纹理**跨至少一帧再使用**（例如 bake 后把新纹理放进
+pending，下一帧才切换到 AnimSplit.underTex/overTex），而不是在同帧
+create_from_image 后立即画。已回滚到验证通过的基线。
+
 ## 4. 跨语言调用：现状盘点与两条可选路线
 
 ### 4.1 一次「真跨语言」的渲染调用有哪些
