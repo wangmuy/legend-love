@@ -1372,7 +1372,15 @@ local function build(bridge, sh)
             c.clipX1, c.clipY1, c.clipX2, c.clipY2 = 0, 0, w, h
             c.originX, c.originY = 0, 0
             local cnt = #parts
-            if cnt > 0 then c:consume(table.concat(parts), texList, 0, cnt - 1) end
+            if cnt > 0 then
+                -- 整批交给 GDScript 一次合成：避免 ~900 次 Lua->C++ blend。
+                local frameImageOf = shared.frameImageOf
+                local sources = Array()
+                sources:append(nil)   -- payload 的 slot 是 1 基，补 0 号占位
+                for si = 1, #texList do sources:append(frameImageOf(texList[si])) end
+                gpuCall("cache_blend", c.image, bridge.b64encode(table.concat(parts)),
+                    sources, 0, cnt - 1, 0, 0, w, h, true, 0, 0)
+            end
             return ImageTexture:create_from_image(c.image)
         end
         print(string.format("[split] n=%d under=%d over=%d dyn=%d", n, #under, #over, #dyn))
