@@ -136,6 +136,44 @@ cells 已按 (x+y, x-y) 排序 ⇒ **深度带是连续的一段**，所以
 要么 z-order 错（像素门挂），要么为了 z-order 分段而引入等量 blit 复制。
 GPU MultiMesh 路径（每帧重建实例数组）实测更慢（8fps）。
 
+### 3.6 本轮实测：「GPU 增量补丁」也不成立（有决定性数据）
+
+想法：首次把整条 overlay 画进一个 SubViewport（MultiMesh 实例顺序 = 原绘制
+顺序 ⇒ z-order 逐位一致），同时给「会变的精灵」（主角替身帧/特效帧）在
+22B 记录里用 slot 的 bit15 打标记；之后每帧只 patch 那十来个实例
+（set_instance_transform_2d / set_instance_color / set_instance_custom_data），
+静态实例永不重建。
+
+实现后**像素门全过**（桌面 34/34、真机 58/58），但真机 **9~10fps**，
+比 CPU 合成（13.9fps）还差。逐项排除：
+
+| 假设 | 实测 | 结论 |
+|------|------|------|
+| 「每帧整屏 SubViewport 重渲染」太贵 | 关掉 patch 里的 UPDATE_ONCE（画面冻结）→ 帧率**完全不变** | 否 |
+| full 太频繁 | 真机打印 key：一段动画里只有 **2 次** full（仅 v3<0 → v3>=0 翻面） | 否 |
+| Lua 逐格空转 | 加 dynOnly 在框架层直接跳过非动态格（drawBattleOverlay(..., dynOnly)） | 已修，但帧率不变 |
+| 逐帧 patch 本身的开销 | Lua 侧打印：patch ms=62 batch=0 | **是** |
+
+决定性数据：一次 patch 调用耗时 **62ms**，而这一批**编码了 0 条精灵**
+（batch=0）。动画结束后同样的 patch 调用也要 **17~20ms**。也就是说，
+「capture 的 clip 存取 + ensureSurface 的 cache_surface/get_texture +
+cache_patch 的 gpuCall」这一串**固定跨语言开销**就有 19ms/帧 ——
+「只 patch 26 条」省下来的编码量根本抵不过它。
+
+结论：在 lua-gdextension 每次调用 ~11µs、且一条 patch 链路要十几次调用的
+前提下，**任何「每帧都跨语言提交一次」的方案在真机上都撞同一堵墙**。
+真正要做的不是「少传一些数据」，而是**把整个逐帧提交环节从 Lua 侧拿掉**
+（例如由 GDScript 侧持有动画帧序列自己推进），那是架构级改动。
+
+### 3.7 真机剩余成本结构（本轮测到的新事实）
+
+- 同一份 Lua + CPU 合成代码，真机是桌面的 **6.4×**（overlay 11.6ms → 74.5ms）。
+- 真机 full 重建次数 = **2/段动画**，不是「每帧重建」。
+- flag=0 的静止帧**已经命中缓存**（battleQuad=39/60、groundQuad=59/60），
+  但 p50 仍是 **27ms** —— 说明战斗 overlay 之外还有 ~20ms/帧的固定成本
+  （真机 GPU 侧只有 15 draw call / 298 prim，不是 GPU）。
+- 因此即使把动画帧压到 0，60fps（16.7ms）也需要同时解决这 ~20ms 的底噪，
+  而它不在本轮已定位的渲染链路里，需要另做一次分帧剖析。
 ## 4. 跨语言调用：现状盘点与两条可选路线
 
 ### 4.1 一次「真跨语言」的渲染调用有哪些
