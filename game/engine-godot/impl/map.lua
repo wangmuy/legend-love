@@ -1554,7 +1554,14 @@ local function build(bridge, sh)
             end
             -- 3 帧（真机 ~115ms）静止才捕获：行走 burst 的 50ms 步进间隙
             -- 不再触发 239ms 级的捕获尖峰，菜单思考等长静帧仍会落缓存。
-            if BattleCache.stableFrames >= 3 and BattleCache.pendingPayload == nil then
+            --
+            -- **但「还没有任何缓存」时不等待**（战斗刚进入的第一帧）：此时没有
+            -- 可复用的旧贴图，直绘只是白白多花 ~70ms；而 3 帧等待会让玩家看到
+            -- 3 帧的 3368 图元直绘（真机实测这 3 帧是 70/67/133ms）。
+            -- 没有旧贴图就没有「姿态滞后」的顾虑 —— 直接捕获即可。
+            local noTextureYet = (BattleCache.texture == nil)
+            if (noTextureYet or BattleCache.stableFrames >= 3)
+                    and BattleCache.pendingPayload == nil then
                 BattleCache.deferCapture = true
                 BattleCache.pendingKey = {
                     flag = flag, x = x, y = y, w = w, h = h,

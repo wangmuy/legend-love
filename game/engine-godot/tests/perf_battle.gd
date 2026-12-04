@@ -74,6 +74,18 @@ func _process(delta: float) -> void:
 		_samples.append(delta * 1000.0)
 		_prims.append(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
 		_dcls.append(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
+		# 尖峰帧当场记下缓存状态 —— 「为什么这一帧慢」的答案就在这里，
+		# 事后再问已经晚了（状态每帧都在变）。
+		if delta * 1000.0 > 20.0:
+			print("[BP] 尖峰 f%d %.1fms prim=%.0f %s" % [
+				_samples.size(), delta * 1000.0,
+				Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME),
+				_lua_str(LUA_CACHE_STATE)])
+			# process 时间 vs 帧时间：process 大 = Lua 侧忙；process 小 = GPU/等待
+			print("[BP]    frame=%.1fms process=%.2fms physics=%.2fms" % [
+				delta * 1000.0,
+				Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
+				Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0])
 		if _samples.size() >= SAMPLE:
 			_report()
 			get_tree().quit(0)
@@ -105,13 +117,44 @@ func _report() -> void:
 	print("[BP] prim avg=%.0f max=%.0f   draw_calls avg=%.0f max=%.0f" % [
 		psum / float(n), _prims.max(), dsum / float(n), _dcls.max()])
 	# 超 20ms 的帧序号（周期性尖峰 = 用户感知的「卡」）
+	# 尖峰在时间轴上的位置（不是排序后的位置）——「是不是只在开头」一眼看出
 	var spikes: Array[int] = []
 	for i in range(n):
-		if sorted[i] > 20.0:
+		if _samples[i] > 20.0:
 			spikes.append(i)
-	print("[BP] >20ms 帧数=%d/%d" % [spikes.size(), n])
+	print("[BP] >20ms 帧序号（时间轴）: %s" % str(spikes))
+	# 去掉前 10 帧后的分布（= 稳态）
+	var steady: Array[float] = []
+	for i in range(10, n):
+		steady.append(_samples[i])
+	steady.sort()
+	if steady.size() > 0:
+		var sn := steady.size()
+		var ssum := 0.0
+		for v in steady:
+			ssum += v
+		print("[BP] 稳态（去掉前 10 帧，%d 帧）: avg=%.2f p50=%.2f p90=%.2f max=%.2f → fps=%.1f" % [
+			sn, ssum / float(sn), steady[int(sn * 0.5)],
+			steady[int(min(sn - 1, int(sn * 0.9)))], steady[sn - 1],
+			1000.0 / max(0.01, steady[int(sn * 0.5)])])
 	print("[BP] 缓存状态: ", _lua_str(LUA_CACHE_STATE))
 
+
+# 当前活跃的协程名（尖峰时谁在跑）
+const LUA_COROUTINES := """
+local ok, sched = pcall(require, 'framework.coroutine_scheduler')
+if not ok then return '?' end
+local inst = sched.getInstance and sched.getInstance()
+local list = inst and inst.coroutines
+if type(list) ~= 'table' then return '?' end
+local names = {}
+for _, co in ipairs(list) do
+	if type(co) == 'table' and co.name and co.isDone ~= true then
+		names[#names + 1] = tostring(co.name)
+	end
+end
+return '[' .. table.concat(names, ',') .. ']'
+"""
 
 const LUA_START := """
 local ok = pcall(LoadRecord, 0)
@@ -134,10 +177,20 @@ for i = 1, 64 do
 	if name == nil then break end
 	if name == 'BattleCache' then BC = value break end
 end
-if not BC then return 'no BattleCache' end
-return string.format('dirty=%s ver=%s last=%s stable=%s tex=%s gpu=%s',
-	tostring(BC.dirty), tostring(BC.seenVersion), tostring(BC.lastVersion),
-	tostring(BC.stableFrames), tostring(BC.texture ~= nil), tostring(BC.gpuActive))
+local BG, BV
+for i = 1, 64 do
+	local name, value = debug.getupvalue(EA.map.drawBattle, i)
+	if name == nil then break end
+	if name == 'BattleGroundCache' then BG = value end
+	if name == 'battleGroundVersion' then BV = value end
+end
+local function fmt(n, c, cur)
+	if c == nil then return n .. '=nil' end
+	return string.format('%s[dirty=%s last=%s tex=%s gpu=%s]', n,
+		tostring(c.dirty), tostring(c.lastVersion),
+		tostring(c.texture ~= nil), tostring(c.gpuActive))
+end
+return fmt('O', BC) .. ' ' .. fmt('G', BG) .. ' groundVer=' .. tostring(BV)
 """
 
 
