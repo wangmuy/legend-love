@@ -449,3 +449,72 @@ adb logcat -v brief | grep VERIFY
 - 桌面全量：**58 PASS / 0 FAIL**，武功 54~57 fps
 - MI MAX 2 全量：**58 PASS / 0 FAIL**，FATAL=0，截图 23 张
 - Lua 单测：**4591/4591 PASS**
+---
+
+## 4. 真机战斗 60fps（本轮结论）
+
+### 4.1 决定性修复：`clearBattleTile` 不该作废整屏缓存
+
+`WarSetPerson()`（`script/battle/battle_flow.lua:488`）**每帧**都做：
+
+```lua
+CleanWarMap(2, -1)   -- 清人物 id 层
+CleanWarMap(5, -1)   -- 清人物贴图层
+SetWarMap(x, y, 2, i)
+SetWarMap(x, y, 5, 贴图)
+```
+
+而 `impl/map.lua` 的 `clearBattleTile` 原来**无条件**：
+
+1. `battleTileView = nil` —— 6 层全量视图每帧重建（真机 ~6ms/帧）
+2. `battleMapVersion = battleMapVersion + 1` —— `BattleCache` 的
+   `lastVersion == version` 命中判定**永远失败**
+
+于是**待机帧每帧走整屏直绘**。这解释了为什么「武功动画有 AnimSplit 缓存
+所以已经 60fps，但战斗整体还是卡」—— 卡的是待机帧。
+
+`clearBattleTile` 的原注释其实已经写了「层2/5 不算几何变化」，
+但代码仍无条件递增版本 —— **注释与实现不一致**，这是根因。
+
+### 4.2 真机前后对比（MI MAX 2 / Adreno 506）
+
+用 `engine-godot/tests/perf_battle.gd` 纯采样（只读 Performance，不伪造绘制）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| p50 | 22.22 ms（45 fps） | **16.67 ms（60 fps）** |
+| p90 | 27.52 ms（36 fps） | **16.67 ms（60 fps）** |
+| prim avg | 3612 | 261 |
+| 缓存 | `tex=false last=nil` | `tex=true gpu=true` |
+
+桌面像素门：战斗混合 60.0fps、稳定 62.1fps、武功 58.3fps。
+
+### 4.3 豁免的**边界**（踩过的坑）
+
+「层 2/5 不算几何变化」**只对清写成立**，对写入不成立：
+
+| 调用 | 语义 | 豁免？ |
+|---|---|---|
+| `clearBattleTile(2/5)` | 每帧的**清**，立刻被写回，中间态 | ✅ |
+| `setBattleTile(2/5)` | **写**进去的值就是缓存要画的内容 | ❌ |
+
+一起豁免会让「我方回合」像素门从 885px（豁免/不豁免都失败）变差，
+且缓存里人物贴图停在旧值。`setBattleTile` 的递增本来受
+`旧值 ~= 新值` 保护，不产生每帧失效，不需要豁免。
+
+### 4.4 已知未解决：`WMAP缓存diff@我方回合` 像素门
+
+该断言**在本次改动之前就失败**：
+
+| 代码状态 | diff |
+|---|---|
+| 基线（stash 掉本轮全部改动） | 702 px |
+| 本轮改动 | 760 px（同一份代码两次运行完全相同） |
+
+bbox 在右上 `(383,323)-(421,383)`（38×60 = 一格）。像素分析：
+缓存侧多灰色（68/52/36 阴影/抗锯齿边）、少红色；直绘侧多红色 266+258
+且有草地/建筑色 —— **缓存里 vs 直绘里同一格子的内容归属不同**。
+
+与「真机帧率」是两个独立问题。本轮目标（帧率）已达成，这条留待单独排查。
+排查入口建议：对比 `drawBattlePart` 的 `getBattleDrawCells()` 稀疏表与
+`battleTileView` 在该格上的 `fighter/picture` 是否一致。
