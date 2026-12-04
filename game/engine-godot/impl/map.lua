@@ -377,22 +377,24 @@ local function build(bridge, sh)
 
     --- 写战斗地图瓦片（layer 0..5）
     --
-    -- 层 2/5 是「谁站在这个格子、用什么贴图」—— `WarSetPerson()` 每帧都清写
-    -- 一遍。它们**不改变格子集合**，所以既不该清 `battleTileView`
-    -- （6 层全量视图，真机 ~6ms/帧），也不该递增 `battleMapVersion`
-    -- （会让整屏 BattleCache 永久失效）。真正的换格由
-    -- `map_data.getBattleDrawCells` 的几何比对发现。
+    -- **这里不能像 clearBattleTile 那样跳过 picOnly**（实测：跳过会让
+    -- 「我方回合」像素门挂 885px，缓存里人物的贴图/位置停在旧值）：
+    --
+    --   clearBattleTile(2/5) 是 `WarSetPerson` 每帧的**清**，清完立刻写回，
+    --   中间态不该让缓存失效 —— 那条跳过是安全的。
+    --
+    --   setBattleTile(2/5) 是**写**，写进去的值就是缓存里要画的东西。
+    --   它的版本递增本来就受 `旧值 ~= 新值` 保护，只有真变化才触发，
+    --   所以不需要也不应该跳过。
     function M.setBattleTile(x, y, layer, value)
-        local picOnly = (layer == 2 or layer == 5)
-        if not picOnly then
+        local layerIsMask = (layer == 2 or layer == 5)
+        if not layerIsMask then
             battleTileView = nil
             battleDrawCells = nil
         end
         local D = data()
         if D.getBattleTile(x, y, layer) ~= value then
-            if not picOnly then
-                battleMapVersion = battleMapVersion + 1
-            end
+            battleMapVersion = battleMapVersion + 1
             if layer == 0 then
                 battleGroundVersion = battleGroundVersion + 1
             end
@@ -1555,12 +1557,16 @@ local function build(bridge, sh)
             -- 3 帧（真机 ~115ms）静止才捕获：行走 burst 的 50ms 步进间隙
             -- 不再触发 239ms 级的捕获尖峰，菜单思考等长静帧仍会落缓存。
             --
-            -- **但「还没有任何缓存」时不等待**（战斗刚进入的第一帧）：此时没有
-            -- 可复用的旧贴图，直绘只是白白多花 ~70ms；而 3 帧等待会让玩家看到
-            -- 3 帧的 3368 图元直绘（真机实测这 3 帧是 70/67/133ms）。
-            -- 没有旧贴图就没有「姿态滞后」的顾虑 —— 直接捕获即可。
-            local noTextureYet = (BattleCache.texture == nil)
-            if (noTextureYet or BattleCache.stableFrames >= 3)
+            -- **必须等满 3 帧，即使还没有任何纹理**（实测踩过）：一度想
+            -- 「没有旧贴图就不必等」（`noTextureYet`），结果战斗中「我方回合」
+            -- 的像素门挂 760px —— 捕获发生在**内容尚未稳定**的那一帧
+            -- （高亮/光标还没画上去），而此后 `version` 不再变，`hit` 判定
+            -- 成立，于是那张缺了高亮的贴图被**长期复用**。
+            --
+            -- 也就是说：3 帧等待不是为了省 capture 次数，而是
+            -- **等画面内容收敛到最终形态**。没有可复用的旧贴图时，
+            -- 直绘这 3 帧是必要的代价。
+            if BattleCache.stableFrames >= 3
                     and BattleCache.pendingPayload == nil then
                 BattleCache.deferCapture = true
                 BattleCache.pendingKey = {
