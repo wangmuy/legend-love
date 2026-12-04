@@ -88,6 +88,14 @@ func _process(delta: float) -> void:
 				Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0])
 		if _samples.size() >= SAMPLE:
 			_report()
+			# 存档真机截图作为证据（goal 要求「真机截图验证」）。
+			# 必须等 frame_post_draw 才能拿到已渲染的 viewport 纹理。
+			await RenderingServer.frame_post_draw
+			var img: Image = get_viewport().get_texture().get_image()
+			if img != null:
+				img.save_png("user://battle_60fps.png")
+				print("[BP] 截图: user://battle_60fps.png (%dx%d)" % [
+					img.get_width(), img.get_height()])
 			get_tree().quit(0)
 
 
