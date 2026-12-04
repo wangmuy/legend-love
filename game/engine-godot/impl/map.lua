@@ -376,12 +376,23 @@ local function build(bridge, sh)
     end
 
     --- 写战斗地图瓦片（layer 0..5）
+    --
+    -- 层 2/5 是「谁站在这个格子、用什么贴图」—— `WarSetPerson()` 每帧都清写
+    -- 一遍。它们**不改变格子集合**，所以既不该清 `battleTileView`
+    -- （6 层全量视图，真机 ~6ms/帧），也不该递增 `battleMapVersion`
+    -- （会让整屏 BattleCache 永久失效）。真正的换格由
+    -- `map_data.getBattleDrawCells` 的几何比对发现。
     function M.setBattleTile(x, y, layer, value)
-        battleTileView = nil
-        battleDrawCells = nil
+        local picOnly = (layer == 2 or layer == 5)
+        if not picOnly then
+            battleTileView = nil
+            battleDrawCells = nil
+        end
         local D = data()
         if D.getBattleTile(x, y, layer) ~= value then
-            battleMapVersion = battleMapVersion + 1
+            if not picOnly then
+                battleMapVersion = battleMapVersion + 1
+            end
             if layer == 0 then
                 battleGroundVersion = battleGroundVersion + 1
             end
@@ -398,10 +409,32 @@ local function build(bridge, sh)
     end
 
     --- 把战斗地图某层整层填成给定值（回合开始清移动范围/命中效果）
+    --
+    -- ### 为什么层 2/5 不清 `battleMapVersion`（真机战斗待机 36fps 的根因）
+    --
+    -- `WarSetPerson()` 每帧都调 `CleanWarMap(2,-1)` + `CleanWarMap(5,-1)` 再
+    -- 写回同一批格子。原来这里**无条件** `battleMapVersion = battleMapVersion + 1`
+    -- 并 `battleTileView = nil`，于是：
+    --
+    --   · `BattleCache` 的 `lastVersion == version` 命中判定**永远失败**
+    --     → 待机帧每帧走整屏直绘（真机 prim=3612、p90 36fps）
+    --   · `battleTileView` 每帧被清空 → 内层循环退化成逐格调契约函数
+    --
+    -- 层 2（fighter id）/ 层 5（picture）的语义是「同一个格子上挂谁、用什么贴图」，
+    -- **不改变格子集合**，也不改变地面层。而 `battleMapVersion` 是地面+overlay
+    -- 整个缓存的失效信号 —— 人物换贴图不该让整屏缓存作废。
+    --
+    -- `map_data.clearBattleTile` 已经用 `battleDrawCellsPicDirty` 单独标了
+    -- 「人物/贴图变了」，`getBattleDrawCells` 会据此重建稀疏表，粒度正确。
+    -- 真正的「人走到新格子」由紧随其后的 `setBattleTile` 发现（它比对旧值，
+    -- 值不同才递增版本），那条路径不受影响。
     function M.clearBattleTile(layer, value)
-        battleTileView = nil
-        battleDrawCells = nil
-        battleMapVersion = battleMapVersion + 1
+        local picOnly = (layer == 2 or layer == 5)
+        if not picOnly then
+            battleTileView = nil
+            battleDrawCells = nil
+            battleMapVersion = battleMapVersion + 1
+        end
         if layer == 0 then
             battleGroundVersion = battleGroundVersion + 1
         end
