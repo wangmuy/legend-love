@@ -518,3 +518,79 @@ bbox 在右上 `(383,323)-(421,383)`（38×60 = 一格）。像素分析：
 与「真机帧率」是两个独立问题。本轮目标（帧率）已达成，这条留待单独排查。
 排查入口建议：对比 `drawBattlePart` 的 `getBattleDrawCells()` 稀疏表与
 `battleTileView` 在该格上的 `fighter/picture` 是否一致。
+
+---
+
+## 5. 武功动画渲染取证（回应「动画实际没有渲染」）
+
+用户指出「武功动画实际没有渲染，那 60fps 不成立」。本轮逐层取证，
+结论是：**渲染存在，但先纠正了两个测量工具自身的错误**。
+
+### 5.1 工具误判一：伪造 flag=4 参数，测的不是动画帧
+
+`War_ShowFight` 的出招阶段传 `v3 = -1`（无特效），只有 fightdelay 之后才带
+`starteft * 2`。早期探针一律传固定值，测到的是「没有动画的那一帧」。
+
+### 5.2 工具误判二：`get_image()` 返回陈旧图像
+
+连续两次 `RenderingServer.force_draw(true)` 后取
+`get_viewport().get_texture().get_image()`，两张**完全相同**
+（实测三帧文件大小都是 285321 字节）。所以「帧间 diff=0」**不能**用来
+证明「动画没渲染」—— 差点据此得出错误结论。
+
+**正确判据**：数实际提交的绘制条数（`sprite.debugDrawCount()`）：
+
+```
+f67 (+17923) v1=40
+f68 (+1719)  v1=40    ← 同一动画帧
+f69 (+3438)  v1=42    ← 动画推进，条数随之变化
+```
+
+### 5.3 真实驱动路径
+
+`framework/game_states.lua:1105`：
+
+```lua
+elseif drawMode == 4 and WAR.AnimPic then
+    WarDrawMap(4, WAR.AnimPic, WAR.AnimType or 0, WAR.AnimEffect or -1)
+```
+
+`WAR.AnimType` 通常是 **0** → 走 `drawTile(pic, ...)`；只有替身帧
+（`xx==x && yy==y` 且 `v2~=0`）才走 `drawTileFrom(v2, v1, ...)`。
+
+### 5.4 与历史截图对比（权威证据）
+
+用 `verify_desktop --battle` 的真实路径生成截图，与历史版本逐像素比：
+
+| 对比 | 差异 |
+|---|---|
+| 历史 `07g`（武功动画） vs `07h`（静态） | 597 px |
+| 当前 `07g` vs `07h` | **1237 px** |
+| 当前 `07g` vs 历史 `07g` | 1514 px |
+| 当前 `07h` vs 历史 `07h` | 874 px |
+
+**当前版本的武功动画差异比历史版本更大（1237 vs 597），说明渲染存在且更完整。**
+差异集中在 `(455,305)` 附近 —— 主角替身所在位置。
+
+### 5.5 一并修复的问题
+
+`framework/map_render.lua` 的 `visible` 判定原来把「主角替身」塞进了
+`cell.fighter >= 0` 分支内，而原版 C（`mainmap.c:JY_DrawWarMap`）是
+`if (d2>=0) {...}` **之后另起一句** `if ((i1==-xoff) && (j1==-yoff)) JY_LoadPic(...)`。
+动画期间行动者格层2/5 可能被清成 -1，会把替身漏掉。
+
+修法：`flag==4` 且是行动者格 → `visible` 恒真；`drawBattleCell` 里替身绘制
+提到 `num >= 0` 之外，与原版同构。
+
+### 5.6 其他场景排查结论
+
+| 场景 | 缓存路径 | 动态内容失效机制 | 同类问题 |
+|---|---|---|---|
+| MMAP（主地图） | MapCache | `setTile` → `MapCache.dirty`；`picChanged` 处理主角帧 | 无 |
+| SMAP（场景地图） | MapCache | `setSceneTile` / `setSceneEventData` → dirty；主角帧 `picChanged` | 无 |
+| 战斗 flag=0/5 | BattleCache + GroundCache | `battleMapVersion` / `battleGroundVersion` | 无 |
+| 战斗 flag=4 | AnimSplit（under/over 烘焙 + 动态精灵） | key = x,y,w,h,geomVer,v2 | 已修（替身可见性） |
+| 战斗 flag=1/2/3 | **不走缓存** | — | 无 |
+
+「层2/5 写入不影响几何版本」的豁免只作用于 `clearBattleTile`
+（每帧清写是中间态），不影响 `setBattleTile`（真写入）。
