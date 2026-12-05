@@ -594,3 +594,79 @@ elseif drawMode == 4 and WAR.AnimPic then
 
 「层2/5 写入不影响几何版本」的豁免只作用于 `clearBattleTile`
 （每帧清写是中间态），不影响 `setBattleTile`（真写入）。
+
+---
+
+## 6. 武功动画（flag=4）渲染排查进展
+
+### 6.1 本轮已修的**两个真 bug**（`5b9a621`、`d9f6588`）
+
+**① `flag==4` 时非行动者格不画**
+
+`framework/map_render.lua` 的 `drawBattlePart` 里 `flag` 分支只有
+`0/1/2/5`（常规显示）和 `3`（命中变黑），**`flag==4` 没有分支**。
+原版 `mainmap.c:JY_DrawWarMap` 的 `case 4:` 有 `else`：
+`else JY_LoadPic(0,pic,x1,y1,0,0)` —— 其他角色照常显示。
+漏掉它 ⇒ 出招期间除行动者外**所有人消失**。
+
+**② 循环范围误用 scissor 裁剪区**
+
+`drawBattlePart` 用 `EngineAPI.render.getClip()` 决定遍历哪些格子，但那
+返回的是 **scissor**。原版用的是 `g_Surface->clip_rect`（画布尺寸，恒等于屏
+幕）。`War_ShowFight` 的 fastdraw 模式每帧把 scissor 设成「新旧替身帧的差异
+小矩形」（实测 `479,335 42x48`），遍历范围被缩到那一小块 ⇒ 除行动者外的人
+和地面都不在循环里。
+
+### 6.2 仍未解决：AnimPic 推进但画面只有 3 种
+
+真机实测（`battle_anim_probe.tscn`，真实玩家路径 + 按键注入）：
+
+```
+AnimPic: 26 → 28 → 30 → 32 → 34 → 36 → 38 → 40 → 42 → 44 → 46 → 48 → 50
+画面哈希:   A    B    C    C    C    C    C    C    C    C    C    C    D
+```
+
+**已逐项排除**（每条都有实测数据）：
+
+| 怀疑点 | 验证方法 | 结论 |
+|---|---|---|
+| 帧数据损坏 | `pixelSource` 里每帧 RGBA 的不透明像素数 + 校验和 | 全不同（940/951/1043/1014…） |
+| 纹理共用 | `getHandle(4, f)` 的 `tex:get_instance_id()` | 51 帧 51 个不同实例，0 共用 |
+| 锚点出屏 | 各帧 `xoff/yoff` → 屏幕坐标 | 都在 `(483,315)~(493,339)` |
+| AnimSplit 缓存 | 在 key 里加 `v1` / 完全禁用缓存 | 画面仍 3 种 |
+| scissor 裁剪 | 画前 `setClip(0,0,0,0)` | 画面仍 3 种 |
+| `v1` 参数 | 强制 `v1` 从 2 扫到 164 | 画面只变 1 次，之后恒定 |
+| 绘制调用 | `SA.draw(atlas, pic, x, y)` 全参数日志 | 调用全对、帧号全对 |
+
+### 6.3 关键新线索：动画推进速度慢 15 倍
+
+实测 `AnimPic` 两帧之间的间隔：
+
+```
+帧1207 → AnimPic=30   间隔 43 帧（717 ms）
+帧1255 → AnimPic=32   间隔 48 帧（800 ms）
+帧1303 → AnimPic=34   间隔 48 帧（800 ms）
+帧1359 → AnimPic=36   间隔 56 帧（934 ms）
+```
+
+`War_ShowFight` 的循环是 `WaitFrame(1*CC.Frame-(tend-tstart))`，`CC.Frame=50`，
+本应每 ~50 ms 推进一帧。实测 **~800 ms**，慢 16 倍。
+
+`CoroutineScheduler:update` 本身是 60 次/秒（已实测，正常）。
+
+**这条线索最可能解释用户看到的「动画看不到」**：每帧停 0.8 秒，人眼看到的是
+定格画面而不是招式动画。下一步应从这里查 —— 即 `War_ShowFight` 循环体内部
+（`ShowScreen` / `WarSetPerson` / `WarDrawMap`）单帧耗时，看 `tend-tstart`
+为何接近 0（导致 `WaitFrame` 不等）或为何循环整体慢。
+
+### 6.4 排查工具（已入库）
+
+`engine-godot/tests/battle_anim_probe.gd` + `.tscn`：
+
+```
+godot --path game --main-scene res://engine-godot/tests/battle_anim_probe.tscn
+```
+
+**必须用这个探针**。之前的 6 个探针全部无效，因为都在 `Boot.draw` 之外调
+`SA.draw` —— 被 `shared.drawLoop ~= true` 守卫静默丢弃（返回 `false`）。
+有效探针的唯一形态是「让游戏自己跑，旁路记录」。
