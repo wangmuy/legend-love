@@ -1446,6 +1446,21 @@ local function build(bridge, sh)
             end
         end
         drawCachedBattleGround(MR, x, y)
+        -- 诊断钩子（shared.animProbe）：只读统计，不改变绘制。
+        -- 用来回答「武功动画到底画了什么」—— 见 tests/probe_anim.gd。
+        if shared.animProbe then
+            local uw, uh = -1, -1
+            if AnimSplit.underTex ~= nil then
+                local okw, wv = pcall(function() return AnimSplit.underTex:get_width() end)
+                local okh, hv = pcall(function() return AnimSplit.underTex:get_height() end)
+                uw, uh = (okw and wv) or -1, (okh and hv) or -1
+            end
+            pcall(shared.animProbe, string.format(
+                "key=%s under=%s tex=%sx%s splitW=%s v1=%s v2=%s v3=%s",
+                tostring(AnimSplit.key), tostring(AnimSplit.underTex ~= nil),
+                tostring(uw), tostring(uh), tostring(AnimSplit.w),
+                tostring(v1), tostring(v2), tostring(v3)))
+        end
         if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil then
             local hUnder = { tex = AnimSplit.underTex, w = AnimSplit.w, h = AnimSplit.h }
             local hOver = { tex = AnimSplit.overTex, w = AnimSplit.w, h = AnimSplit.h }
@@ -1453,7 +1468,14 @@ local function build(bridge, sh)
             RB.wrap("tile", function()
                 sp.drawHandle(hUnder, 0, 0, 1, 255)
                 sp.setDynamicOnly(true)
+                local before = sp.debugDrawCount and sp.debugDrawCount() or 0
                 MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
+                if shared.animProbe and sp.debugDrawCount then
+                    local skipped = (sp.debugSkipped and sp.debugSkipped() or 0)
+                    pcall(shared.animProbe, string.format(
+                        "dynDraw=%d skipped=%d",
+                        sp.debugDrawCount() - before, skipped))
+                end
                 sp.setDynamicOnly(false)
                 sp.drawHandle(hOver, 0, 0, 1, 255)
             end)
