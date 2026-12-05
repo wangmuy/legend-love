@@ -670,3 +670,45 @@ godot --path game --main-scene res://engine-godot/tests/battle_anim_probe.tscn
 **必须用这个探针**。之前的 6 个探针全部无效，因为都在 `Boot.draw` 之外调
 `SA.draw` —— 被 `shared.drawLoop ~= true` 守卫静默丢弃（返回 `false`）。
 有效探针的唯一形态是「让游戏自己跑，旁路记录」。
+
+### 6.5 根因与修复（`6375cb0`）
+
+**`host.gd` 的 `_batch_flush` 解码 slot 时没剥 bit15。**
+
+`sprite.lua` 的 `batchAppend` 用 **slot 的 bit15** 标记「动态精灵」：
+
+```lua
+local slotEnc = slot
+if markDynamic then slotEnc = slot + 32768 end
+```
+
+`host.gd` 解码时只减 1：
+
+```gdscript
+var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) - 1
+if slot < 0 or slot >= texCount: continue      # ← 动态记录必然越界 → 丢弃
+```
+
+动态记录的 slot 解出来是 `32768 + slot - 1`，必然 `>= texCount`，被 `continue`
+整条丢弃。而**武功动画的替身和特效全部走 `setDynamicOnly(true)` 分支**
+（`map.lua` 的 `drawBattleAnimCached`），所以一条都画不出来。
+
+修法：
+
+```gdscript
+var slotRaw: int = bytes[o + 12] | (bytes[o + 13] << 8)
+var slot: int = (slotRaw & 0x7FFF) - 1
+```
+
+标记本身仍保留在 payload 里 —— `buildAnimSplit` 靠它识别哪些记录要每帧补画。
+
+**验证**（真实玩家路径探针）：
+
+| | `DrawMode=4` 的 13 个 AnimPic 对应的画面种类 |
+|---|---|
+| 修复前 | **3** |
+| 修复后（桌面） | **29** |
+| 修复后（真机） | **29** |
+
+性能：战斗 59.9 fps / 稳定 62.1 fps / 武功 56.7 fps（修复前 58.9 —— 那时动画
+根本没画，帧率自然好看）。
