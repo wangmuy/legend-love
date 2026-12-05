@@ -722,6 +722,17 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
                         else
                             drawTile(pic, x1, y1)
                         end
+                    elseif flag == 4 then
+                        -- **`flag==4` 时非行动者格也要画**（原版 mainmap.c:
+                        -- JY_DrawWarMap 的 `case 4:` 有 else 分支：
+                        -- `else JY_LoadPic(0,pic,x1,y1,0,0)`）。
+                        --
+                        -- 漏掉这条的后果：出招动画期间**除行动者外的所有角色
+                        -- 全部消失**（用户实测「开始攻击时人物消失，出招看不到」）。
+                        -- 原版语义：替身帧只替换行动者自己那张图，其他人照常显示。
+                        markDyn(true)
+                        drawTile(pic, x1, y1)
+                        markDyn(false)
                     end
                 end
             end

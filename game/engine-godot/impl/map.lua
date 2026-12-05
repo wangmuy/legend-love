@@ -1464,21 +1464,25 @@ local function build(bridge, sh)
         if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil then
             local hUnder = { tex = AnimSplit.underTex, w = AnimSplit.w, h = AnimSplit.h }
             local hOver = { tex = AnimSplit.overTex, w = AnimSplit.w, h = AnimSplit.h }
-            local RB = require("framework.render_batch")
-            RB.wrap("tile", function()
-                sp.drawHandle(hUnder, 0, 0, 1, 255)
-                sp.setDynamicOnly(true)
-                local before = sp.debugDrawCount and sp.debugDrawCount() or 0
-                MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
-                if shared.animProbe and sp.debugDrawCount then
-                    local skipped = (sp.debugSkipped and sp.debugSkipped() or 0)
-                    pcall(shared.animProbe, string.format(
-                        "dynDraw=%d skipped=%d",
-                        sp.debugDrawCount() - before, skipped))
-                end
-                sp.setDynamicOnly(false)
-                sp.drawHandle(hOver, 0, 0, 1, 255)
-            end)
+            -- **这里不能套 `RB.wrap`**（2026-12-05 实测，武功动画不渲染的根因）：
+            --
+            -- `drawBattlePart` 自己已经在外层的 `RenderBatch.wrap("tile", ...)`
+            -- 里（framework/map_render.lua:614），而 `RenderBatch.begin` 明确
+            -- **禁止嵌套**（render_batch.lua 的 `if active then return false end`）。
+            -- 内层 wrap 检测到外层已 active → 返回 false → **直接执行 fn 但不
+            -- 结束批次**，于是这三段绘制被塞进外层缓冲，等外层结束时整体处理。
+            --
+            -- 后果：`setDynamicOnly` 的"只画动态"过滤已经把静态内容滤掉，
+            -- 而这一轮的增量更新与外层的整屏内容混在同一个缓冲里、顺序与
+            -- 预期不一致 —— 实测「出招 11 个 AnimPic，画面一帧都不变」。
+            --
+            -- 正确做法：**直接在同一个批次里画**。顺序依然是
+            -- under → 动态精灵 → over，与直接路线的绘制顺序一致。
+            sp.drawHandle(hUnder, 0, 0, 1, 255)
+            sp.setDynamicOnly(true)
+            MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
+            sp.setDynamicOnly(false)
+            sp.drawHandle(hOver, 0, 0, 1, 255)
         else
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
         end
@@ -1531,6 +1535,10 @@ local function build(bridge, sh)
         end
         BattleCache.seenVersion = version
         if flag == 4 then
+            if rawget(_G, "__RAW_ANIM") then
+                MR.drawBattle(flag, x, y, v1, v2, v3)
+                return
+            end
             drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
             return
         end
