@@ -589,10 +589,24 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
         return value
     end
 
-    local rect = EngineAPI.render.getClip()
-                  or { x = 0, y = 0, w = CONFIG.Width, h = CONFIG.Height }
-    if rect.w == nil then rect.w = CONFIG.Width end
-    if rect.h == nil then rect.h = CONFIG.Height end
+    -- **循环范围按整屏算，不读 scissor 裁剪区**（2026-12-05 定位的
+    -- 「出招后人物和特效全消失」根因）
+    --
+    -- 原版 mainmap.c:JY_DrawWarMap 用的是 `g_Surface->clip_rect` —— 那是
+    -- **整个 Surface 的尺寸**（恒等于屏幕），不是渲染裁剪区。
+    --
+    -- 我们原来写成 `EngineAPI.render.getClip()`，而它返回的是 **scissor**。
+    -- 两者语义完全不同：
+    --   · Surface clip_rect = 画布有多大 → 决定遍历哪些格子
+    --   · scissor          = 只允许往这块区域画 → 决定哪些像素能落地
+    --
+    -- `War_ShowFight` 的 fastdraw 模式**每帧**把 scissor 设成「新旧替身帧
+    -- 的差异小矩形」（实测 479,335 42x48），于是遍历范围被缩到那一小块 ——
+    -- 除行动者外的人和地面全都不在循环里，画面看起来「人都消失了」。
+    --
+    -- 改回整屏范围：遍历全部格子，由 scissor 负责最终裁剪（与原版一致：
+    -- 原版也是画全部格子，再由 SDL 的 set_clip_rect 截断）。
+    local rect = { x = 0, y = 0, w = CONFIG.Width, h = CONFIG.Height }
 
     -- 根据 clip 确定循环参数。提高绘制速度
     local istart = cdiv(rect.x - math.floor(CONFIG.Width / 2), 2 * CONFIG.XScale) - 1 - CONFIG.WMapAddX
