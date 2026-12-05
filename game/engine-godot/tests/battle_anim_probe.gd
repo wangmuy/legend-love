@@ -42,6 +42,7 @@ func _process(_d: float) -> void:
 			_ready_at = _frames
 			_lua_str("local EA=rawget(_G,'EngineAPI') rawset(_G,'__QTC',EA.map.tickClouds) EA.map.tickClouds=function() end return true")
 			_lua_str(LUA_TRACE)
+			_lua_str("rawset(_G,'__MTIMES',{}) return 'ok'")
 			print("[Q] 战斗就绪（不冻结云以外的任何东西）")
 		return
 	if _ready_at < 0:
@@ -87,8 +88,8 @@ func _draw() -> void:
 		var hdl := _lua_str("local SA=require('framework.sprite_atlas') local W=rawget(_G,'WAR') if W==nil or W.AnimPic==nil then return '-' end local h=SA.getHandle(W.AnimType or 0, W.AnimPic) if h==nil then return 'NOHANDLE' end return string.format('%dx%d', h.w or -1, h.h or -1)")
 		if combo != _last_combo:
 			_last_combo = combo
-			print("[Q] 变化 #%02d %s 哈希=%d | %s" % [_changes, combo, sig,
-				_lua_str("local t=rawget(_G,'__QT') or {} local o={} for i=math.max(1,#t-6),#t do o[#o+1]=tostring(t[i]) end return table.concat(o,' ')")])
+			var tm := _lua_str("local t = rawget(_G,'__MTIMES') or {} return table.concat(t, ' ')")
+			print("[Q] 变化 #%02d %s 哈希=%d | %s" % [_changes, combo, sig, tm])
 			_changes += 1
 	if _rows.size() == 400:
 		_summary()

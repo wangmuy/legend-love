@@ -337,7 +337,19 @@ func _batch_flush(b64: String, texArr: Array) -> bool:
 		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
 		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
 		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
-		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) - 1
+		# **slot 的 bit15 是「动态精灵」标记，解码时必须剥离**
+		# （sprite.lua batchAppend：`if markDynamic then slotEnc = slot + 32768 end`）。
+		#
+		# 原来这里只减 1 不剥 bit15，于是动态记录的 slot 变成 32768+slot-1，
+		# 必然 >= texCount → 被下面的 `continue` 整条丢弃。
+		# 而武功动画的替身和特效**全部**经过 `setDynamicOnly(true)` 分支
+		# （map.lua 的 drawBattleAnimCached），所以它们一条都画不出来 ——
+		# 用户看到的「出招后人物消失、特效看不到」就是这个。
+		#
+		# 标记本身仍要保留在 payload 里：map.lua 的 buildAnimSplit 靠它
+		# 识别哪些记录需要在每帧动态补画。这里只负责绘制时把它剥掉。
+		var slotRaw: int = bytes[o + 12] | (bytes[o + 13] << 8)
+		var slot: int = (slotRaw & 0x7FFF) - 1
 		var sx: int = bytes[o + 14] | (bytes[o + 15] << 8)
 		var sy: int = bytes[o + 16] | (bytes[o + 17] << 8)
 		var sw: int = bytes[o + 18] | (bytes[o + 19] << 8)
