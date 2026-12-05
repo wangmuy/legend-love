@@ -337,8 +337,19 @@ local function build(Bridge, shared)
     local dynamicOnly = false
     function M.setDynamicMark(v) markDynamic = (v == true) end
     function M.setDynamicOnly(v) dynamicOnly = (v == true) end
+    -- 诊断计数器（tests/probe_anim.gd 读）：本批次实际入批条数。
+    -- 用来区分「画了 0 条」与「画了很多条」—— 武功动画看不见时先问这个。
+    local drawnCount = 0
+    local skippedCount = 0
+    function M.debugDrawCount() return drawnCount end
+    function M.debugSkipped() return skippedCount end
+    function M.debugResetDrawCount() drawnCount, skippedCount = 0, 0 end
     local function batchAppend(tex, x, y, w, h, r, g, b, a, src)
-        if dynamicOnly and not markDynamic then return true end
+        if dynamicOnly and not markDynamic then
+            skippedCount = skippedCount + 1
+            return true
+        end
+        drawnCount = drawnCount + 1
         local slot = batchTexIndex[tex]
         if slot == nil then
             slot = #batchTexList + 1

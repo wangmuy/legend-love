@@ -685,32 +685,43 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
             drawTile(num, x1, y1)
         end
 
-        num = cell and cell.fighter or getBattleTile(xx, yy, 2)
-        if num >= 0 then
-            local pic = cell and cell.picture or getBattleTile(xx, yy, 5)
-            if pic >= 0 then
-                if flag == 0 or flag == 1 or flag == 2 or flag == 5 then
-                    -- 人物常规显示
-                    drawTile(pic, x1, y1)
-                elseif flag == 3 then
-                    local hit = cell and cell.effect or getBattleTile(xx, yy, 4)
-                    if hit > 1 then    -- 命中
-                        drawTile(pic, x1, y1, 4 + 2, 255)                  -- 变黑
-                    else
+        -- **行动者格（武功动画替身）走独立分支，不受 `num >= 0` 约束**。
+        --
+        -- 原版（mainmap.c:JY_DrawWarMap）是：
+        --     if (d1>0) 画建筑
+        --     if (d2>=0) { ... }            // 战斗人
+        --     if ((i1==-xoff)&&(j1==-yoff)) JY_LoadPic(0,Mypic*2,...)
+        -- 主角替身绘制在 `d2>=0` **之外**，只要坐标对上就画。
+        --
+        -- 我们原来把它塞在 `if num >= 0` 里面 —— 而动画期间行动者格的
+        -- 层2/5 可能被清成 -1（动作结算 ClearWarMap(2,-1)/ClearWarMap(5,-1)），
+        -- 于是 `num >= 0` 为假 → 替身永远不画 → **武功动画看不见**
+        -- （真机实测：动态精灵入批 0 条）。
+        if flag == 4 and (xx == x) and (yy == y) then
+            markDyn(true)
+            if v2 == 0 then
+                local pic4 = cell and cell.picture or getBattleTile(xx, yy, 5)
+                if pic4 >= 0 then drawTile(pic4, x1, y1) end
+            else
+                -- 替身贴图：archive=v2, frameId=v1
+                drawTileFrom(v2, v1, x1, y1)
+            end
+            markDyn(false)
+        else
+            num = cell and cell.fighter or getBattleTile(xx, yy, 2)
+            if num >= 0 then
+                local pic = cell and cell.picture or getBattleTile(xx, yy, 5)
+                if pic >= 0 then
+                    if flag == 0 or flag == 1 or flag == 2 or flag == 5 then
+                        -- 人物常规显示
                         drawTile(pic, x1, y1)
-                    end
-                elseif flag == 4 then
-                    if (xx == x) and (yy == y) then
-                        markDyn(true)
-                        if v2 == 0 then
-                            drawTile(pic, x1, y1)
+                    elseif flag == 3 then
+                        local hit = cell and cell.effect or getBattleTile(xx, yy, 4)
+                        if hit > 1 then    -- 命中
+                            drawTile(pic, x1, y1, 4 + 2, 255)              -- 变黑
                         else
-                            -- 替身贴图：archive=v2, frameId=v1
-                            drawTileFrom(v2, v1, x1, y1)
+                            drawTile(pic, x1, y1)
                         end
-                        markDyn(false)
-                    else
-                        drawTile(pic, x1, y1)
                     end
                 end
             end
@@ -733,7 +744,15 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
             local dy = yy - y
             local depth = dx + dy
             local i = (dx - dy + depth % 2) / 2
-            local visible = cell.building > 0
+            -- **行动者格必须始终可见**（武功动画的替身帧）：
+            -- `WarSetPerson` 把行动者写进层2/5，但动画期间行动者格的
+            -- `fighter/picture` 可能被清成 -1（动作结算会 ClearWarMap(2/5)），
+            -- 而原版是「主角替身独立于 fighter 判断绘制」（mainmap.c 的
+            -- `if ((i1==-xoff)&&(j1==-yoff)) JY_LoadPic(0,Mypic*2,...)`
+            -- 在 `d2>0` 之外）。照搬原版：`flag==4` 且是行动者格 → 可见。
+            local isActorCell = (flag == 4) and (xx == x) and (yy == y)
+            local visible = isActorCell
+                or cell.building > 0
                 or (cell.fighter >= 0 and cell.picture >= 0)
                 or (flag == 4 and v3 >= 0 and cell.effect > 0)
             -- **按深度带分层**（武功动画缓存）：band = {dmin, dmax}（相对深度）。
