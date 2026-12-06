@@ -16,7 +16,7 @@ extends Node2D
 #
 # 用法：主场景指向本场景后导出 APK，adb logcat -s godot | grep '\[SC\]'
 
-const SAMPLE := 90
+const SAMPLE := 150
 const HOST_SCENE := "res://engine-godot/main.tscn"
 
 var lua: LuaState

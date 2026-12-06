@@ -786,10 +786,14 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
             local cached = dynOnlyCells
             if cached == nil or cached.key ~= key or cached.n ~= #cellsToDraw then
                 local sel = {}
+                -- **筛选判据必须与 visible/isDyn 完全一致**：层 4 平时存地势
+                -- 高度（典型值 70），`> 0` 会把 3364 个静态格全塞进"动态格"，
+                -- 缓存形同虚设。真正的特效格只有 1/2/3。
                 for _, cell in ipairs(cellsToDraw) do
+                    local e4 = EngineAPI.map.getBattleTile(cell.x, cell.y, 4) or 0
                     if (cell.x == x and cell.y == y)
-                        or (EngineAPI.map.getBattleTile(cell.x, cell.y, 4) or 0) > 0
-                        or (cell.effect or 0) > 0 then
+                        or (e4 > 0 and e4 <= 3)
+                        or ((cell.effect or 0) > 0 and (cell.effect or 0) <= 3) then
                         sel[#sel + 1] = cell
                     end
                 end
