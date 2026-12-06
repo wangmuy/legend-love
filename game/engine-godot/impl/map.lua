@@ -1445,7 +1445,12 @@ local function build(bridge, sh)
                 print("[anim_split] collect fail: " .. tostring(errc))
             end
         end
+        -- **分段计时钩子**（shared.dbgSeg 为表时启用）：定位出招动画期间的
+        -- 帧时间分布。真机实测出招期间有一批 20~34ms 尖峰（prim 仅 88），
+        -- 需要知道这四段里哪段贵。
+        local segT0 = shared.dbgSeg and bridge.ticksMsec and bridge.ticksMsec() or nil
         drawCachedBattleGround(MR, x, y)
+        local segT1 = segT0 and bridge.ticksMsec() or nil
         -- 诊断钩子（shared.animProbe）：只读统计，不改变绘制。
         -- 用来回答「武功动画到底画了什么」—— 见 tests/probe_anim.gd。
         if shared.animProbe then
@@ -1479,10 +1484,18 @@ local function build(bridge, sh)
             -- 正确做法：**直接在同一个批次里画**。顺序依然是
             -- under → 动态精灵 → over，与直接路线的绘制顺序一致。
             sp.drawHandle(hUnder, 0, 0, 1, 255)
+            local segT2 = segT0 and bridge.ticksMsec() or nil
             sp.setDynamicOnly(true)
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
             sp.setDynamicOnly(false)
+            local segT3 = segT0 and bridge.ticksMsec() or nil
             sp.drawHandle(hOver, 0, 0, 1, 255)
+            if segT0 then
+                local segT4 = bridge.ticksMsec()
+                shared.dbgSeg[#shared.dbgSeg + 1] = string.format(
+                    "ground=%d under=%d dyn=%d over=%d total=%d",
+                    segT1 - segT0, segT2 - segT1, segT3 - segT2, segT4 - segT3, segT4 - segT0)
+            end
         else
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
         end
