@@ -1145,3 +1145,78 @@ if (cell.x == x and cell.y == y)
 
 战斗的 `max` 仍有 150~176ms 的单帧 —— 是 `BattleCache` 或其他首建成本落在某个具体帧上。
 p90 已达标（20ms 预算内），这些单次尖峰不构成持续卡顿，未进一步处理。
+
+---
+
+## 11. 三个回归的根因与修复（2026-12-07）
+
+### 11.1 攻击后只有攻防双方显示
+
+**根因**：`framework/map_render.lua` 的 `dynOnly` 格子筛选缓存漏了「其他人物格」。
+
+```lua
+if (cell.x == x and cell.y == y)              -- 行动者
+    or (e4 > 0 and e4 <= 3)                    -- 特效格
+```
+
+而 `drawBattleCell` 在 `flag==4` 时给**所有有人物贴图的格**都打了
+`markDyn(true)`（原版 `case 4` 的 else 分支），这些记录会被
+`buildAnimSplit` 排除出 under/over 烘焙层。
+
+于是其他角色：烘焙层里没有他们，`dynOnly` 那趟又不遍历他们 —— **两头都丢**。
+
+**修复**：补上 `(cell.fighter >= 0 and cell.picture >= 0)`，与 `markDyn` 范围一致。
+
+**实测验证**（4 人战斗，模拟 dynOnly 筛选）：
+
+```
+修复前: dynOnly 选出 1 格（只有行动者）
+修复后: dynOnly 选出 3 格 (29,31)f=2  (33,27)f=0  (37,31)f=3
+```
+
+### 11.2 刚进战斗地面黑块
+
+**根因是 10.2 节 `d274dba` 自己引入的回归**，两个缺陷叠加：
+
+1. `BattleCache:capture({0, 0, w, h}, ...)` 里的 `w`/`h` 是 `M.drawBattle`
+   的局部变量，**在 `M.warmup` 作用域里是 nil** ⇒ 建出坏贴图，且
+   `lastW/lastH` 被设成 nil
+2. 预热时 `shared.drawLoop == false`，**所有 `draw_*` 都被丢弃** ⇒
+   捕获到的是一张**全黑**的图。进战斗第一次 `flag=0` 恰好命中这张黑图
+
+**修复**：撤销 `BattleCache` 预热。`BattleGroundCache` 预热保留 —— 它内部走
+`batchCapture` → CPU 合成，**不依赖 drawLoop**，所以能正常工作。
+
+**实测**：像素门 `WMAP缓存diff@开场` 从 FAIL=3458px（A=全黑 B=正常地形）
+回到基线状态 366222px（这条基线本来就失败，见 11.4）。
+
+### 11.3 LÖVE 软体娃娃动画静止
+
+**根因**：`engine-love2d/engine_love2d.lua` 的 `setSceneEventData` 没调用
+`dropSceneTileView`。
+
+`instruct_27(1, 6820, 6860)`（事件 691 的软体娃娃动画）通过
+`SetD(SubScene, 1, 5/6/7, frame)` 逐帧改事件贴图，而 `_getSceneEventView`
+是**一次性快照缓存** —— 不失效的话 `getEventPic` 永远读到第一帧，动画完全静止。
+
+这是第 8 节补 `_getSceneTileView` 时只给 `setSceneTile` 加了失效、漏了它的姊妹函数。
+
+**修复**：`setSceneEventData` 写后调 `dropSceneTileView(sceneId)`。
+
+**新增调试入口**：`--event=<id>`（与 `--scene=` 同风格），用于验证
+`instruct_27` 这类「事件里逐帧改贴图」的流程：
+
+```
+lovec game --shot=doll --frame=400 --scene=70 --event=691 --keys=return,...
+```
+
+**实测**：事件 691 在场景 70 播放时，250/400/550/700/850 帧的截图 MD5 各不相同
+⇒ 贴图动画确实在推进。
+
+### 11.4 既有失败（与本轮无关）
+
+`WMAP缓存diff@开场` 366222px、`WMAP缓存diff@我方回合` 702~885px ——
+**`git stash` 掉本轮全部改动后基线一模一样**，是既有问题。
+
+`WMAP缓存diff@武功动画` 从 PASS 变成 678px FAIL 是**预期变化**：修复前动画只画
+行动者，现在画所有人，对比基准变了（9.6 节已记录这条门的前提本就不成立）。
