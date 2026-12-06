@@ -33,6 +33,19 @@ func _ready() -> void:
 	_run()
 
 
+const VK_RETURN := 13
+const VK_DOWN := 1073741905
+
+
+func _key(code: int) -> void:
+	_lua_str("require('framework.input_manager').enqueueKeyEvent(%d) return 'ok'" % code)
+
+
+func _wait_frames(n: int) -> void:
+	for i in range(n):
+		await get_tree().process_frame
+
+
 func _lua_str(e: String) -> String:
 	if host == null or host.lua == null:
 		return ""
@@ -147,7 +160,28 @@ func _run() -> void:
 	var in_wmap := await _wait_until("return tostring(JY and JY.Status == 5)", 900)
 	print("[SC] WMAP 到达=%s state=%s" % [str(in_wmap), _lua_state()])
 	if in_wmap:
+		# **开着分段计时，让真实按键推进到出招动画**
+		_lua_str("local sh=rawget(_G,'EngineAPI')._shared if sh then sh.dbgSeg={} end return 'ok'")
+		var hit_anim := false
+		for attempt in range(60):
+			var dm := _lua_str("return tostring(WAR and WAR.DrawMode)")
+			if dm == "4":
+				hit_anim = true
+				break
+			# 交替 DOWN / RETURN：菜单默认「移动」，DOWN 一次切到「攻击」，
+			# RETURN 确认；后续 RETURN 依次选武功、选目标
+			if attempt % 2 == 0:
+				_key(VK_DOWN)
+			else:
+				_key(VK_RETURN)
+			await _wait_frames(8)
+		print("[SC] 出招动画触发=%s" % str(hit_anim))
 		_report(await _sample(SAMPLE, "③ 战斗 WMAP"))
+		print("[SC] 分段: ", _lua_str(
+			"local sh=rawget(_G,'EngineAPI')._shared local t=(sh and sh.dbgSeg) or {} "
+			+ "local o={} for i=1,math.min(#t,8) do o[#o+1]=tostring(t[i]) end "
+			+ "if #o == 0 then return '（无记录）' end "
+			+ "return table.concat(o, ' | ')"))
 	else:
 		_results.append("③ 战斗 WMAP 未到达（跳过）")
 

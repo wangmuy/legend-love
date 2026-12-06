@@ -96,6 +96,31 @@ function WarAsync.WarMainCoroutine(warid, isexp)
     
     EngineAPI.debug.log("WarMainCoroutine: calling WarLoadMap")
     WarLoadMap(WAR.Data["地图"])
+
+    -- **战斗地面缓存预热**（2026-12-06 真机定位）
+    --
+    -- `drawCachedBattleGround` 首次调用时要 `BattleGroundCache:capture()` ——
+    -- 遍历全场格子编码 22B 记录 + GDScript 侧 `cache_blend` 逐条 CPU 合成，
+    -- 真机实测**首帧 100ms**。它只在层 0/1 变化时重建，正常不会每帧付这笔，
+    -- 但"首次"那一次恰好落在**出招动画的第一帧**上（战斗开场是 flag=0 的
+    -- BattleCache 路线，地面缓存还没建）。一个 100ms 尖峰就把 p90 顶到 26.8ms
+    -- → fps 49（p50 本来是 60fps）。
+    --
+    -- 在开战准备阶段（本来就在读四套贴图档案）先建一次，出招时缓存已命中。
+    -- 用 pcall 兜：预热失败不能影响开战。
+    pcall(function()
+        local EA = EngineAPI
+        if EA and EA.map and EA.map.warmup then
+            -- 用行动者自己的坐标（与后续 drawBattle 的 x,y 同源），
+            -- 否则地面缓存的 lastX/lastY 与实跑不一致 → 仍然 miss。
+            local p = WAR.Person[WAR.CurID] or WAR.Person[0]
+            if p and p["坐标X"] and p["坐标Y"] then
+                EA.map.warmup("battle", 0, p["坐标X"], p["坐标Y"], 0, 0, -1)
+                EngineAPI.debug.log("WarMainCoroutine: 地面缓存预热 done @("
+                    .. tostring(p["坐标X"]) .. "," .. tostring(p["坐标Y"]) .. ")")
+            end
+        end
+    end)
     
     -- 加载贴图文件
     --

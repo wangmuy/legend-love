@@ -1723,6 +1723,17 @@ local function build(bridge, sh)
         if kind == "main" then
             if type(MR.drawMain) ~= "function" then return false end
             MR.drawMain(...)
+        elseif kind == "battle" then
+            -- **战斗预热**：直接调 `MR.drawBattle`（不经过 `M.drawBattle` 的
+            -- drawLoop 守卫）。SpriteAtlas 的解码/建纹理、以及
+            -- `BattleGroundCache:capture()` 的 CPU 合成都发生在 drawTexture
+            -- 的丢弃点之前，照常完成 —— 只是不上屏。
+            --
+            -- 用来把「战斗地面缓存首建 100ms」（真机实测）从**出招动画第一帧**
+            -- 挪到开战准备阶段。
+            if type(MR.drawBattle) ~= "function" then return false end
+            local r = MR.drawBattle(...)
+            return r ~= false
         else
             if type(MR.drawScene) ~= "function" then return false end
             MR.drawScene(...)
