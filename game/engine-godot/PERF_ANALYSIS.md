@@ -867,3 +867,69 @@ Godot 版同场景 `04_smap_indoor.png` 也是 **75%** 非黑 —— 一致。
 `g_Surface->clip_rect`，按第 6.1 节 ② 的修法改成整屏。实测截图**逐字节相同**
 （都是 270482 B）—— LÖVE 上 `getClip()` 在小场景里本就返回全屏，该改动无效，
 已回退。
+
+---
+
+## 9. 真机三场景 60fps 达标情况（2026-12-06）
+
+### 9.1 探针
+
+`engine-godot/tests/scenes_fps.gd` —— 把桌面 `verify_desktop` 的场景覆盖搬到真机：
+
+```
+① 小场景 SMAP（新游戏场景 70）→ ② 大地图 MMAP（放到出口格，游戏自身出口判定切图）
+→ ③ 战斗 WMAP（起 WarMainCoroutine）
+```
+
+采样：`await get_tree().process_frame` + `Time.get_ticks_usec()` 差值得**真实渲染帧间隔**，
+`Engine.get_frames_per_second()` 作权威 FPS。判据 p50 ≤ 16.8ms 且 p90 ≤ 20ms。
+
+**注意不能用 `_process(delta)`**：Android 上 delta 是逻辑帧间隔，实测均值 0.7ms，
+与真实渲染帧不是一回事。
+
+### 9.2 三轮真机数据
+
+| 轮次 | ① SMAP | ② MMAP | ③ WMAP |
+|---|---|---|---|
+| 基线 | p50=16.71 p90=17.07 ✔ | p50=16.71 p90=17.22 ✔ | p50=16.54 p90=**21.27** max=**176.5** ✘ |
+| 收紧特效格判据 | p50=16.72 p90=17.52 ✔ | p50=16.70 p90=17.27 ✔ | p50=16.73 p90=20.82 max=189.6 ✘ |
+| 预加载特效 sheet | p50=16.74 p90=17.40 ✔ | p50=16.69 p90=17.16 ✔ | p50=16.61 p90=**21.69** max=**34.5** ✘ |
+
+**小场景 / 大地图已稳定达标**（p50、p90 都在 17ms 上下）。
+**战斗 p50 = 16.6ms（60fps），但 p90 仍 21.7ms。**
+
+### 9.3 已修的两处
+
+**① 特效格判据 `effect > 0` → `1 <= effect <= 3`**
+
+层 4 平时存**地势高度**（实测 3958 格里 3364 格 > 0，典型值 70），只有
+`War_FightSelectType*` 在招式判定时改写成命中标记 1/2/3。原判据等于
+「整屏 3364 格各画一次特效」。`drawBattleCell` 的绘制分支与
+`drawBattlePart` 的 `isDyn` 判据同步收紧。
+
+**② 预加载特效图集 sheet**
+
+PNG 图集 sheet 懒加载：第一次取到落在某 sheet 上的帧才 `createSheetFromFile`。
+战斗里第一次带特效帧（实测 `AnimPic=48`）恰好触发 —— 真机那一帧
+**纹理 +7.8MB、帧时间 200.9ms**。
+
+`SpriteAtlas.preloadSheets(atlasId)` 在开战准备阶段主动载入（LÖVE 不实现 → 自动跳过）。
+
+真机效果：**max 帧时间 200.9ms → 34.5ms**，那次大尖峰消失。
+
+### 9.4 仍未解决：战斗的持续小尖峰（20~34ms）
+
+消除 200ms 大尖峰后，还剩一批 20~34ms 的小尖峰，全部落在 `DrawMode=4`
+（出招动画）期间。已排除：
+
+| 怀疑点 | 验证 | 结论 |
+|---|---|---|
+| 特效帧 PNG 解码 | 20 帧只要 10.9ms | 不是 |
+| `AnimSplit` 烘焙 | `v3` 不在 key 里，动画期不重烘焙 | 不是 |
+| 格遍历 | 给 `dynOnly` 加筛选缓存，无改善 | 不是 |
+| 音频管线初始化 | 加 `warmUpSFX` 预热，尖峰不变（已回退） | 不是 |
+| 音效流重复解码 | 加 `sfxStreamCache`，无改善 | 不是 |
+
+`prim=88`、`dc=8` 都极低 —— 绘制量不是瓶颈，是 CPU 侧或 GPU 同步。
+下一步应在 `drawBattleAnimCached` 内部逐段计时（`drawCachedBattleGround` /
+`drawHandle(under)` / `drawBattleOverlay` / `drawHandle(over)`）。
