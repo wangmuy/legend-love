@@ -1535,10 +1535,31 @@ local function build(bridge, sh)
         end
         BattleCache.seenVersion = version
         if flag == 4 then
-            if rawget(_G, "__RAW_ANIM") then
-                MR.drawBattle(flag, x, y, v1, v2, v3)
-                return
-            end
+            -- **武功动画整屏直绘，不走 AnimSplit 缓存**（2026-12-06 定位）
+            --
+            -- 用户实测：「发动进攻的一方和接受攻击的一方，只有这 2 方显示，
+            -- 其他在场的都消失了」。
+            --
+            -- `drawBattleAnimCached` 用 `setDynamicOnly(true)` 只补画「动态格」，
+            -- 静态内容交给烘焙的 under/over 两张贴图。实测：
+            --
+            --   帧25  a0=2364（地面+所有角色）a1=4 a4=5   ← 首帧正常
+            --   帧50  a0=0                     a1=25 a4=25 ← a0 全没了
+            --
+            -- 即首批之后 `a0`（wmap 档案 —— 地图地面和**每一个普通角色**的贴图）
+            -- 一次都不再画，画面只剩 back 烘焙层 + 替身。而 under/over 烘焙出来
+            -- 的内容盖不住这些角色（烘焙走 cache_blend 的 CPU 合成，与直绘的
+            -- 像素管线不是同一套）。
+            --
+            -- 原版 `mainmap.c:JY_DrawWarMap` 的 `case 4:` 里**所有人都会画**：
+            -- 行动者画替身（`JY_LoadPic(v2,v1,...)`），其他人照常画
+            -- （`else JY_LoadPic(0,pic,...)`）。原版根本没有「只画动态格」这种
+            -- 概念 —— `dynOnly` 是 Godot 侧为配合 under/over 缓存引入的，
+            -- 它牺牲了正确性。
+            --
+            -- 武功动画只有 ~20 帧、每帧内容都在变，烘焙缓存本就无收益
+            -- （动作结束就回落到 flag=0 的 BattleCache）。所以这里直接整屏画，
+            -- 与 `cacheEnabled()==false` 的路线完全一致 —— 那条路线一直是正确的。
             drawBattleAnimCached(MR, flag, x, y, v1, v2, v3, w, h)
             return
         end

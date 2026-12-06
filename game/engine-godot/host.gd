@@ -382,9 +382,14 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 	var n: int = bytes.size() / 22
 	var first: int = max(0, first_index)
 	var last: int = min(n - 1, last_index)
+	# **slot 的 bit15 是「动态精灵」标记，与 _batch_flush 同一套编码**，
+	# 这里必须剥离（`& 0x7FFF`）。不剥则动态记录 slot = 32768+slot，
+	# 必然越界 → 整个烘焙 return false → under/over 两张图是空的
+	# → 出招期间地面和所有普通角色都不显示（用户实测「只有进攻方和
+	# 受击方显示，其他在场的都消失了」）。
 	for i in range(first, last + 1):
 		var o: int = i * 22
-		var slot: int = bytes[o + 12] | (bytes[o + 13] << 8)
+		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) & 0x7FFF
 		if slot >= sources.size() or sources[slot] == null:
 			return false
 	for i in range(first, last + 1):
@@ -396,7 +401,7 @@ func _cache_blend(dest: Image, b64: String, sources: Array, first_index: int,
 		var w: int = bytes[o + 4] | (bytes[o + 5] << 8)
 		var h: int = bytes[o + 6] | (bytes[o + 7] << 8)
 		var col := Color8(bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11])
-		var slot: int = bytes[o + 12] | (bytes[o + 13] << 8)
+		var slot: int = (bytes[o + 12] | (bytes[o + 13] << 8)) & 0x7FFF
 		var sx: int = bytes[o + 14] | (bytes[o + 15] << 8)
 		var sy: int = bytes[o + 16] | (bytes[o + 17] << 8)
 		var sw: int = bytes[o + 18] | (bytes[o + 19] << 8)

@@ -790,8 +790,24 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
                 if d < band[1] or d > band[2] then visible = false end
             end
             if dynOnly and visible then
+                -- **`isDyn` 必须与 `markDyn` 的标记范围完全一致**（2026-12-06 定位）。
+                --
+                -- 「动态格」在两条路径上都用：`buildAnimSplit` 把被标记的记录
+                -- 排除出 under/over 烘焙（`dyn` 数组），`dynOnly` 这一路只重画
+                -- 被标记的记录。**两边判据不一致 = 记录两头都丢**。
+                --
+                -- 实测（4 人战斗）：`flag==4` 时行动者格和其余 3 个人物格都被
+                -- `markDyn(true)` 标记 → `buildAnimSplit` 得到 `dyn=4`，这四个格
+                -- 都进不了 under/over；而这里 `isDyn` 只认 `(xx==x and yy==y)`
+                -- 和特效格 → 其余 3 人被过滤。
+                -- 结果：**只有进攻方（和被标记的受击格）还在画，其他参战者全部
+                -- 消失** —— 正是用户报的现象。
+                --
+                -- 统一判据：行动者格 / 特效格 / 以及 `flag==4` 下所有有人物贴图
+                -- 的格（它们在 drawBattleCell 里都走了 `markDyn(true)`）。
                 local isDyn = (xx == x and yy == y)
                     or (flag == 4 and v3 >= 0 and cell.effect and cell.effect > 0)
+                    or (flag == 4 and cell.fighter >= 0 and cell.picture >= 0)
                 if not isDyn then visible = false end
             end
             if visible and depth >= 2 * jstart and depth <= 2 * jend + CONFIG.WMapAddY
