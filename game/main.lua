@@ -85,6 +85,10 @@ local _AUTO_BATTLE = nil
 --   CI 里复现。所以给一个调试入口：LoadRecord(0) → 直接把坐标改成主地图
 --   坐标 → 切到 GAME_MMAP。生产路径不受影响（只有带这个参数才走）。
 local _AUTO_MMAP = nil
+-- 直接进小场景（--scene=<id>，仅调试用）：截图模式用来验证 SMAP 渲染。
+-- 与 --mmap 同一思路：跳过菜单/走位，直接 switchState(GAME_SMAP)，
+-- 让 GAME_SMAP.enter → Init_SMap 正常执行。
+local _AUTO_SCENE = nil
 -- 自动按键脚本（--keys=return,return,down,down,...）：截图模式推进战斗流程。
 --
 -- **值必须是按键名字（字符串），不是 keycode**：
@@ -117,6 +121,8 @@ function love.load()
             if fr then _SHOT_FRAME = tonumber(fr) end
             local bat = a:match("^%-%-battle=(%d+)")
             if bat then _AUTO_BATTLE = tonumber(bat) end
+            local sc = a:match("^%-%-scene=(%d+)")
+            if sc then _AUTO_SCENE = tonumber(sc) end
             local mm = a:match("^%-%-mmap=(%d+),(%d+)")
             if mm then _AUTO_MMAP = { tonumber(a:match("=(%d+),")), tonumber(a:match(",(%d+)$")) } end
             local ks = a:match("^%-%-keys=([%w_,]+)")
@@ -198,6 +204,39 @@ function love.load()
                     "mmap=" .. tostring(_AUTO_MMAP[1]) .. "," .. tostring(_AUTO_MMAP[2]))
             end)
         end, "auto_mmap")
+    end
+
+    -- 直接进小场景（--scene=<id>，仅调试用）
+    if _AUTO_SCENE then
+        local scheduler = require("framework.coroutine_scheduler").getInstance()
+        local EventBridge = require("framework.event_bridge")
+        local GameStates = require("framework.game_states")
+        scheduler:create(function()
+            if rawget(_G, "LoadRecord") then LoadRecord(0) end
+            pcall(function()
+                local MenuAsync = require("framework.menu_async")
+                MenuAsync.clear()
+                local IM = require("framework.input_manager")
+                if IM then IM.disableInput = false end
+            end)
+            local JY = rawget(_G, "JY")
+            if JY then
+                JY.SubScene = _AUTO_SCENE
+                JY.Base["人X1"] = CC.NewGameSceneX
+                JY.Base["人Y1"] = CC.NewGameSceneY
+                JY.Base["人方向"] = 0
+                JY.MyPic = 2501
+                JY.oldSMapX = -1
+                JY.oldSMapY = -1
+            end
+            local id = (GameStates and GameStates.getStateId
+                        and GameStates.getStateId("GAME_SMAP")) or 3
+            EventBridge.getInstance():switchState(id)
+            pcall(function()
+                love.filesystem.write("__scene_ok.txt",
+                    "scene=" .. tostring(_AUTO_SCENE))
+            end)
+        end, "auto_scene")
     end
 
     -- 自动进战斗（--battle=<warid>，仅调试用）

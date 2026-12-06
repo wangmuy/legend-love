@@ -465,12 +465,94 @@ EngineAPI.map.getSceneTile = function(sceneId, x, y, layer)
     return lib.GetS(sceneId, x, y, layer)
 end
 
+-- **前向声明**：dropSceneTileView 在下面「场景瓦片视图」段定义，但 setSceneTile
+-- 在它之前就要调（Lua 的 local 作用域从声明点开始，不先声明的话这里编译成
+-- 全局读，严格全局模式下直接抛 undeclared variable）。
+local sceneTileViews = {}
+local sceneEventViews = {}
+local dropSceneTileView
+
 EngineAPI.map.setSceneTile = function(sceneId, x, y, layer, value)
     lib.SetS(sceneId, x, y, layer, value)
+    -- **写后必须丢视图缓存**，否则改过的瓦片永远看不到更新
+    -- （视图是 `_getSceneTileView` 建的一次性全量快照）。
+    dropSceneTileView(sceneId)
 end
 
 EngineAPI.map.getSceneEventData = function(sceneId, eventId, field)
     return lib.GetD(sceneId, eventId, field)
+end
+
+-- 场景瓦片视图（可选契约）——**framework/map_render.lua 的 drawScene 靠它取瓦片**
+--
+-- 为什么 LÖVE 版原来缺这两个函数会导致「小场景背景全黑」：
+--
+--   framework/map_render.lua:drawScene 的第一行是
+--       local tileView = EngineAPI.map._getSceneTileView
+--                        and EngineAPI.map._getSceneTileView(sceneid)
+--       local function getSceneTile(x, y, layer)
+--           local rows = tileView and tileView[layer + 1]
+--           local row = rows and rows[y + 1]
+--           return row and row[x + 1] or 0        -- ← tileView 为 nil ⇒ 恒返回 0
+--       end
+--
+--   `and` 的短路让「引擎没实现」和「场景没有瓦片」都退化成 `tileView = nil`，
+--   于是**每一个瓦片都取到 0、一个都不画** —— 画面上只剩玩家角色（那是
+--   `drawTile(mypic*2, ...)` 单独画的，不经过 getSceneTile）和对话框。
+--
+--   这正是用户报的「LÖVE 版小场景只有主角人物和对话渲染，背景都是黑的」。
+--   Godot 版实现了这两个函数，所以同一场景在 Godot 上是正常的（对照实测：
+--   Godot 04_smap_indoor.png 非黑 75%，LÖVE 同场景非黑 2%）。
+--
+-- 契约名带下划线前缀，表示「可选加速」：不实现时 framework 只能逐格调
+-- getSceneTile（LÖVE 上是纯 Lua 表查找，其实不慢）；但 drawScene 的写法
+-- 让「不实现」等价于「全 0」，所以 LÖVE 必须实现。
+--
+-- 缓存与失效：LÖVE 版 smap 是全局整块表（lib_love.lua 的 local smap），
+-- SetS 会就地改它。视图按 (sceneId) 整份缓存，**SetS 后必须丢弃**，
+-- 否则改过的瓦片永远看不到更新。这里用 sceneTileViews[sceneId] = nil 实现。
+dropSceneTileView = function(sceneId)
+    sceneTileViews[sceneId] = nil
+    sceneEventViews[sceneId] = nil
+end
+
+EngineAPI.map._getSceneTileView = function(sceneId)
+    local view = sceneTileViews[sceneId]
+    if view ~= nil then return view end
+    local size = EngineAPI.map.getSceneSize and EngineAPI.map.getSceneSize()
+              or { w = 0, h = 0 }
+    local w, h = size.w or 0, size.h or 0
+    view = {}
+    for layer = 0, 5 do
+        local rows = {}
+        for y = 0, h - 1 do
+            local row = {}
+            for x = 0, w - 1 do
+                row[x + 1] = lib.GetS(sceneId, x, y, layer)
+            end
+            rows[y + 1] = row
+        end
+        view[layer + 1] = rows
+    end
+    sceneTileViews[sceneId] = view
+    return view
+end
+
+EngineAPI.map._getSceneEventView = function(sceneId, eventId)
+    local events = sceneEventViews[sceneId]
+    if events == nil then
+        events = {}
+        sceneEventViews[sceneId] = events
+    end
+    local view = events[eventId]
+    if view == nil then
+        view = {}
+        for field = 0, 10 do
+            view[field + 1] = lib.GetD(sceneId, eventId, field)
+        end
+        events[eventId] = view
+    end
+    return view
 end
 
 EngineAPI.map.setSceneEventData = function(sceneId, eventId, field, value)
