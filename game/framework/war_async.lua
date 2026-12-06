@@ -110,14 +110,27 @@ function WarAsync.WarMainCoroutine(warid, isexp)
     -- 用 pcall 兜：预热失败不能影响开战。
     pcall(function()
         local EA = EngineAPI
-        if EA and EA.map and EA.map.warmup then
-            -- 用行动者自己的坐标（与后续 drawBattle 的 x,y 同源），
-            -- 否则地面缓存的 lastX/lastY 与实跑不一致 → 仍然 miss。
-            local p = WAR.Person[WAR.CurID] or WAR.Person[0]
-            if p and p["坐标X"] and p["坐标Y"] then
-                EA.map.warmup("battle", 0, p["坐标X"], p["坐标Y"], 0, 0, -1)
-                EngineAPI.debug.log("WarMainCoroutine: 地面缓存预热 done @("
-                    .. tostring(p["坐标X"]) .. "," .. tostring(p["坐标Y"]) .. ")")
+        if not (EA and EA.map and EA.map.warmup) then return end
+        -- **对每个参战者的坐标都预热一次**（此时 CurID 仍是 -1，不知道谁先动）。
+        --
+        -- `BattleGroundCache:capture()` 的命中 key 含 `lastX/lastY` ——
+        -- 镜头中心就是当前行动者的坐标（`WarDrawMap` 里
+        -- `x = WAR.Person[WAR.CurID]["坐标X"]`）。只预热 Person[0] 的话，
+        -- 若先动的是别人，实跑 key 对不上 → 仍然 miss，97ms 依旧落在出招
+        -- 首帧（实测就是这个原因：预热 xy=(33,27) 但 CurID=-1）。
+        --
+        -- 参战者通常 2~10 人，每次 capture 桌面 13ms / 真机 ~100ms，
+        -- 一次性开战成本，换动画首帧不再卡。
+        local seen = {}
+        for i = 0, (WAR.PersonNum or 0) - 1 do
+            local p = WAR.Person[i]
+            local px, py = p and p["坐标X"], p and p["坐标Y"]
+            if px and py then
+                local k = tostring(px) .. ":" .. tostring(py)
+                if not seen[k] then
+                    seen[k] = true
+                    pcall(EA.map.warmup, "battle", 0, px, py, 0, 0, -1)
+                end
             end
         end
     end)

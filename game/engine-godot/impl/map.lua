@@ -1732,8 +1732,14 @@ local function build(bridge, sh)
             -- 用来把「战斗地面缓存首建 100ms」（真机实测）从**出招动画第一帧**
             -- 挪到开战准备阶段。
             if type(MR.drawBattle) ~= "function" then return false end
-            local r = MR.drawBattle(...)
-            return r ~= false
+            -- **预热必须走 drawCachedBattleGround**，而不是 MR.drawBattle：
+            -- MR.drawBattle 走 drawBattlePart("all") → drawBattleGround（直绘），
+            -- 根本不会建 BattleGroundCache。实测预热后 texture 仍是 nil，
+            -- 出招首帧照样吃 97ms。
+            -- warmup("battle", flag, x, y, v1, v2, v3) —— 第 2/3 个才是坐标
+            local _, ax, ay = ...
+            drawCachedBattleGround(MR, ax, ay)
+            return BattleGroundCache.texture ~= nil
         else
             if type(MR.drawScene) ~= "function" then return false end
             MR.drawScene(...)
