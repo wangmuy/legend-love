@@ -373,6 +373,55 @@ end
 -- @param atlasId number
 -- @param frameId number 容器的帧编号（既有代码里的 picid）
 -- @return table|nil 句柄（可直接传给 sprite.drawHandle）
+--- 预加载某档案的全部 PNG 图集 sheet（可选加速）
+--
+-- **为什么需要**（2026-12-06 真机定位）：PNG 图集的 sheet 是**懒加载**的 ——
+-- 第一次取到"正好落在某个 sheet 上的帧"时才 `createSheetFromFile`（读盘 +
+-- 解码 + 建 GPU 纹理）。战斗里第一次带特效帧（`v3 >= 0`，实测 AnimPic=48
+-- 那一帧）恰好触发特效档案的一个 sheet，真机实测那一帧：
+--
+--     纹理内存 +7.8MB、帧时间 200ms（p50 本来是 60fps）
+--
+-- 一个 200ms 尖峰就把 p90 从 16.7ms 顶到 21.8ms → fps 50。
+--
+-- 在"本来就慢"的开战准备阶段主动把 sheet 载进来，出招时不再有首帧抖动。
+--
+-- @param atlasId number
+-- @return number 本次成功加载的 sheet 数
+function SpriteAtlas.preloadSheets(atlasId)
+    local atlas = atlases[atlasId]
+    if not atlas or not atlas.pngMode then return 0 end
+    if type(atlas.manifest) ~= "table" or type(atlas.manifest.sheets) ~= "table" then
+        return 0
+    end
+    local EngineAPI = rawget(_G, "EngineAPI")
+    if not EngineAPI then return 0 end
+    local n = 0
+    for sheetIdx, entry in pairs(atlas.manifest.sheets) do
+        if atlas.sheets[sheetIdx] == nil and type(entry) == "table"
+            and type(entry.file) == "string" then
+            local sh = nil
+            if type(EngineAPI.sprite.createSheetFromFile) == "function" then
+                local ok, r = pcall(EngineAPI.sprite.createSheetFromFile, entry.file)
+                if ok then sh = r end
+            end
+            if sh == nil and EngineAPI.sprite.createFromEncoded
+                and EngineAPI.file and EngineAPI.file.read then
+                local okRead, bytes = pcall(EngineAPI.file.read, entry.file)
+                if okRead and type(bytes) == "string" and #bytes > 0 then
+                    local okC, r = pcall(EngineAPI.sprite.createFromEncoded, bytes, "png")
+                    if okC then sh = r end
+                end
+            end
+            if type(sh) == "table" and (sh.tex ~= nil or sh.img ~= nil) then
+                atlas.sheets[sheetIdx] = sh
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+
 function SpriteAtlas.getHandle(atlasId, frameId)
     local atlas = atlases[atlasId]
     if not atlas then return nil end

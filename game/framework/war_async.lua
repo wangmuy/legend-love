@@ -120,6 +120,22 @@ function WarAsync.WarMainCoroutine(warid, isexp)
     end
     SpriteAtlas.loadArchive(CC.EffectFile[1], CC.EffectFile[2], 3, { paletteFile = CC.PaletteFile })
 
+    -- **预加载特效图集 sheet**（2026-12-06 真机定位）
+    --
+    -- PNG 图集的 sheet 是懒加载的：第一次取到落在某 sheet 上的帧时才
+    -- 读盘+解码+建 GPU 纹理。战斗里第一次带特效帧（v3 >= 0，实测
+    -- AnimPic=48）恰好触发特效档案的一个 sheet —— 真机实测那一帧
+    -- 纹理内存 +7.8MB、帧时间 200ms，单个尖峰就把 p90 从 16.7 顶到
+    -- 21.8ms → fps 50（p50 本来是 60fps）。
+    --
+    -- 主动预热：成本落在开战准备（本来就要读四套贴图档案）这一帧。
+    -- 特效档案只有 2 个 sheet，合计 ~8MB，代价可控。
+    --
+    -- `preloadSheets` 是可选加速接口，LÖVE 不实现 → 自动跳过。
+    if SpriteAtlas.preloadSheets then
+        pcall(SpriteAtlas.preloadSheets, 3)
+    end
+
     -- 旧系统的档案（供**引擎内部**的 lib.PicLoadCache 使用）
     --
     -- `EngineAPI.sprite.loadArchive` 在各引擎里就是 `lib.PicLoadFile`
