@@ -89,6 +89,9 @@ local _AUTO_MMAP = nil
 -- 与 --mmap 同一思路：跳过菜单/走位，直接 switchState(GAME_SMAP)，
 -- 让 GAME_SMAP.enter → Init_SMap 正常执行。
 local _AUTO_SCENE = nil
+-- 直接播放某个事件（--event=<id>，仅调试用）：截图模式验证 instruct_27 动画
+-- 等「事件里有逐帧贴图变化」的流程。
+local _AUTO_EVENT = nil
 -- 自动按键脚本（--keys=return,return,down,down,...）：截图模式推进战斗流程。
 --
 -- **值必须是按键名字（字符串），不是 keycode**：
@@ -121,6 +124,8 @@ function love.load()
             if fr then _SHOT_FRAME = tonumber(fr) end
             local bat = a:match("^%-%-battle=(%d+)")
             if bat then _AUTO_BATTLE = tonumber(bat) end
+            local ev = a:match("^%-%-event=(%d+)")
+            if ev then _AUTO_EVENT = tonumber(ev) end
             local sc = a:match("^%-%-scene=(%d+)")
             if sc then _AUTO_SCENE = tonumber(sc) end
             local mm = a:match("^%-%-mmap=(%d+),(%d+)")
@@ -204,6 +209,17 @@ function love.load()
                     "mmap=" .. tostring(_AUTO_MMAP[1]) .. "," .. tostring(_AUTO_MMAP[2]))
             end)
         end, "auto_mmap")
+    end
+
+    -- 直接播放事件（--event=<id>，仅调试用）—— 须在 --scene 之后执行
+    if _AUTO_EVENT then
+        local scheduler = require("framework.coroutine_scheduler").getInstance()
+        scheduler:create(function()
+            local EE = require("framework.event_executor")
+            if EE and EE.oldCallEventCoroutine then
+                EE.oldCallEventCoroutine(_AUTO_EVENT)
+            end
+        end, "auto_event")
     end
 
     -- 直接进小场景（--scene=<id>，仅调试用）
