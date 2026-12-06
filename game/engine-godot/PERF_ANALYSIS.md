@@ -793,3 +793,77 @@ bit15，第一处越界就 `return false`，**整个 under/over 烘焙失败**�
 - 战斗 59.9 fps / 稳定 61.9 fps
 - `WMAP缓存diff@我方回合` 885 → **702 px**（回到基线值）
 - 全量测试 4591 PASS / 0 FAIL
+
+---
+
+## 8. LÖVE 版小场景背景黑屏（`2c06e3d`）
+
+### 8.1 症状
+
+「love 版本，小场景只有主角人物和对话渲染，背景都是黑的，无法继续测试」
+
+### 8.2 根因：可选契约缺失 ⇒ `getSceneTile` 恒返回 0
+
+`framework/map_render.lua` 的 `drawScene`：
+
+```lua
+local tileView = EngineAPI.map._getSceneTileView
+                 and EngineAPI.map._getSceneTileView(sceneid)
+local function getSceneTile(x, y, layer)
+    local rows = tileView and tileView[layer + 1]
+    local row = rows and rows[y + 1]
+    return row and row[x + 1] or 0        -- ← tileView 为 nil ⇒ 恒返回 0
+end
+```
+
+`and` 短路让「引擎没实现可选契约」和「场景没有瓦片」退化成同一个结果：
+`tileView = nil` → **每个瓦片都取 0、一个都不画**。
+
+画面上只剩玩家角色（`drawTile(mypic*2, ...)` 单独画，不经过 `getSceneTile`）
+和对话框（UI 层）。
+
+`_getSceneTileView` / `_getSceneEventView` 只在 `engine-godot/impl/map.lua:451/472`
+有实现，**LÖVE 版一直没有** —— 所以同一场景 Godot 正常、LÖVE 黑屏。
+
+### 8.3 修法
+
+给 `engine-love2d/engine_love2d.lua` 补上两个契约（与 Godot 同构）：
+
+- `_getSceneTileView(sceneId)`：6 层 × w × h 一次性全量快照，按 sceneId 缓存
+- `_getSceneEventView(sceneId, eventId)`：11 个字段，按事件 id 缓存
+- `setSceneTile` 写后调 `dropSceneTileView` 丢弃缓存（否则改过的瓦片永远不更新）。
+  `dropSceneTileView` 定义在调用点之后，按本项目惯例加前向声明。
+
+### 8.4 验证（LÖVE 实机截图 1024×768）
+
+| | 文件大小 | 非黑像素 |
+|---|---|---|
+| 修复前（场景 70） | 21553 B | ~2% |
+| 修复后（场景 70） | **270482 B** | **75%** |
+
+Godot 版同场景 `04_smap_indoor.png` 也是 **75%** 非黑 —— 一致。
+
+多场景回归：
+
+| 场景 | 大小 |
+|---|---|
+| SMAP 70 | 270482 B |
+| SMAP 1 | 180017 B |
+| SMAP 2 | 153882 B |
+| MMAP（主地图） | 119439 B |
+| WMAP（战斗） | 163128 B |
+
+全量测试 4591 PASS / 0 FAIL。
+
+### 8.5 新增调试入口
+
+`main.lua` 加了 `--scene=<id>`（与 `--mmap=x,y`、`--battle=<warid>` 同风格）：
+跳过菜单/走位直接 `switchState(GAME_SMAP)`，让 `Init_SMap` 正常执行。
+用例：`lovec game --shot=scene --frame=300 --scene=70`
+
+### 8.6 一处试过但无效的改动（已回退）
+
+先怀疑 `drawScene` 的循环范围用了 `getClip()`（scissor）而非原版的
+`g_Surface->clip_rect`，按第 6.1 节 ② 的修法改成整屏。实测截图**逐字节相同**
+（都是 270482 B）—— LÖVE 上 `getClip()` 在小场景里本就返回全屏，该改动无效，
+已回退。
