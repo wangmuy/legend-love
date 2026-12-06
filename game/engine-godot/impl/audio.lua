@@ -495,6 +495,9 @@ local function build(Bridge, shared)
     --- 播放音效（静态、即用即弃）
     -- @param filename string
     -- @return boolean
+    -- 音效流缓存：路径 → AudioStream（false = 已知加载失败，避免反复重试）
+    local sfxStreamCache = {}
+
     function M.playSFX(filename)
         if type(filename) ~= "string" or filename == "" then return false end
 
@@ -514,7 +517,23 @@ local function build(Bridge, shared)
             return false
         end
 
-        local stream = loadStream(rp, false)
+        -- **音效流缓存**（2026-12-06 真机定位）
+        --
+        -- 原来每次播放都 `loadStream(rp, false)` —— 即每次重新
+        -- `AudioStreamWAV.load_from_file`（读盘 + 解码 WAV）。战斗里
+        -- `PlayWavE(eft)` 在**第一次出特效**那一刻才被调用，实测这一帧
+        -- 直接吃了 190ms（帧时间 194ms），正好把 p90 从 16.7ms 顶到 22ms
+        -- → fps 50（p50 本来就是 60fps）。
+        --
+        -- AudioStream 是**可复用的资源**：同一个实例可以被多个
+        -- AudioStreamPlayer 同时播放（Godot 会为每次 play 建独立的播放器）。
+        -- 所以按路径缓存一份即可，语义不变、像素/声音输出不变。
+        local cached = sfxStreamCache[rp]
+        if cached == nil then
+            cached = loadStream(rp, false) or false
+            sfxStreamCache[rp] = cached
+        end
+        local stream = cached or nil
         if stream == nil then return false end
 
         local player = getSfxPlayer()

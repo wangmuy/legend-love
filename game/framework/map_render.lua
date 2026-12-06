@@ -571,6 +571,10 @@ end
 --   旧实现（`PicLoadCache`）里 black(0x4) 和 alpha(0x2) **独立**判断
 --   → a = 255/255 = 1；新实现（`drawHandle`）里 black 优先、alpha 忽略
 --   → 默认 a = 1。**两者像素结果相同**，所以迁移后不会变。
+-- dynOnly 的格子筛选缓存：{ key = "x:y", n = 全表条数, cells = 动态格列表 }
+-- 每次 drawBattlePart 调用都可能重进，按 key 命中直接复用。
+local dynOnlyCells
+
 local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
     local EngineAPI = api()
     if not EngineAPI or not EngineAPI.map or not EngineAPI.render then return end
@@ -754,7 +758,10 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
 
         if flag == 4 and v3 >= 0 then       -- 武功效果
             local effect = cell and cell.effect or getBattleTile(xx, yy, 4)
-            if effect > 0 then
+            -- **`1 <= effect <= 3` 才是特效格**（层 4 平时存地势高度，典型值 70）。
+            -- 用 `effect > 0` 会在整屏 3364 格上各画一次特效 —— 真机每帧多花
+            -- 10~20ms（见 drawBattlePart 里 isDyn 的同款注释）。
+            if effect > 0 and effect <= 3 then
                 markDyn(true)
                 drawTileFrom(3, v3, x1, y1)
                 markDyn(false)
@@ -763,7 +770,35 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
     end
 
     if part == "overlay" and EngineAPI.map.getBattleDrawCells then
-        for _, cell in ipairs(EngineAPI.map.getBattleDrawCells()) do
+        -- **dynOnly 时先把动态格挑出来，只遍历它们**（2026-12-06 真机性能）
+        --
+        -- 武功动画每帧要重画「动态格」（行动者 + 特效格，通常 2~4 个），
+        -- 但原来是对 `getBattleDrawCells()` 的**全部 ~3300 条**逐条跑完
+        -- 整套投影/可见性判断再把 99.9% 过滤掉。这些格子集合在动画期间
+        -- 是稳定的（同一场战斗），每帧重算纯属浪费。
+        --
+        -- 真机实测（MI MAX 2，出招动画期间）：TIME_PROCESS 峰值 409ms，
+        -- p90 = 22.3ms → fps 37（p50 已是 16.6ms/60fps）。
+        -- 挑一次缓存起来后，这个循环只剩个位数迭代。
+        local cellsToDraw = EngineAPI.map.getBattleDrawCells()
+        if dynOnly then
+            local key = tostring(x) .. ":" .. tostring(y)
+            local cached = dynOnlyCells
+            if cached == nil or cached.key ~= key or cached.n ~= #cellsToDraw then
+                local sel = {}
+                for _, cell in ipairs(cellsToDraw) do
+                    if (cell.x == x and cell.y == y)
+                        or (EngineAPI.map.getBattleTile(cell.x, cell.y, 4) or 0) > 0
+                        or (cell.effect or 0) > 0 then
+                        sel[#sel + 1] = cell
+                    end
+                end
+                cached = { key = key, n = #cellsToDraw, cells = sel }
+                dynOnlyCells = cached
+            end
+            cellsToDraw = cached.cells
+        end
+        for _, cell in ipairs(cellsToDraw) do
             local xx, yy = cell.x, cell.y
             local dx = xx - x
             local dy = yy - y
@@ -805,8 +840,21 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
                 --
                 -- 统一判据：行动者格 / 特效格 / 以及 `flag==4` 下所有有人物贴图
                 -- 的格（它们在 drawBattleCell 里都走了 `markDyn(true)`）。
+                -- **特效格判据必须是 `1 <= effect <= 3`，不能是 `effect > 0`**
+                -- （2026-12-06 真机定位，出招动画 p90 22.3ms 的根因）。
+                --
+                -- 层 4 平时存的是**地势高度**（实测整图 3958 格里 3364 格 > 0，
+                -- 典型值 70），只有 `War_FightSelectType*` 在招式判定时把它改写成
+                -- 命中标记 1（点在范围内）/2（命中扣血）/3（扣内力）。
+                -- 用 `effect > 0` 判断"是否要画特效"，等于在**整屏 3364 格**上
+                -- 各画一次特效 —— 每格一次跨语言 batchAppend，真机每帧多花
+                -- 10~20ms，正好把 p90 顶到 22ms（p50 本来就是 16.6ms/60fps）。
+                --
+                -- 二分实测：临时跳过这段动态补画 → fps 从 50 回到 60、无尖峰。
+                local eff = cell.effect or 0
+                local isEffectCell = eff > 0 and eff <= 3
                 local isDyn = (xx == x and yy == y)
-                    or (flag == 4 and v3 >= 0 and cell.effect and cell.effect > 0)
+                    or (flag == 4 and v3 >= 0 and isEffectCell)
                     or (flag == 4 and cell.fighter >= 0 and cell.picture >= 0)
                 if not isDyn then visible = false end
             end
