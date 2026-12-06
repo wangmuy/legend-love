@@ -557,6 +557,15 @@ end
 
 EngineAPI.map.setSceneEventData = function(sceneId, eventId, field, value)
     lib.SetD(sceneId, eventId, field, value)
+    -- **写后必须丢场景视图缓存**（2026-12-07 定位的「软体娃娃动画静止」根因）。
+    --
+    -- `instruct_27`（显示动画）通过 `SetD(SubScene, id, 5/6/7, frame)` 逐帧改
+    -- 事件贴图，再由 `GAME_SMAP.update` 每帧重画。但 `_getSceneEventView` 是
+    -- **一次性快照缓存**（见上面的 sceneEventViews）：不失效的话 `getEventPic`
+    -- 永远读到第一帧 ⇒ 画面上动画完全静止。
+    --
+    -- 与 `setSceneTile` 同一套失效逻辑（dropSceneTileView 同时清两个表）。
+    dropSceneTileView(sceneId)
 end
 
 EngineAPI.map.getBattleTile = function(x, y, layer)

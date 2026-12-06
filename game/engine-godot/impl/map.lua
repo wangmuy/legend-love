@@ -1758,25 +1758,24 @@ local function build(bridge, sh)
             -- 出招首帧照样吃 97ms。
             -- warmup("battle", flag, x, y, v1, v2, v3) —— 第 2/3 个才是坐标
             local _, ax, ay = ...
+            -- **w/h 必须在这里取**：原来直接用了 `w`/`h`，但那是
+            -- `M.drawBattle` 的局部变量，`M.warmup` 作用域里是 nil
+            -- ⇒ capture({0,0,nil,nil}) 建出坏贴图、且 lastW/lastH 被设成 nil
+            -- ⇒ hit 判定永远失败 + 画面出现黑块（2026-12-07 回归）。
+            local bw, bh = bridge.width(), bridge.height()
             drawCachedBattleGround(MR, ax, ay)
-            -- **同时建 BattleCache（flag=0 待机路线）**：出招动画结束后回到
-            -- flag=0 时 `BattleCache` 还没捕获过，要先直绘 `stableFrames >= 3`
-            -- 那 3 帧才捕获 —— 真机实测这 3 帧是 88 / 68 / **150ms**
-            -- （prim 3406~6796，整屏直绘），是战斗 p90 在 18~21ms 之间抖动的
-            -- 唯一来源。
+            -- **不要在这里预热 BattleCache**（2026-12-07 回归，已撤销）。
             --
-            -- 直接 `capture()` 一次把这份成本挪到开战准备阶段。
-            pcall(function()
-                BattleCache:capture({ 0, 0, w, h }, function()
-                    MR.drawBattleOverlay(0, ax, ay, 0, 0, -1)
-                end)
-                BattleCache.lastFlag = 0
-                BattleCache.lastX, BattleCache.lastY = ax, ay
-                BattleCache.lastW, BattleCache.lastH = w, h
-                BattleCache.lastVersion = battleMapVersion
-                BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = 0, 0, -1
-                BattleCache.dirty = false
-            end)
+            -- 试过在开战准备阶段 `BattleCache:capture(..., MR.drawBattleOverlay(...))`：
+            -- 预热时 `shared.drawLoop == false`，**所有 draw_* 都被丢弃** ⇒ 捕获到
+            -- 的是一张**全黑**的图。之后进战斗第一次 `flag=0` 恰好命中这张黑图
+            -- （lastX/lastY/flag/version 都对得上），表现为「战斗刚进去地面一片黑」，
+            -- 像素门 `WMAP缓存diff@开场` 也从 PASS 变成 FAIL=3458px
+            -- （A=0,0,0 vs B=正常地形色）。
+            --
+            -- BattleGroundCache 能预热是因为它内部走 `batchCapture` → CPU 合成，
+            -- **不依赖 drawLoop**；BattleCache 走的是真正的 draw_* 上屏路径。
+            -- 出招结束回 flag=0 的那 3 帧直绘因此保留（那是必要的代价）。
             return BattleGroundCache.texture ~= nil
         else
             if type(MR.drawScene) ~= "function" then return false end

@@ -791,9 +791,18 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
                 -- 缓存形同虚设。真正的特效格只有 1/2/3。
                 for _, cell in ipairs(cellsToDraw) do
                     local e4 = EngineAPI.map.getBattleTile(cell.x, cell.y, 4) or 0
+                    -- **三条件缺一不可**（2026-12-07 回归修复）：
+                    -- ① 行动者格（替身）
+                    -- ② 特效格（1..3，层 4 平时存地势高度）
+                    -- ③ **其他有人物的格** —— 他们在 drawBattleCell 里同样走了
+                    --    `markDyn(true)`（原版 case 4 的 else 分支），会被
+                    --    buildAnimSplit 排除出 under/over；若这里不选进来，
+                    --    dynOnly 那趟就不会画他们 ⇒ 「只有攻防双方显示，
+                    --    其他参战者全部消失」。
                     if (cell.x == x and cell.y == y)
                         or (e4 > 0 and e4 <= 3)
-                        or ((cell.effect or 0) > 0 and (cell.effect or 0) <= 3) then
+                        or ((cell.effect or 0) > 0 and (cell.effect or 0) <= 3)
+                        or (cell.fighter >= 0 and cell.picture >= 0) then
                         sel[#sel + 1] = cell
                     end
                 end
