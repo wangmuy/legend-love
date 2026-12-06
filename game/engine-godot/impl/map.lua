@@ -1499,15 +1499,22 @@ local function build(bridge, sh)
             sp.drawHandle(hUnder, 0, 0, 1, 255)
             local segT2 = segT0 and bridge.ticksMsec() or nil
             sp.setDynamicOnly(true)
+            local segT2b = segT0 and bridge.ticksMsec() or nil
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3, nil, true)
+            local segT2c = segT0 and bridge.ticksMsec() or nil
             sp.setDynamicOnly(false)
             local segT3 = segT0 and bridge.ticksMsec() or nil
+            if segT0 then
+                shared.dbgSeg.overlay = (segT2c - segT2b)
+                shared.dbgSeg.setDyn = (segT2b - segT2) + (segT3 - segT2c)
+            end
             sp.drawHandle(hOver, 0, 0, 1, 255)
             if segT0 then
                 local segT4 = bridge.ticksMsec()
                 shared.dbgSeg[#shared.dbgSeg + 1] = string.format(
-                    "ground=%d under=%d dyn=%d over=%d total=%d",
-                    segT1 - segT0, segT2 - segT1, segT3 - segT2, segT4 - segT3, segT4 - segT0)
+                    "ground=%d under=%d dyn=%d over=%d total=%d [ovl=%s setdyn=%s]",
+                    segT1 - segT0, segT2 - segT1, segT3 - segT2, segT4 - segT3, segT4 - segT0,
+                    tostring(shared.dbgSeg.overlay), tostring(shared.dbgSeg.setDyn))
             end
         else
             MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
@@ -1752,6 +1759,24 @@ local function build(bridge, sh)
             -- warmup("battle", flag, x, y, v1, v2, v3) —— 第 2/3 个才是坐标
             local _, ax, ay = ...
             drawCachedBattleGround(MR, ax, ay)
+            -- **同时建 BattleCache（flag=0 待机路线）**：出招动画结束后回到
+            -- flag=0 时 `BattleCache` 还没捕获过，要先直绘 `stableFrames >= 3`
+            -- 那 3 帧才捕获 —— 真机实测这 3 帧是 88 / 68 / **150ms**
+            -- （prim 3406~6796，整屏直绘），是战斗 p90 在 18~21ms 之间抖动的
+            -- 唯一来源。
+            --
+            -- 直接 `capture()` 一次把这份成本挪到开战准备阶段。
+            pcall(function()
+                BattleCache:capture({ 0, 0, w, h }, function()
+                    MR.drawBattleOverlay(0, ax, ay, 0, 0, -1)
+                end)
+                BattleCache.lastFlag = 0
+                BattleCache.lastX, BattleCache.lastY = ax, ay
+                BattleCache.lastW, BattleCache.lastH = w, h
+                BattleCache.lastVersion = battleMapVersion
+                BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = 0, 0, -1
+                BattleCache.dirty = false
+            end)
             return BattleGroundCache.texture ~= nil
         else
             if type(MR.drawScene) ~= "function" then return false end
