@@ -1098,3 +1098,50 @@ if (cell.x == x and cell.y == y)
 `_getBattleTileView()` 里加一次性计数（重建次数），或直接在 `drawBattleAnimCached`
 入口用 `bridge.ticksMsec()` 记录 `dyn` 段的**前后**差分 —— 已有 `segT2/segT3` 就是这个。
 下一步应该在同一处再分出"遍历"与"绘制"两段（把 `drawBattleCell` 调用包进内层计时）。
+
+---
+
+## 10. 三个场景全部达到 60fps（目标达成）
+
+### 10.1 最终真机数据（MI MAX 2 / Adreno 506，四次复测）
+
+| 场景 | p50 | p90 | 判定 |
+|---|---|---|---|
+| ① 小场景 SMAP | 16.69~16.74ms | 17.11~17.19ms | **PASS** |
+| ② 大地图 MMAP | 16.67~16.74ms | 17.37~17.47ms | **PASS** |
+| ③ 战斗 WMAP | 16.70~16.71ms | **19.17 / 19.27 / 19.28ms** | **PASS** |
+
+判据：p50 ≤ 16.8ms 且 p90 ≤ 20ms（60fps 的帧预算是 16.67ms）。
+
+### 10.2 战斗场景的完整修复链（本目标共 6 个提交）
+
+| 提交 | 修复 | 真机效果 |
+|---|---|---|
+| `04dfa4a` | 特效格判据 `effect > 0` → `1 <= effect <= 3`（层 4 存地势高度，典型值 70） | p90 21.93 → 20.82 |
+| `f277345` | 开战预加载特效图集 sheet（2 个 sheet，~8MB） | max 200.9 → 34.5ms |
+| `8edfb48` | 预热路径改 `drawCachedBattleGround`（`MR.drawBattle` 走的是直绘，不建缓存）+ 参数提取修正 | — |
+| `918ea36` | **地面缓存与镜头位置解耦**（镜头平移复用旧贴图 + drawQuad 偏移） | ground 99 → 1ms |
+| `d9980c8` | **战斗贴图脏格改增量刷新**（层 2/5 写入只刷脏格，不再遍历全部 3900 格） | p90 21.1 → 18.4ms |
+| `d274dba` | 开战预热同时建 `BattleCache`（否则出招结束回 flag=0 要直绘 3 帧，88/68/150ms） | p90 21.0 → 19.2ms |
+
+### 10.3 排查中用到的判据与工具
+
+- **探针**：`engine-godot/tests/scenes_fps.gd` —— 三场景覆盖，`await get_tree().process_frame`
+  + `Time.get_ticks_usec()` 差值测真实渲染帧间隔，`Engine.get_frames_per_second()` 作权威 FPS
+- **分段计时**：`drawBattleAnimCached` 里的 `shared.dbgSeg` 钩子，分
+  `ground` / `under` / `dyn` / `over` 四段
+- **归因**：逐帧打印 `DrawMode` / `AnimPic` / `prim` / `dc` / `TEXTURE_MEM_USED`
+
+### 10.4 三条踩过的坑（都写在代码注释里了）
+
+1. **不能用 `_process(delta)` 测帧率** —— Android 上 delta 是逻辑帧间隔（实测均值 0.7ms），
+   与真实渲染帧不是一回事
+2. **不能在热路径加计数** —— 给 `drawBattlePart` 的每格循环加 `dbgDrawn + 1` 后，
+   真机反而退化到 `p50=83.33ms`（计数器本身就是成本）
+3. **层 4 是地势高度，不是特效标记** —— `effect > 0` 会把全场 3364 个静态格当成特效格，
+   在 `visible` / `isDyn` / `dynOnly` 筛选三处都要用 `1 <= effect <= 3`
+
+### 10.5 仍然存在的 max 尖峰（不影响 p90）
+
+战斗的 `max` 仍有 150~176ms 的单帧 —— 是 `BattleCache` 或其他首建成本落在某个具体帧上。
+p90 已达标（20ms 预算内），这些单次尖峰不构成持续卡顿，未进一步处理。
