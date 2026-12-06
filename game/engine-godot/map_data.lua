@@ -634,6 +634,15 @@ local battleDrawCellsDirty = true
 -- 武功动画每帧 WarSetPerson() 会清层2/5 再写回同一批格子 —— 走快路径后
 -- 从 ~6ms/帧的全量重建+排序降到 ~0.05ms/帧的原地刷新。
 local battleDrawCellsPicDirty = false
+-- **具体脏格列表**（2026-12-06 真机定位）
+--
+-- 层2/5 写入原先只置一个全局 `battleDrawCellsPicDirty`，导致
+-- `getBattleDrawCells()` 每次遍历**全部 3900+ 格**刷新 fighter/picture。
+-- 而 `WarSetPerson()` 每帧只写参战者那么几个格子 —— 武功动画期间
+-- 这个全表刷新实测占 6~10ms/帧（分段计时 [ovl] 那段的全部分量）。
+--
+-- 记下**具体**脏掉的格子，只刷它们。
+local battleDirtyPicCells = {}
 -- 稀疏格索引：格子键 (y*battleW+x) → cell 对象，全量重建时一并建好，
 -- 供 setBattleTile 判断「层2/5 写入是否落在已有格」决定是否可走快路径。
 local battleDrawCellIndex
@@ -740,10 +749,22 @@ function M.getBattleDrawCells()
     if not battleDrawCellsDirty then
         if battleDrawCellsPicDirty and battleDrawCells then
             local area = battleW * battleH
-            for _, cell in ipairs(battleDrawCells) do
-                local base = cell.y * battleW + cell.x + 1
-                cell.fighter = warmap[area * 2 + base] or -1
-                cell.picture = warmap[area * 5 + base] or -1
+            if #battleDirtyPicCells > 0 then
+                -- **只刷脏格**（见 battleDirtyPicCells 的注释）
+                for k = 1, #battleDirtyPicCells do
+                    local cell = battleDirtyPicCells[k]
+                    local base = cell.y * battleW + cell.x + 1
+                    cell.fighter = warmap[area * 2 + base] or -1
+                    cell.picture = warmap[area * 5 + base] or -1
+                end
+                battleDirtyPicCells = {}
+            else
+                -- 兜底：没有具体列表（老路径/测试桩）时仍走全表
+                for _, cell in ipairs(battleDrawCells) do
+                    local base = cell.y * battleW + cell.x + 1
+                    cell.fighter = warmap[area * 2 + base] or -1
+                    cell.picture = warmap[area * 5 + base] or -1
+                end
             end
             battleDrawCellsPicDirty = false
         end
@@ -777,6 +798,7 @@ function M.getBattleDrawCells()
     battleDrawCellIndex = index
     battleDrawCellsDirty = false
     battleDrawCellsPicDirty = false
+    battleDirtyPicCells = {}
     return cells
 end
 
@@ -807,6 +829,7 @@ function M.setBattleTile(x, y, layer, value)
         local cell = battleDrawCellIndex and battleDrawCellIndex[y * battleW + x]
         if cell then
             battleDrawCellsPicDirty = true
+            battleDirtyPicCells[#battleDirtyPicCells + 1] = cell
         else
             battleDrawCellsDirty = true
         end
