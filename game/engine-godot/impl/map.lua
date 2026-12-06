@@ -1204,10 +1204,23 @@ local function build(bridge, sh)
     local function drawCachedBattleGround(MR, x, y)
         local version = battleGroundVersion
         local w, h = bridge.width(), bridge.height()
-        local changed = BattleGroundCache.lastX ~= x or BattleGroundCache.lastY ~= y
-            or BattleGroundCache.lastW ~= w or BattleGroundCache.lastH ~= h
+        -- **镜头平移不算 changed**（2026-12-06 真机定位）
+        --
+        -- 战斗地面是**静态**的：行动者走一步只是镜头中心变了，格子内容完全没变。
+        -- 原来 `lastX ~= x or lastY ~= y` 也算 changed ⇒ 每次移动都重新
+        -- `capture()`（遍历全场 + cache_blend CPU 合成，真机实测 ~100ms）。
+        --
+        -- 正确做法与 `drawBattle`（flag 0/5）一致：镜头只在 `MAX_STALE_SHIFT`
+        -- 范围内平移时，**复用旧贴图 + 按投影偏移 drawQuad**（`had_ground` 分支
+        -- 已经实现了这个机制），不必重合成。只有几何/尺寸/版本真变了才重建。
+        local moved = BattleGroundCache.lastX ~= x or BattleGroundCache.lastY ~= y
+        local geomChanged = BattleGroundCache.lastW ~= w or BattleGroundCache.lastH ~= h
             or BattleGroundCache.lastVersion ~= version
             or BattleGroundCache.dirty or not BattleGroundCache.texture
+        -- 移动但超出可复用范围 → 仍然要重建（否则贴图平移不够覆盖屏幕）
+        local tooFar = moved and not battle_cache_shift_ok(
+            BattleGroundCache.lastX, BattleGroundCache.lastY, x, y)
+        local changed = geomChanged or tooFar
         local cacheHit = not changed
         local oldGroundX, oldGroundY = BattleGroundCache.lastX, BattleGroundCache.lastY
         local had_ground = BattleGroundCache.texture ~= nil

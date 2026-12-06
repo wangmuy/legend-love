@@ -811,10 +811,15 @@ local function drawBattlePart(flag, x, y, v1, v2, v3, part, band, dynOnly)
             -- `if ((i1==-xoff)&&(j1==-yoff)) JY_LoadPic(0,Mypic*2,...)`
             -- 在 `d2>0` 之外）。照搬原版：`flag==4` 且是行动者格 → 可见。
             local isActorCell = (flag == 4) and (xx == x) and (yy == y)
+            -- **特效格判据必须是 `1 <= effect <= 3`**（层 4 平时存地势高度，
+            -- 典型值 70 —— 用 `effect > 0` 会放行整屏 3364 格，每格都要跑完
+            -- 整套投影/可见性判断才在下游被 dynOnly 滤掉，白扔 CPU）。
+            -- 真机实测：出招动画期间 prim 仅 24，帧时间却 21~33ms。
+            local eff = cell.effect or 0
             local visible = isActorCell
                 or cell.building > 0
                 or (cell.fighter >= 0 and cell.picture >= 0)
-                or (flag == 4 and v3 >= 0 and cell.effect > 0)
+                or (flag == 4 and v3 >= 0 and eff > 0 and eff <= 3)
             -- **按深度带分层**（武功动画缓存）：band = {dmin, dmax}（相对深度）。
             -- cells 已按 (x+y, x-y) 排序，深度带是**连续的一段**，所以
             -- 「后层 / 动态层 / 前层」三段拼起来 == 原版的一次绘制顺序 →
