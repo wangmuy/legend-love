@@ -1057,3 +1057,44 @@ if (cell.x == x and cell.y == y)
 而不是绘制。下一步应该在 `drawBattleOverlay` 内部再细分（遍历 vs 判据 vs
 `getBattleTile` 契约调用），或直接把 `dynOnly` 的循环从"遍历可能 3364 格的
 稀疏表"改成"只遍历缓存好的少量动态格"（缓存已存在，需确认它确实命中）。
+
+### 9.12 第 4 轮：一次探针副作用记录
+
+给 `drawBattleOverlay` 加 `iter/drawn` 计数做归因时，真机反而退化到
+`p50=83.33ms / prim=3541` —— 说明 **`shared.dbgSeg` 存在时的计数代码本身
+改变了执行路径**（`dbgDrawn = (dbgDrawn or 0) + 1` 在每格循环内执行，
+以及计数变量作用域提升带来的额外全局访问）。已全部回退，回到 `d20da17`。
+
+**教训**：在 `drawBattlePart` 这种每帧跑数千次的热路径上，任何"顺手加的计数"
+都必须放在循环外或直接删掉，否则测出来的就是计数器的成本。
+
+### 9.13 稳定基线（`d20da17` 后的三次真机实测）
+
+| 轮次 | ① SMAP | ② MMAP | ③ WMAP |
+|---|---|---|---|
+| 1 | p50=16.66 p90=17.21 ✔ | p50=16.78 p90=17.38 ✔ | p50=16.71 p90=21.96 ✘ |
+| 2 | p50=16.71 p90=17.40 ✔ | p50=16.71 p90=17.10 ✔ | p50=16.66 p90=21.05 ✘ |
+| 3 | p50=16.71 p90=17.24 ✔ | p50=16.67 p90=17.27 ✔ | p50=16.67 p90=21.14 ✘ |
+
+**结论：小场景与大地图稳定达标（p50≈16.7ms、p90≈17.2ms）；战斗 p50 也稳定
+16.67ms = 60fps，p90 稳定在 21.0~21.1ms，差阈值 1ms。**
+
+战斗 p90 的构成（分段计时）：
+- `ground=0~1ms`（已通过镜头解耦 + 预热解决）
+- `under/over=0ms`
+- **`dyn=6~10ms`** ← 唯一剩余项，即 `drawBattleOverlay(dynOnly)` 那一趟
+
+### 9.14 下一步（明确）
+
+`dyn` 那 6~10ms 的来源还没最终确认。候选：
+
+1. `getBattleDrawCells()` 返回 3900+ 条的稀疏表，`dynOnly` 缓存虽然只迭代少量格，
+   **但每次 `drawBattlePart` 仍要 `ipairs` 整表进缓存失效判定**
+2. `drawBattleCell` 里每格调 `getBattleTile(x, y, 4)` —— 有 `battleView` 快路径，
+   但若 `battleTileView` 被 `setBattleTile` 每帧置 nil，就走 24576 格重建 + 跨语言调用
+3. `setDynamicOnly(true)` 分支里 `batchAppend` 的 `markDynamic` 检查
+
+**验证方式**：不要在这种热路径里加计数（见 9.12 教训），应该在
+`_getBattleTileView()` 里加一次性计数（重建次数），或直接在 `drawBattleAnimCached`
+入口用 `bridge.ticksMsec()` 记录 `dyn` 段的**前后**差分 —— 已有 `segT2/segT3` 就是这个。
+下一步应该在同一处再分出"遍历"与"绘制"两段（把 `drawBattleCell` 调用包进内层计时）。
