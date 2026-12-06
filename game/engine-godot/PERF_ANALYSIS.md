@@ -1013,3 +1013,47 @@ ground=<ms> under=<ms> dyn=<ms> over=<ms> total=<ms>
 `shared.drawLoop` 守卫，预热必须走 `warmup` 内部绕过守卫的路径
 （`drawCachedBattleGround` 能绕过是因为它在 `warmup` 里被直接调用，
 而 `M.drawBattle` 开头的守卫会拦截）。
+
+### 9.9 `dynOnly` 筛选缓存失效（`d20da17`）
+
+`dynOnly` 的格子筛选缓存里判据写的是：
+
+```lua
+if (cell.x == x and cell.y == y)
+    or (getBattleTile(cell.x, cell.y, 4) or 0) > 0
+    or (cell.effect or 0) > 0 then
+```
+
+层 4 平时存**地势高度**（典型值 70），`> 0` 把全场 3364 个静态格全塞进
+"动态格"列表 —— 筛选缓存形同虚设。与 `visible`/`isDyn` 已收紧的
+`1 <= effect <= 3` 不一致。改成同一判据。
+
+真机战斗 p90：21.96 → **21.05ms**。
+
+### 9.10 当前真机状态（MI MAX 2）
+
+| 场景 | fps | p50 | p90 | max | 判定 |
+|---|---|---|---|---|---|
+| ① SMAP | 60.0 | 16.71 | 17.40 | 18.28 | PASS |
+| ② MMAP | 60.0 | 16.71 | 17.10 | 17.63 | PASS |
+| ③ WMAP | 60.0（p50） | 16.66 | 21.05 | 182.17 | p90 差 1ms |
+
+**三个场景的 p50 全部 16.7ms = 60fps。**
+
+尖峰按 DrawMode 分布：
+
+| DrawMode | 尖峰数 | 含义 | 现状 |
+|---|---|---|---|
+| 4 | 11 | 出招动画 | 分段 `dyn=6~10ms`，其余三段 0 |
+| 2 | 4 | 移动范围/选目标 | 每轮光标移动一次，65ms |
+| 0 | 3 | 待机整屏重绘 | `BattleCache` 首建 147ms |
+| 5 | 1 | 命中数字 | 20ms |
+| nil | 2 | 战斗结束 | 167ms |
+
+### 9.11 下一步
+
+`flag=4` 的分段计时已经明确指向 `drawBattleOverlay(dynOnly)` 那一趟 ——
+`prim` 只有 24（几乎没画），但 `dyn` 要 6~10ms，说明成本在**遍历/判据本身**
+而不是绘制。下一步应该在 `drawBattleOverlay` 内部再细分（遍历 vs 判据 vs
+`getBattleTile` 契约调用），或直接把 `dynOnly` 的循环从"遍历可能 3364 格的
+稀疏表"改成"只遍历缓存好的少量动态格"（缓存已存在，需确认它确实命中）。
