@@ -933,3 +933,41 @@ PNG 图集 sheet 懒加载：第一次取到落在某 sheet 上的帧才 `create
 `prim=88`、`dc=8` 都极低 —— 绘制量不是瓶颈，是 CPU 侧或 GPU 同步。
 下一步应在 `drawBattleAnimCached` 内部逐段计时（`drawCachedBattleGround` /
 `drawHandle(under)` / `drawBattleOverlay` / `drawHandle(over)`）。
+
+### 9.5 分段计时钩子（`e7b0c84`）
+
+`drawBattleAnimCached` 里加了可选分段计时（`EngineAPI._shared.dbgSeg = {}` 时启用），
+每帧往表里追加一行：
+
+```
+ground=<ms> under=<ms> dyn=<ms> over=<ms> total=<ms>
+```
+
+对应四段：`drawCachedBattleGround` / `drawHandle(under)` /
+`drawBattleOverlay(dynOnly)` / `drawHandle(over)`。
+
+**踩到的三个坑（都在探针侧，不影响生产）**：
+
+1. **`War_Fight_Sub` 在探针里连着调用不生效** —— 它要等 `War_SelectMove` 或
+   被战斗主循环抢占，`pcall` 返回的 `true` 只代表「协程创建成功」，不代表协程体
+   跑过。
+2. **直接同步调 `War_ShowFight` 会抛 `WAR.EffectXY is nil`**（`battle_flow.lua:708`）
+   —— 正常路径由 `War_Fight_SelectType*` 设好 `WAR.EffectXY = {{x,y},{x,y}}`，
+   绕过去就必须自己补。
+3. **`drawLoop=false` 时所有绘制被丢弃** —— 所以在 `_process` / 同步调用里量不到
+   分段耗时，必须让动画在宿主 `_draw()` 的调用栈内跑（即真实玩家路径）。
+
+所以分段计时的正确用法是：**只开 `dbgSeg`，不要手动触发动画**，让玩家/探针的按键
+把战斗推进到出招，动画自然在 `_draw` 里跑。
+
+### 9.6 当前结论
+
+| 场景 | 状态 |
+|---|---|
+| 小场景 SMAP | ✔ p50=16.7ms / p90=17.4ms，60fps |
+| 大地图 MMAP | ✔ p50=16.7ms / p90=17.2ms，60fps |
+| 战斗 WMAP | p50=16.6ms（60fps），p90=21.7ms —— **差 1.7ms** |
+
+战斗的最大尖峰已从 200.9ms 降到 34.5ms。剩下的是一批 20~34ms 的小尖峰，
+全部落在出招动画期间，`prim` 仅 88（绘制量不是瓶颈）。
+分段计时钩子已就位，下一步应该在真机上开着 `dbgSeg` 打一场出招，看四段里哪段贵。
