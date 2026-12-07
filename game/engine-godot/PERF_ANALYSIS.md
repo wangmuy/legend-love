@@ -2355,3 +2355,86 @@ mapid=16: 层0 非零=243 (5.9%),  层1 非零=2633 (64%)
 
 - `26b4c9d`：删除 `slideFrames` 行走滑动复用（地面新坐标 / overlay 旧贴图平移）
 - `d1063e5`：删除捕获后 + `overlayStale` 两处同样的平移贴图
+
+---
+
+## 14. Godot Android 四个性能问题（2026-12-07，进行中）
+
+### 14.1 真机基线（MI MAX 2）
+
+用 `engine-godot/tests/perf4.gd` 一次测四场景：
+
+```
+战斗待机:          fps=60.7  p50=16.52  p90=20.94
+招式动画:          fps=43.2  p50=16.76  p90=65.92  max=156.63   ← 问题1
+进小场景耗时:      302ms
+小场景:            fps=59.9                    ← 正常
+小场景→大地图耗时: 4425ms                      ← 问题3
+大地图:            fps=60.0                    ← 正常
+```
+
+### 14.2 问题 3「小场景→大地图 4.4 秒」的分段归因
+
+在 `Init_MMap` 与 `GAME_MMAP.enter` 里加计时：
+
+```
+[MM2] loadMain          1202ms   ← 主因 A
+[MM2] loadArchive mmap   330ms
+[MM2] loadArchive head     9ms
+[MM2] loadArchive thing   15ms
+[MM2] loadClouds        1368ms   ← 主因 B
+[MM]  Init_MMap         2956ms
+[MM]  warmup(main)       521ms
+小场景→大地图            3891ms
+```
+
+再拆 `loadClouds`：
+
+```
+[CL] decode 9 帧      31ms      ← 很快（优化后）
+[CL] createOne 60 朵 1204ms     ← **瓶颈在这里**
+[MM2] loadClouds     1278ms
+```
+
+**⇒ `loadClouds` 的 1.2s 几乎全在 `CloudLayer.createOne` × 60。**
+
+`createOne` 每朵云都要 `bakeRGBA(frame, mixR, mixG, mixB, mixAlpha)` ——
+60 朵不同 mix 参数 ⇒ 60 次逐像素烘焙。`bakeRGBA` 的热循环里每像素
+3 次 `math.floor` + 1 次 `string.char`，云帧最大 250×250=6.2 万像素。
+
+### 14.3 本轮做的两处优化与验证
+
+**① `decodeFrame` 不再逐像素建 Lua 表**
+
+原来把每个不透明像素展开成 `{ x, y, r, g, b }`，8 帧约 9 万像素 ⇒ 9 万个表。
+改为直接保留 `decodeRLE` 产出的 `rgba` 字节串。
+
+**② `decodeRLE` 调色板预转成 4 字节串**
+
+原来每像素一次 `string.char(c.r,c.g,c.b,255)`（常量映射）。改为预先建
+`pal4[idx]`，解码时只做一次表查。
+
+**逐字节一致性验证**：同一份 `cloud.idx/grp`，跑 60 朵云的新旧实现对拍，
+输出 RGBA 的 `(长度:校验和)` **全部一致**。
+
+> **踩坑**：一度把烘焙公式改写成 `k1 + k2*r` 预乘形式，60 朵里有 1 朵
+> 校验和差 1（820 vs 819）——**浮点运算顺序会影响 `+0.5` 的进位边界**。
+> 必须与旧实现逐字相同：`math.floor((mixAlpha*mixR + inv*r)/100 + 0.5)`。
+
+**③ 优化后实测**
+
+```
+[CL] decode 9 帧      31ms      （原来是 decodeFrame 建表的主要开销）
+[CL] createOne 60 朵 1204ms     ← **没有改善！**
+```
+
+⇒ **瓶颈确认在 `bakeRGBA` 本身，不在 decode。**
+
+### 14.4 下一步
+
+`bakeRGBA` 每像素 3 次 `math.floor` + 1 次 `string.char` × 60 朵云。
+优化方向：**按调色板色号建颜色→4 字节的缓存表**（同一 mix 参数下，
+256 个色号 → 256 个结果，每像素只做一次表查）。
+
+这需要 `decodeFrame` 保留**调色板索引**（而不是已展开的 rgba），
+让 `bakeRGBA` 在索引空间做映射。
