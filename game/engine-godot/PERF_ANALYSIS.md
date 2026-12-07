@@ -1580,3 +1580,66 @@ s = War_XMax*War_YMax*level + y*War_XMax + x;   // 但按 6 层索引
 
 **修复这个数据问题需要替换/补全 `warfld.idx` + `warfld.grp`**，属于数据层工作，
 不在"修渲染 bug"的范围内 —— 需要用户确认是否要处理。
+
+### 13.10 第 8 轮：数据无关、缓存重建正确，黑块仍在
+
+**① 换了完整的 warfld 数据，黑块数一模一样**
+
+临时把 `game/data/warfld.*` 换成 `reference/allmods/kys-awaken/resource/warfld.*`
+（47 张地图，876544B，格式一致——前 3 条偏移完全相同）：
+
+```
+当前数据（26 条）：静止全黑=4，移动 4→8→7→11
+参考数据（47 条）：静止全黑=4，移动 4→8→7→11      ← 完全一致
+```
+
+⇒ **黑块与地图档案数据无关**，已恢复原数据（md5 校验一致）。
+
+**② 地面缓存每次移动都正确重建**
+
+给 `drawCachedBattleGround` 的 capture 加日志，移动 3 次：
+
+```
+[GDBG] capture x=29 y=27 ver=0
+[GDBG] capture x=30 y=27 ver=0
+[GDBG] capture x=31 y=27 ver=0
+[GDBG] capture x=32 y=27 ver=0
+```
+
+⇒ 镜头每次变化都重新捕获，`changed = geomChanged or moved` 生效，
+**不是"没跟上镜头"**。
+
+**③ 整屏黑比例随移动单调增长（可复现的现象）**
+
+```
+静止:   整屏黑 2.7%
+移动1:  整屏黑 3.0%
+移动2:  整屏黑 3.3%
+移动3:  整屏黑 3.8%
+移动4:  整屏黑 4.2%
+```
+
+每次 +0.3~0.4%。**这是目前唯一能稳定复现的量化现象。**
+
+**④ 已排除到这一步**
+
+| 排除项 | 依据 |
+|---|---|
+| 地图数据残缺 | 换成 47 张完整数据，数字完全不变 |
+| 地面缓存未重建 | capture 日志显示每次移动都重建 |
+| 三处平移贴图 | `26b4c9d` + `d1063e5` 已全部删除 |
+| overlay 不透明盖地面 | `BattleCache.opaque = false` |
+| 循环覆盖不足 | 集合运算验证缺失 0 |
+| 层 0 数据缺失 | 屏幕覆盖区 0 空格 |
+
+**⑤ 下一步**
+
+整屏黑随移动单调增长 = **有东西在累积**。候选：
+1. `BattleCache`（overlay 层）的 `lastX/lastY` 更新滞后于地面缓存 ——
+   overlay 贴的是旧镜头内容，露出的边随移动变宽
+2. SubViewport 的 `render_target_clear_mode = CLEAR_MODE_ALWAYS` 与
+   `UPDATE_ONCE` 在某条路径上没清干净，导致旧内容累积
+3. `MapCache.image:fill_rect` 的 clip 区域在连续重建时累积缩小
+
+下一步应该在「移动 0/1/2/3 步」时分别落盘 `battle_ground` 与 `battle_overlay`
+两张缓存纹理，比对它们的黑区位置是否与屏幕黑区吻合 —— 用 F9 就能直接取到。
