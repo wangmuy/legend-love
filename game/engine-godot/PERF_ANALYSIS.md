@@ -3328,3 +3328,38 @@ if v == nil then return 0 end
 | **合计** | **~2900ms** | 与实测 3487ms 同级 |
 
 已试并证伪 10 条优化路径（14.21~14.27 逐条记录）。
+
+### 14.29 第 26 轮：GDScript 侧解码实测 —— 传回 Lua 的成本吃掉了全部收益
+
+**GDScript 的解码确实快**（真机 MI MAX 2，`allsin.grp` 4.1MB）：
+
+```
+FileAccess.get_buffer  32ms
+pba.to_int32_array()    9ms    （103 万元素）
+decode_s16 10 万次      37ms
+```
+
+对比 Lua 侧同一份数据要 **1606ms** —— 解码本身快 ~170 倍。
+
+**但数据传不回 Lua**。Godot 的 String 是 NUL 结尾，二进制会截断；
+唯一可靠的通道是 `Marshalls.raw_to_base64()`（这也是现状）。
+
+试了「GDScript 解成 int32 数组 → 拼 CSV 字符串 → Lua split」：
+
+```
+GDScript 解 + 拼 CSV: 1172ms（产出 3.6 MB 的 "1132,1366,1370,..."）
+Lua 侧 base64 解码:   2142→1606ms（49f1d6a 之后）
+```
+
+**只快 27%** —— 因为 `str(v)` × 103 万次 + `",".join()` 本身就很贵。
+而且 Lua 侧还要再 `split` 解析一遍字符串（未测，只会更接近持平）。
+
+**⇒ 「把解码移到 GDScript」这条路，在当前 Lua↔Godot 数据通道下不可行。**
+
+**真正可行的替代**：新增一个 GDScript 函数，**直接把 u16 数组存进宿主侧的
+PackedInt32Array，然后只把「引用 id」传给 Lua**，Lua 侧按索引访问时再回调
+GDScript 取值 —— 但那就是 14.28 说的「热的逐格回调」，每帧 3 万次跨界，必然更慢。
+
+**结论**：问题 2/3 的加载耗时在当前架构下已到极限。
+除非引入 **GDExtension（C++ 侧直接实现 loadU16Table 并挂到 Lua）**，
+否则 ~2900ms 消不掉。
