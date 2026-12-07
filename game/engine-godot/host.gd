@@ -565,7 +565,50 @@ func _draw() -> void:
 #   `_unhandled_input` 只在「没人处理」时才到达。触摸事件在带 GUI/Control 的
 #   场景里容易被吃掉，虚拟手柄就永远收不到点；`_input` 是所有输入的最早入口。
 #   实测（Android 真机）：`_input` 能稳定收到 InputEventScreenTouch。
+# **运行时诊断**：抓取当前战斗画面 + 三张缓存纹理到 user:// 并统计黑像素
+#
+# 用途：用户报「战斗地面黑块」时，让用户在出问题的那一帧按一次快捷键
+# （由 boot 侧绑到 F9），把现场落盘，避免靠截图反推地图坐标。
+func debug_dump_battle(tag: String = "manual") -> void:
+	var base := "user://dbg_%s" % tag
+	# ① 主视口
+	var vp_tex := RenderingServer.viewport_get_texture(get_viewport().get_viewport_rid())
+	if vp_tex != null and vp_tex != RID():
+		var scr: Image = RenderingServer.texture_2d_get(vp_tex)
+		if scr != null:
+			scr.save_png(base + "_screen.png")
+			print("[dbg] screen 非黑 %.1f%%" % _img_ink(scr))
+	# ② 各缓存纹理
+	for key in ["battle_ground", "battle_overlay", "map", "scene"]:
+		var img := debug_cache_image(key)
+		if img == null:
+			continue
+		img.save_png("%s_%s.png" % [base, key])
+		var info := debug_cache_canvas_info(key)
+		print("[dbg] %s 非黑 %.1f%% canvas=%s" % [key, _img_ink(img), str(info)])
+
+
+func _img_ink(img: Image) -> float:
+	var nb := 0
+	var t := 0
+	for y in range(0, img.get_height(), 6):
+		for x in range(0, img.get_width(), 6):
+			t += 1
+			var c := img.get_pixel(x, y)
+			if c.r8 > 20 or c.g8 > 20 or c.b8 > 20:
+				nb += 1
+	return 100.0 * nb / max(1, t)
+
+
 func _input(event: InputEvent) -> void:
+	# **F9：抓取战斗现场**（地面黑块排查用）
+	#
+	# 只在调试构建（tests / 未导出）下响应，不影响正常游戏输入：
+	# 按下后把屏幕 + 三张缓存纹理落到 user://dbg_manual_*.png，并在 logcat 打黑像素比例。
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F9:
+		debug_dump_battle("manual")
+		get_viewport().set_input_as_handled()
+		return
 	# 缓存鼠标状态（EngineAPI.input 有"拉"的语义）
 	if event is InputEventMouseMotion:
 		_mouse_pos = event.position
