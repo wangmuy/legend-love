@@ -2782,3 +2782,39 @@ under 收纳 2247 条，但**动画期间静态内容不变**。真正的做法�
 而是**根本不烘**：直接在同一批次里画 `under` 的记录（直绘），
 只把 over 那几条烘焙。这需要改 `drawBattleAnimCached` 的绘制策略，
 从「两张贴图」变成「直绘 + 一张小贴图」。
+
+### 14.14 第 11 轮：**尖峰全在出招的启动 5 帧，不在动画稳态**
+
+真机逐帧记录（`battle=20` 打一招，90 帧）：
+
+```
+>20ms 的帧: 0:867  1:290  2:247  3:245  4:505  5:41  7:24  19:21  22:26  26:28  41:25
+p50=16.73  p90=25.28  max=867.19
+```
+
+**第 0~4 帧合计约 2154ms，之后回落到 16.7ms 稳态。**
+
+之前的 p90 数字（21~26ms）是被这 5 帧拉高的 —— **动画本身（第 5 帧之后）一直是流畅的**。
+
+需要在 `drawBattleAnimCached` 里加计时才发现：**86 帧累计烘焙只有 299ms**
+（平均 3.5ms/帧），根本撑不起 867ms 的首帧。
+
+**⇒ 之前 14.5~14.13 针对「烘焙 380ms」的优化方向，瞄准的都不是主因。**
+
+**首帧 867ms 的可能来源（待验证）**
+
+1. `War_ShowFight` 启动：读 `JY.Person[pid]` 的出招动画参数、`Cal_PicClip`/`MergeRect` 计算
+2. **同一帧内 `WarDrawMap(4,...)` 被调用两次**（`battle_flow.lua:717-720`）：
+
+```lua
+if area < CC.ScreenW*CC.ScreenH/2 then
+    WarDrawMap(4,pic*2,mytype,starteft*2);          -- ① 先全屏画一次
+    EngineAPI.render.setClip(clip.x1,...,clip.y2);
+    WarDrawMap(4,pic*2,mytype,starteft*2);          -- ② 再裁剪区域画一次
+```
+
+3. 音效加载（`PlaySound` 首次加载文件）
+
+**下一步**：在 `War_ShowFight` 的循环体里逐段计时（`WarDrawMap` / `WaitFrame` / 音效），
+找出那 2154ms 的构成。**注意：第 0 帧包含了协程创建到第一次 `process_frame` 的全部工作**，
+不只是绘制 —— 之前的探针没有区分。
