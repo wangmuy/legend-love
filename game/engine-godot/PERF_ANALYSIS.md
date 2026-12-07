@@ -2691,3 +2691,48 @@ first <= i <= last     → 逐条判断：与"位置上更靠后的动态精灵"
 **真正能砍的是：两张图各烘 2321 条 → 合并成一张。**
 若动态精灵只有 2 个、且它们互相不交叠，可以只烘一张 `under`，
 动态精灵画完后**只补画那几个与精灵相交的 over 记录**（通常远少于 1354）。
+
+### 14.12 第 9 轮：`AnimSplit` 走的是 **CPU 合成**，而 `BattleGroundCache` 走 GPU
+
+读 `storeAt` 的实现，两条路径的差别就在这里：
+
+```lua
+-- AnimSplit.stores（武功动画 under/over 用）
+c = setmetatable({
+    opaque = false, nativeGpu = false, nativeBlend = false, maskBinary = true,
+}, { __index = MapCache })
+function c:ensureSurface()
+    -- **纯 CPU**：建 Image + ImageTexture，没有任何 GPU 路径
+    self.image = Image:create(w2, h2, false, Image.FORMAT_RGBA8)
+    self.texture = ImageTexture:create_from_image(self.image)
+end
+```
+
+对比真正走 GPU 的缓存：
+
+```lua
+MapCache        nativeGpu = true, gpuKey = "main_map"
+BattleGroundCache nativeGpu = true, gpuKey = "battle_ground"
+BattleCache       nativeGpu = true, gpuKey = "battle_overlay"
+BattleAnimFrontCache nativeGpu = true, gpuKey = "battle_anim_back"
+AnimSplit.stores  nativeGpu = **false**      ← 唯一不走 GPU 的
+```
+
+`nativeGpu=true` 时 `ensureSurface` 走 `gpuCall("cache_surface", ...)`，
+`consume` 走 `gpuCall("cache_render", ...)` —— **整批绘制交给 SubViewport 渲染**；
+`nativeGpu=false` 时走 `cache_blend` —— **GDScript 里逐条 `blit_rect_mask`/`blend_rect`**。
+
+这解释了 14.10 的实测：2321 条 × 164µs = 380ms，就是 CPU 位块传输。
+
+**下一轮要做的事**
+
+把 `storeAt` 改成 `nativeGpu = true` + 各自的 `gpuKey`（`anim_under` / `anim_over`），
+`bake()` 改成走 `MapCache:consume` 的 GPU 分支。
+
+注意点：
+1. `bake()` 现在手工 `c.image:fill(...)` + `gpuCall("cache_blend", ...)`，
+   GPU 路径下要改成 `c:consume(payload, texList, 0, cnt-1)` 走 `cache_render`。
+2. GPU 捕获有一帧延迟（`gpuCaptured` → 下一帧 `gpuReady`），
+   而 `AnimSplit` 期望**当下就有贴图**。需要参照地面缓存的
+   「capture 帧直绘、下一帧 drawQuad」处理。
+3. 回退路径必须保留：GPU 不可用时（离线单测）仍走 `cache_blend`。
