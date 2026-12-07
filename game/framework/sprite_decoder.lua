@@ -168,7 +168,7 @@ end
 -- @param frameBytes string 该帧的字节段（8 字节帧头 + RLE 数据）
 -- @param palette table loadPalette 的结果
 -- @return table|nil { w=, h=, xoff=, yoff=, rgba=<字节串> }
-function SpriteDecoder.decodeRLE(frameBytes, palette)
+function SpriteDecoder.decodeRLE(frameBytes, palette, opts)
     if type(frameBytes) ~= "string" or #frameBytes < 8 then return nil end
     if type(palette) ~= "table" then return nil end
 
@@ -183,6 +183,21 @@ function SpriteDecoder.decodeRLE(frameBytes, palette)
     -- 预分配 RGBA：初始全透明
     local total = w * h * 4
     local zero4 = string.char(0, 0, 0, 0)
+    -- **调色板预转成 4 字节串 + 可选保留色号**（2026-12-07 真机定位）
+    --
+    -- 原来每个像素一次 `string.char(c.r,c.g,c.b,255)` —— 云帧 250×250 一幅
+    -- 就 6.2 万次 string.char + 表插入。调色板只有 256 项，颜色→4 字节是
+    -- 常量映射，预先转一次即可。
+    --
+    -- `opts.wantIdx=true` 时额外产出**色号字节串**（每像素 1 字节），
+    -- 供云层烘焙按色号建表（见 cloud_layer.bakeRGBA）。
+    local wantIdx = type(opts) == "table" and opts.wantIdx == true
+    local idxChunks = {}
+    local pal4 = {}
+    for i = 1, #palette do
+        local c = palette[i]
+        if c then pal4[i] = string.char(c.r, c.g, c.b, 255) end
+    end
     -- 逐行拼装（每行 raw 文本转义太慢，用 table 收集再 concat）
     local rowChunks = {}
 
@@ -205,6 +220,7 @@ function SpriteDecoder.decodeRLE(frameBytes, palette)
             if not trans then break end
             if trans > 0 then
                 parts[#parts + 1] = string.rep(zero4, trans)
+                if wantIdx then idxChunks[#idxChunks + 1] = string.rep(" ", trans) end
                 x = x + trans
             end
             if pos > #frameBytes then break end
@@ -214,21 +230,19 @@ function SpriteDecoder.decodeRLE(frameBytes, palette)
             if not solid then break end
             for _ = 1, solid do
                 if pos > #frameBytes then break end
-                local idx = frameBytes:byte(pos) + 1   -- 调色板 1-based
+                local rawIdx = frameBytes:byte(pos)
+                local idx = rawIdx + 1   -- 调色板 1-based
                 pos = pos + 1
                 consumed = consumed + 1
-                local c = palette[idx]
-                if c then
-                    parts[#parts + 1] = string.char(c.r, c.g, c.b, 255)
-                else
-                    parts[#parts + 1] = zero4
-                end
+                parts[#parts + 1] = pal4[idx] or zero4
+                if wantIdx then idxChunks[#idxChunks + 1] = string.char(rawIdx) end
                 x = x + 1
             end
         end
         -- 行尾不足 w 的部分补透明（数据截断时的容错）
         if x < w then
             parts[#parts + 1] = string.rep(zero4, w - x)
+            if wantIdx then idxChunks[#idxChunks + 1] = string.rep(" ", w - x) end
         end
         rowChunks[#rowChunks + 1] = table.concat(parts)
     end
@@ -247,7 +261,15 @@ function SpriteDecoder.decodeRLE(frameBytes, palette)
         rgba = rgba .. string.rep(zero4, (total - #rgba) / 4)
     end
 
-    return { w = w, h = h, xoff = xoff, yoff = yoff, rgba = rgba }
+    local res = { w = w, h = h, xoff = xoff, yoff = yoff, rgba = rgba }
+    if wantIdx then
+        local idx = table.concat(idxChunks)
+        local expect = total / 4
+        if #idx > expect then idx = idx:sub(1, expect)
+        elseif #idx < expect then idx = idx .. string.rep(" ", expect - #idx) end
+        res.idx = idx
+    end
+    return res
 end
 
 -- ---------------------------------------------------------------------------

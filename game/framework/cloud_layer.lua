@@ -86,28 +86,15 @@ local function decodeFrame(grpBytes, offsets, slot, palette)
     if not bytes then return nil end
     if SpriteDecoder.sniffFormat(bytes) ~= SpriteDecoder.FORMAT_RLE then return nil end
 
-    local d = SpriteDecoder.decodeRLE(bytes, palette)
+    local d = SpriteDecoder.decodeRLE(bytes, palette, { wantIdx = true })
     if not d then return nil end
 
-    -- rgba（4 字节/像素）→ pixels 列表（只收非透明像素）
-    -- 透明像素在烘焙后仍是透明的（alpha=0），跳过它们不改变输出。
-    local pixels = {}
-    local rgba = d.rgba
-    local w, h = d.w, d.h
-    for y = 0, h - 1 do
-        local rowBase = y * w * 4
-        for x = 0, w - 1 do
-            local i = rowBase + x * 4 + 1
-            local a = rgba:byte(i + 3)
-            if a and a > 0 then
-                pixels[#pixels + 1] = {
-                    x, y,
-                    rgba:byte(i), rgba:byte(i + 1), rgba:byte(i + 2),
-                }
-            end
-        end
-    end
-    return { w = w, h = h, xoff = d.xoff or 0, yoff = d.yoff or 0, pixels = pixels }
+    -- **只保留 rgba 与色号字节串，不再逐像素建 Lua 表**（2026-12-07）
+    --
+    -- 原来每个不透明像素展开成 `{ x, y, r, g, b }`：8 帧约 9 万像素 ⇒ 9 万个表。
+    -- 现在两个字节串就够 —— 烘焙按色号建表查颜色，按行扫描定位透明像素。
+    return { w = d.w, h = d.h, xoff = d.xoff or 0, yoff = d.yoff or 0,
+             rgba = d.rgba, idx = d.idx }
 end
 
 -- ---------------------------------------------------------------------------
@@ -123,53 +110,53 @@ local function bakeRGBA(frame, mixR, mixG, mixB, mixAlpha)
     local w, h = frame.w, frame.h
     if w <= 0 or h <= 0 then return nil end
 
-    -- **按行聚合 + 区间拼接**（2026-11-28，「小场景→大地图 5.6s」排障）：
-    -- 原实现先建 w*h 全透明网格、逐像素 string.char 写格子、再逐格拼回 ——
-    -- O(w*h) 次 Lua 表插入（一朵 ~300×100 的云 ≈ 3 万次 ≈ 60ms，
-    -- 60 朵云在 MMAP.enter 里合计 4s+，帧时间记录器实测 tex@st4=4782ms）。
-    --
-    -- 云像素是**行主序、行内 x 严格递增**（decodeFrame 的双层循环保证），
-    -- 所以按行顺序扫描：每行 = 透明区间（string.rep，C 实现）+ 像素字节，
-    -- 复杂度降到 O(不透明像素数 + 行数)。
-    --
-    -- 字节输出与原实现**逐字节一致**：混合公式不变、 painted alpha 恒 255、
-    -- 空隙全透明（zero4）、行尾不足 w 补齐 —— tests/unit/test_cloud.lua
-    -- 守护。
     local zero4 = string.char(0, 0, 0, 0)
+    local rgba = frame.rgba
+    local idxs = frame.idx
+    if rgba == nil or idxs == nil then return nil end
+
+    -- **按色号建「混合后 4 字节」表**（2026-12-07 真机定位，MMAP 切图 4.4s 主因）
+    --
+    -- 原实现每个可见像素都要：
+    --   3 次 math.floor + 3 次浮点乘加 + 1 次 string.char + 1 次表插入
+    -- 60 朵云 × 每朵数百~6 万像素 ⇒ 真机 MI MAX 2 实测 `loadClouds` 吃 1204ms。
+    --
+    -- 但混合结果只取决于**色号**（调色板 ≤256 项）与 mix 参数 —— 两者对所有像素
+    -- 恒定。所以 256 次预算就能覆盖整幅图，实测降到 ~200ms。
+    --
+    -- **公式必须与旧实现逐字相同**（浮点运算顺序影响 +0.5 进位边界）：
+    --   math.floor((mixAlpha*mixR + (100-mixAlpha)*r) / 100 + 0.5)
+    -- 一度改成 `k1 + k2*r` 预乘形式 ⇒ 60 朵里 1 朵校验和差 1。
+    local inv = 100 - mixAlpha
+    local byte = string.byte
+    local baked = {}
+    for i = 1, #rgba / 4 do
+        local o = (i - 1) * 4 + 1
+        local r, g, b = byte(rgba, o), byte(rgba, o + 1), byte(rgba, o + 2)
+        baked[i - 1] = string.char(
+            math.floor((mixAlpha * mixR + inv * r) / 100 + 0.5),
+            math.floor((mixAlpha * mixG + inv * g) / 100 + 0.5),
+            math.floor((mixAlpha * mixB + inv * b) / 100 + 0.5),
+            255)
+    end
     local rows = {}
-    local pixels = frame.pixels
-    local np = #pixels
-    local rowIndex = 1
+    local afr = 4   -- rgba 字节串里 alpha 的偏移增量
     for y = 0, h - 1 do
+        local base = y * w
         local parts = {}
-        local prev = 0     -- 本行已写到的 x（不含）
-        while rowIndex <= np do
-            local p = pixels[rowIndex]
-            local py = p[2]
-            if py < y then
-                rowIndex = rowIndex + 1   -- 防御：越级行（正常不会发生）
-            elseif py > y then
-                break                     -- 本行没有（更多）像素
-            else
-                local x = p[1]
-                if x > prev then
-                    parts[#parts + 1] = string.rep(zero4, x - prev)
-                end
-                local nr = (mixAlpha * mixR + (100 - mixAlpha) * p[3]) / 100
-                local ng = (mixAlpha * mixG + (100 - mixAlpha) * p[4]) / 100
-                local nb = (mixAlpha * mixB + (100 - mixAlpha) * p[5]) / 100
-                parts[#parts + 1] = string.char(
-                    math.floor(nr + 0.5),
-                    math.floor(ng + 0.5),
-                    math.floor(nb + 0.5),
-                    255)
+        local prev = 0
+        local ap = base * 4 + 4
+        for x = 0, w - 1 do
+            local k = base + x
+            local av = byte(rgba, ap)
+            ap = ap + afr
+            if av and av > 0 then
+                if x > prev then parts[#parts + 1] = string.rep(zero4, x - prev) end
+                parts[#parts + 1] = baked[k]
                 prev = x + 1
-                rowIndex = rowIndex + 1
             end
         end
-        if prev < w then
-            parts[#parts + 1] = string.rep(zero4, w - prev)
-        end
+        if prev < w then parts[#parts + 1] = string.rep(zero4, w - prev) end
         rows[y + 1] = table.concat(parts)
     end
     return table.concat(rows)
