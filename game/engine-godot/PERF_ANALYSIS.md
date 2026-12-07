@@ -1643,3 +1643,39 @@ s = War_XMax*War_YMax*level + y*War_XMax + x;   // 但按 6 层索引
 
 下一步应该在「移动 0/1/2/3 步」时分别落盘 `battle_ground` 与 `battle_overlay`
 两张缓存纹理，比对它们的黑区位置是否与屏幕黑区吻合 —— 用 F9 就能直接取到。
+
+### 13.11 第 9 轮：缓存开/关的整屏黑比例**方向相反**（决定性对照）
+
+同一场战斗、同一镜头序列，只切换 `CONFIG.MapCache`：
+
+| 步骤 | 缓存关 (MapCache=0) | 缓存开 (MapCache=1) |
+|---|---|---|
+| 静止 | 22.5%（首帧直绘还没稳定） | 1.3% |
+| 移动 1 | 2.0% | 1.4% |
+| 移动 2 | 1.4% | 1.7% |
+| 移动 3 | **1.3%**（递减） | **2.1%**（递增） |
+
+**两条路线方向相反**：直绘随移动越来越干净，缓存路线随移动越来越脏（每步 ≈ +0.3%）。
+
+⇒ 黑块**确定来自缓存路线**，且是**每次镜头移动累积**的残留。
+
+**13.10 的结论仍然成立**：`drawCachedBattleGround` 每次移动都重新 capture
+（日志 `capture x=29→30→31→32`）。所以不是"没重建"，而是**重建/贴图之后留下的东西**。
+
+**已缩小到两处候选**
+
+1. `M.drawBattle` 里 `BattleCache` 与 `BattleGroundCache` 的
+   `gpuCaptured → gpuReady` 流转在同一帧内消费（1607-1610 行），
+   而 `drawCachedBattleGround` 的 capture 发生在**同一帧更晚**的位置 ——
+   `capture()` 里 `self.gpuReady = false` 之后，立刻又走 `else 直绘`，
+   于是**这一帧的缓存纹理没被贴，反而画了两遍直绘**（地面重复绘制不是黑，
+   但如果 `fillRect` 在中间，就会擦掉上一帧的内容）
+2. `MapCache.image:fill_rect(clip, 黑)` 在**每次重建**时只清 clip 区域；
+   若 clip 与实际要重画的区域不一致，未覆盖的部分保留旧内容/黑
+
+**下一步（明确）**
+
+在移动 0/1/2/3 步时分别调 `host.debug_dump_battle("mv0"..k)`，
+比对 `dbg_mvK_battle_ground.png` 与 `dbg_mvK_screen.png` 的黑区是否吻合：
+- 缓存纹理黑区 == 屏幕黑区 → 合成阶段就错了
+- 缓存纹理正常但屏幕黑 → 贴图/层级问题
