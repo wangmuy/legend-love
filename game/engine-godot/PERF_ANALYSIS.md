@@ -3107,3 +3107,48 @@ return drawTexture(handle.tex, xnew, ynew, handle.w or 0, handle.h or 0, color, 
 `ae9e511` 的按色号建表思路在那边不适用（那边是 u16 地形，不是 RLE 调色板图）。
 
 需要重新审视 `loadMain` 的 1200ms 构成。
+
+### 14.23 第 20 轮：`loadMain` 与 `allsin.grp` 是同一个瓶颈 —— base64 往返
+
+`M.loadMain` 一次读 5 层：
+
+```lua
+mmap.earth    = loadTable16(earthFile,    size)
+mmap.surface  = loadTable16(surfaceFile,  size)
+mmap.building = loadTable16(buildingFile, size)
+mmap.buildx   = loadTable16(buildXFile,   size)
+mmap.buildy   = loadTable16(buildYFile,   size)
+```
+
+`size = MWidth × MHeight = 480×480 = 230400`，5 层共 **115.2 万个 u16（2.2 MB）**。
+
+对比 14.9 实测：`allsin.grp` 206 万 u16 → 解码 1929ms（约 0.93µs/元素）。
+115 万 × 0.93µs ≈ **1070ms** —— 与 `loadMain` 实测的 ~1200ms 吻合。
+
+**⇒ 两处是同一个瓶颈：`Bridge.loadU16Table` 的 base64 往返。**
+
+**瓶颈链路本身的问题（本轮读代码发现）**
+
+```lua
+get_buffer(n*2)            → PackedByteArray
+Marshalls.raw_to_base64(pba)   ← ① 编码成 base64（C++，~34ms）
+-- ② 纯 Lua 每 4 个 base64 字符解回 3 字节，再拼 u16
+while i+3 <= len do
+    local c1,c2,c3,c4 = s:byte(i,i+3)
+    local v1,v2 = dec[c1], dec[c2]       -- 4 次查表
+    local v3,v4 = dec[c3], dec[c4]
+    local v = v1*262144 + v2*4096 + w3*64 + w4   -- 3 次乘 + 3 次加
+    ...
+```
+
+**每 4 个 base64 字符 4 次查表 + 6 次算术，才换来 3 个字节。**
+而 `PackedByteArray:get(i)` 直接就能拿到字节 —— 只是逐元素调用慢。
+
+**注意 `Bridge.fromPBA` 的大数据路径也是同一套 base64 往返**（`godot_bridge.lua:505`），
+还多一层 `string.char`，比 `loadU16Table` 更慢。所以 14.9 那轮试的
+「`EngineAPI.file.read` + `string.byte`」组合里，慢的那半其实是 `fromPBA`。
+
+**下一轮要试的**：在 `loadU16Table` 内部**跳过 base64**，直接对 PBA 做
+分块 `get()`（一次取 256 字节拼成小串再 `string.byte`），或者找 Godot 有没有
+把 PBA 直接转 Lua string 的更快接口（`PackedByteArray.get_string_from_utf8` 不行，
+但 `hex_encode`/`to_int64_array` 之类可以考察）。
