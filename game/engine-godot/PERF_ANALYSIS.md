@@ -2736,3 +2736,49 @@ AnimSplit.stores  nativeGpu = **false**      ← 唯一不走 GPU 的
    而 `AnimSplit` 期望**当下就有贴图**。需要参照地面缓存的
    「capture 帧直绘、下一帧 drawQuad」处理。
 3. 回退路径必须保留：GPU 不可用时（离线单测）仍走 `cache_blend`。
+
+### 14.13 第 10 轮：给 `AnimSplit` 开 `nativeGpu` —— **真机上更慢，已回退**
+
+按 14.12 的方向实现：`storeAt` 改 `nativeGpu = true` + `gpuKey = "anim_under"/"anim_over"`，
+`bake()` 优先走 `gpuCall("cache_render", ...)`，GPU 捕获帧返回 nil 让调用方走直绘、
+下一帧重试；CPU 的 `cache_blend` 保留为回退。
+
+**真机结果**
+
+```
+CPU + 不相交合并（dae4d6a）: p50=16.83  p90=21.77  max=906.76
+GPU（本轮）:                 p50=16.79  p90=25.59  max=879.90   ← p90 恶化 17%
+```
+
+**⇒ `cache_render`（SubViewport 渲染）在 Adreno 506 上并不比
+`cache_blend`（CPU 位块）快，反而更慢。已回退。**
+
+推测原因（**未验证**）：
+1. SubViewport 每次 `CLEAR_MODE_ALWAYS` 清整屏 + 渲染 2321 条命令，
+   在移动 GPU 上有额外的 FBO 切换与纹理带宽成本；
+2. `CACHE_READ` 回读（如果 `drawQuad` 走的是 `texture_2d_get`）会更贵；
+3. GPU 捕获有一帧延迟，本帧走直绘 = 多画一帧全量，抵消了收益。
+
+**当前最好的状态是 `dae4d6a`**：真实机 p90 25.81 → 21.77（-16%），
+首帧尖峰仍在（约 900ms），因为 under 那一次 2247 条的合成没有变少。
+
+**十轮内已排除的优化路径汇总**
+
+| 路径 | 结论 |
+|---|---|
+| 云层 decodeFrame 去建表 | ✅ 有效（4e8c230） |
+| 调色板预烘焙 | ✅ 有效（4e8c230） |
+| `decodeRLE` 的 `opts.wantIdx` | ✅ 接口就绪（4e8c230） |
+| 烘焙纹理复用（不重建 ImageTexture） | ❌ 483→464ms |
+| 分帧烘焙 | ❌ p90 恶化 7.5 倍 |
+| `Byte.create` 不预填零 | ❌ 2674ms 无变化 |
+| `EngineAPI.file.read` 替代 base64 解码 | ❌ 慢 2.3 倍 |
+| 不相交记录并入 under | ✅ **有效（dae4d6a），p90 -16%** |
+| AnimSplit 改走 GPU | ❌ p90 恶化 17% |
+
+**剩下唯一没试过的方向**
+
+under 收纳 2247 条，但**动画期间静态内容不变**。真正的做法不是加速烘焙，
+而是**根本不烘**：直接在同一批次里画 `under` 的记录（直绘），
+只把 over 那几条烘焙。这需要改 `drawBattleAnimCached` 的绘制策略，
+从「两张贴图」变成「直绘 + 一张小贴图」。
