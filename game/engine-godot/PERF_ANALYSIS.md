@@ -3152,3 +3152,32 @@ while i+3 <= len do
 分块 `get()`（一次取 256 字节拼成小串再 `string.byte`），或者找 Godot 有没有
 把 PBA 直接转 Lua string 的更快接口（`PackedByteArray.get_string_from_utf8` 不行，
 但 `hex_encode`/`to_int64_array` 之类可以考察）。
+
+### 14.24 第 21 轮：分块 `PBA:get()` 比 base64 慢 **17 倍** —— 现有实现已是最优
+
+14.23 提出「跳过 base64，直接对 PackedByteArray 分块 `get()` 拼字符串」。
+真机实测（MI MAX 2，`allsin.grp` 206 万元素）：
+
+```
+[A] base64 路径      2142ms
+[B] 分块 get 路径   36696ms    ← 慢 17 倍
+```
+
+实现方式是每 512 字节 `pba:get(i)` 一次、`string.char(table.unpack(args,1,m))` 一次。
+
+**为什么反而灾难级**：`PackedByteArray:get(i)` 每次调用都是**一次 C++/Lua 边界穿越**，
+无论怎么分块都躲不掉 —— 206 万 × 2 字节 = 413 万次跨界调用。
+
+而 base64 路径**只穿越一次**（`Marshalls.raw_to_base64(pba)` 在 C++ 里完成整个转换），
+之后 413 万次字节处理全在 Lua 内部。
+
+**⇒ 现有的 base64 往返不是"冗余"，而是这个跨语言边界下的最优解。**
+14.23 里「base64 往返是瓶颈链路本身的问题」的判断不成立。
+
+**⇒ `loadU16Table` 这条路到此为止。** 2142ms 里：
+- `raw_to_base64` 约 34ms（C++）
+- 其余 ~2100ms 是纯 Lua 的 base64 解码循环（413 万字节）
+
+**唯一还能做的是减少解码的元素数**：`loadMain` 一次性解 5 层 × 23 万 = 115 万 u16，
+但主地图渲染一次只用屏幕可见的那一片。惰性按块解码是唯一剩下的大方向
+（改动面大、风险高，需要单独评估）。
