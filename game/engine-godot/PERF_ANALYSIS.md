@@ -2438,3 +2438,40 @@ mapid=16: 层0 非零=243 (5.9%),  层1 非零=2633 (64%)
 
 这需要 `decodeFrame` 保留**调色板索引**（而不是已展开的 rgba），
 让 `bakeRGBA` 在索引空间做映射。
+
+### 14.5 第 2 轮：招式动画瓶颈定位到「烘焙那一次 483ms」
+
+**真机实测（MI MAX 2，真实 `War_ShowFight` 打一招，采样 90 帧）**
+
+在 `drawBattleAnimCached` 里加计时：
+
+```
+drawBattleAnimCached 86 次, 其中重烘焙 1 次, 烘焙耗时 483ms
+帧时间 p50=16.74  p90=26.47  max=908.38   DrawMode=4 帧数=86
+```
+
+**关键结论：不是"每帧都重烘焙"，而是那 1 次烘焙吃掉 483ms**，
+表现在第 1 帧一个 908ms 尖峰，把 p90 从 16.7 拉到 26.5。
+
+**做了什么（未取得改善，已回退）**
+
+`bake()` 末尾原来是 `return ImageTexture:create_from_image(c.image)` —— 每烘焙一次
+就新建一张整屏纹理。改为 `c.texture:update(c.image); return c.texture`（复用
+`ensureSurface` 已建好的纹理）。
+
+实测：烘焙 **483ms → 464ms**，几乎没变 ⇒ **瓶颈不在创建纹理**。已回退，保持 diff 最小。
+
+**下一个候选**
+
+`bake()` 里的 `sources` 数组构造：
+
+```lua
+for si = 1, #texList do sources:append(frameImageOf(texList[si])) end
+```
+
+`#texList` 是这段 payload 涉及的全部纹理；`frameImageOf` 虽是惰性缓存，
+但每次 `bake` 都要重跑整个循环。`bake` 一次调两遍（under + over）⇒ 2×#texList 次查表。
+
+**下一步应该**：给 `AnimSplit` 缓存 `sources` 数组本身（key 不变时可复用），
+或在 `buildAnimSplit` 里统计 `#under / #over / #texList` 的真实规模，判断
+`cache_blend` 的 CPU 合成量是不是主要成本。
