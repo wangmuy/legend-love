@@ -1281,3 +1281,49 @@ lovec game --shot=doll --frame=400 --scene=70 --event=691 --keys=return,...
 
 验证方式：把 `BattleGroundCache.texture`（GPU 路径下是 SubViewport texture）
 直接落盘，单独看地面缓存本身的像素分布。
+
+### 12.5 根因与修复（`9b0e3ae`）
+
+**根因**：`M.warmup("battle", ...)`（12 月 6 日加的开战预热）在
+`shared.drawLoop == false` 的上下文里调到 `drawCachedBattleGround` →
+`capture()` → `MR.drawBattleGround(x, y)`。
+
+在 `_draw()` 之外，`sprite.drawHandle` 的**所有绘制都被静默丢弃**，于是：
+
+- `consume()` 收到的载荷为空 → SubViewport 的 `CacheCanvas` 拿到 **0 条命令**
+- 但 `capture()` 仍返回 true，`lastVersion/lastX/lastY/lastW/lastH` 全被写上，
+  `gpuCaptured → gpuReady` 照常流转
+
+⇒ **这张空纹理被当成有效缓存长期复用**，`drawQuad()` 贴上去就是整片黑。
+
+**修复**：`drawCachedBattleGround` 里不在 `drawLoop` 内就只直绘、不建缓存：
+
+```lua
+if shared.drawLoop ~= true then
+    MR.drawBattleGround(x, y)   -- 直绘同样会加载 texture，预热目的达到
+    return
+end
+```
+
+**验证**（桌面 + 真机，同一帧同一镜头，统计每个可见格 36×22 矩形内黑像素）：
+
+| | 全黑格 | `battle_ground` canvas |
+|---|---|---|
+| 修复前（桌面） | 30（半黑 98） | `{ nodes: 0, commands: 0 }`，纹理非黑 0.0% |
+| 修复后（桌面） | **11**（半黑 14） | `{ nodes: 1, commands: 2324 }`，纹理非黑 **92.4%** |
+| 修复后（真机） | **12** | `{ nodes: 1, commands: 2294 }`，纹理非黑 **91.1%** |
+| 参照：直绘路线 | 12（半黑 56） | — |
+
+**缓存路线现在比直绘路线还干净。** 战斗帧率仍 59.9 fps。
+
+### 12.6 诊断工具（`host.gd`）
+
+`ViewportTexture.get_image()` 对本项目的缓存纹理返回空白 —— 与
+`get_viewport().get_texture().get_image()` 同一类问题。必须走：
+
+```gdscript
+RenderingServer.texture_2d_get(
+    RenderingServer.viewport_get_texture(viewport.get_viewport_rid()))
+```
+
+为此加了两个只读诊断方法：`debug_cache_image(key)` / `debug_cache_canvas_info(key)`。
