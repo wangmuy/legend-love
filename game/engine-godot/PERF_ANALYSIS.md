@@ -1429,3 +1429,44 @@ SubViewport 纹理之后，主视口的状态没有恢复。**测屏幕必须在
 
 **需要用户提供具体的战斗编号或触发位置**，才能在本地加载同一张地图复现。
 在此之前，继续盲测的收益很低。
+
+### 13.7 第 5 轮：改为「现场取证」（`c5d3400`）
+
+**本地复现失败的证据**
+
+| 测量 | 结果 |
+|---|---|
+| 桌面 `WarMainCoroutine(20,1)` 屏幕非黑 | 96.9%（6 次采样稳定） |
+| `battle_ground` 缓存纹理非黑 | 92.5% |
+| `battle_overlay` 缓存纹理非黑 | 78.9% |
+
+**三种可能的地图匹配尝试都不收敛**：
+
+1. 用「屏幕四角反解地图格」→ 四角全在图内（排除了"镜头出界"）
+2. 用 23 张 `warfld` 地图 × 64×64 镜头位置穷举，准确率匹配 → 83.6%，但大部分是
+   "两边都黑"的巧合，镜头位置不收敛
+3. 改用 IoU 匹配 → 最高 39.1%（`warfld[15] cam(28,40)`），但预测形状（大菱形）
+   与截图（斜向不规则通道）明显不同
+
+**结论：无法通过形状反推确认是哪张地图**，需要现场数据。
+
+**新增诊断工具：F9**
+
+在出问题的那一帧按 **F9**：
+
+```
+user://dbg_manual_screen.png          主视口截图
+user://dbg_manual_battle_ground.png   地面缓存纹理
+user://dbg_manual_battle_overlay.png  覆盖层缓存纹理
+user://dbg_manual_map.png / _scene.png
+```
+
+日志同时打印每张的非黑比例与 `CacheCanvas` 内部状态（nodes / visible /
+commands / opaque / size）。这组数据能一次区分：
+
+- **缓存纹理本身空** → 合成/payload 问题
+- **纹理正常但屏幕黑** → `drawQuad` / 平移 / 层级问题
+- **纹理和屏幕都正常** → 用户看到的黑来自别处（地图数据边界等）
+
+Android 上用 `adb shell input keyevent 131`（F9 = KEYCODE_F9）触发，
+或接键盘直接按；取文件：`adb pull /sdcard/Android/data/com.wangmuy.jygame/files/dbg_manual_*.png`。
