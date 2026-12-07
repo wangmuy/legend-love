@@ -220,7 +220,7 @@ function SpriteDecoder.decodeRLE(frameBytes, palette, opts)
             if not trans then break end
             if trans > 0 then
                 parts[#parts + 1] = string.rep(zero4, trans)
-                if wantIdx then idxChunks[#idxChunks + 1] = string.rep(" ", trans) end
+                if wantIdx then idxChunks[#idxChunks + 1] = string.rep("\0", trans) end
                 x = x + trans
             end
             if pos > #frameBytes then break end
@@ -242,7 +242,7 @@ function SpriteDecoder.decodeRLE(frameBytes, palette, opts)
         -- 行尾不足 w 的部分补透明（数据截断时的容错）
         if x < w then
             parts[#parts + 1] = string.rep(zero4, w - x)
-            if wantIdx then idxChunks[#idxChunks + 1] = string.rep(" ", w - x) end
+            if wantIdx then idxChunks[#idxChunks + 1] = string.rep("\0", w - x) end
         end
         rowChunks[#rowChunks + 1] = table.concat(parts)
     end
@@ -266,7 +266,7 @@ function SpriteDecoder.decodeRLE(frameBytes, palette, opts)
         local idx = table.concat(idxChunks)
         local expect = total / 4
         if #idx > expect then idx = idx:sub(1, expect)
-        elseif #idx < expect then idx = idx .. string.rep(" ", expect - #idx) end
+        elseif #idx < expect then idx = idx .. string.rep("\0", expect - #idx) end
         res.idx = idx
     end
     return res

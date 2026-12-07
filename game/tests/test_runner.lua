@@ -35,6 +35,7 @@ local T = {
     text_box_layout = require("tests.unit.test_text_box_layout"),
     mmap_depth = require("tests.unit.test_mmap_depth"),
     cloud = require("tests.unit.test_cloud"),
+    session_fixes = require("tests.unit.test_session_fixes"),
     version_compat = require("tests.unit.test_version_compat"),
     settings = require("tests.unit.test_settings"),
     settings_store = require("tests.unit.test_settings_store"),
@@ -466,6 +467,17 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + clStats.passed
     totalStats.failed = totalStats.failed + clStats.failed
     allPassed = allPassed and clResult
+
+    print("\n" .. string.rep("-", 60))
+    print("运行本会话修复回归测试（场景视图/特效判据/脏格增量/地面缓存/云层解码）...")
+    print(string.rep("-", 60))
+    TestHelper.resetCounts()
+    local sfResult = T.session_fixes.runAll()
+    local sfStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + sfStats.total
+    totalStats.passed = totalStats.passed + sfStats.passed
+    totalStats.failed = totalStats.failed + sfStats.failed
+    allPassed = allPassed and sfResult
 
     print("\n" .. string.rep("-", 60))
     print("运行跨版本兼容性测试...")
