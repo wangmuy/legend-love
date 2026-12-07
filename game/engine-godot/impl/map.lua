@@ -1662,10 +1662,11 @@ local function build(bridge, sh)
                 BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = key.v1, key.v2, key.v3
                 BattleCache.lastVersion = key.version
             elseif overlayStale then
-                drawCachedBattleGround(MR, x, y)
-                local ox, oy = battle_cache_shift_offset(overlayOldX, overlayOldY, x, y)
-                BattleCache:drawQuad(ox, oy)
-                return
+                -- **`overlayStale`（同版本、只有镜头变了）也不能按旧贴图平移**：
+                -- 地面按新镜头画、overlay 按旧贴图平移 = 坐标系不一致，
+                -- 平移后的平行四边形盖不住屏幕 → 露出黑底（2026-12-07 第三处）。
+                -- 落到下面的全量重画路径。
+                BattleCache.dirty = true
             end
         end
         if flag == 0 or flag == 5 then
@@ -1723,14 +1724,20 @@ local function build(bridge, sh)
                     BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = v1, v2, v3
                     BattleCache.lastVersion = version
                     drawCachedBattleGround(MR, x, y)
-                    if BattleCache.gpuActive and not BattleCache.gpuReady
-                            and had_overlay then
-                        local ox, oy = battle_cache_shift_offset(overlayOldX, overlayOldY, x, y)
-                        BattleCache:drawQuad(ox, oy)
-                    elseif not BattleCache.gpuActive or BattleCache.gpuReady then
-                        BattleCache:drawQuad()
-                    else
+                    -- **不能再按旧贴图平移**（2026-12-07 第二轮，与下面
+                    -- `slideFrames` 那处是同一个 bug）：
+                    --
+                    -- 地面已经用 `drawCachedBattleGround(MR, x, y)` 按**新**镜头画完，
+                    -- 若此时把 overlay 的**旧**贴图按 `battle_cache_shift_offset`
+                    -- 平移贴上，两者坐标系不一致 —— 平移后的 overlay 是一个斜切的
+                    -- 平行四边形，屏幕四角落在它之外，露出地面绘制边界/黑底。
+                    --
+                    -- 正确做法：GPU 缓存**只有 `gpuReady` 时才贴**（此时贴的是
+                    -- 以当前镜头渲染好的纹理），否则直绘。
+                    if BattleCache.gpuActive and not BattleCache.gpuReady then
                         MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
+                    else
+                        BattleCache:drawQuad()
                     end
                     return
                 elseif BattleCache.pendingPayload == nil then
