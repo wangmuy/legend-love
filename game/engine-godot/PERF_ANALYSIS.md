@@ -2649,3 +2649,45 @@ FileAccess.get_buffer → PBA → Marshalls.raw_to_base64（C++）
 
 方向 1 最划算：**967 条（42%）直接归零**，且不改变像素结果 —— 因为
 `BattleGroundCache` 烘的就是同一批地面记录。
+
+### 14.11 第 8 轮：`under`/`over` 里装的是**建筑+角色**，不是地面
+
+读 `map_render.drawBattlePart` 的分支结构：
+
+```lua
+if part ~= "overlay" then   -- 只有非 overlay 才画地面（drawBattleOverlay 不画）
+    ... 地面循环 ...
+end
+...
+-- 绘建筑和人
+local function drawBattleCell(xx, yy, x1, y1, cell)
+    if num > 0 then drawTile(num, x1, y1) end   -- 层 1 建筑
+    ...
+```
+
+⇒ **`buildAnimSplit` 收到的那 2321 条记录是层 1 建筑 + 角色贴图**，
+不含地面（地面由 `drawCachedBattleGround` 单独画）。
+
+**所以 14.10 提的「under 复用地面缓存」方向不成立** —— under 里根本没有地面记录。
+
+**当前 under/over 的划分规则**
+
+```
+i < first              → under（在第一个动态精灵之前画）
+i > last               → over （在最后一个动态精灵之后画）
+first <= i <= last     → 逐条判断：与"位置上更靠后的动态精灵"矩形相交 → under，否则 over
+```
+
+`under=967`、`over=1354`，dyn=2。
+
+**可优化点**
+
+`over` 里 `i > last` 的那一大段，**如果某条记录与任何动态精灵矩形都不相交，
+它画在精灵之前还是之后，像素结果完全一样**。把这些移到 under 不影响画面，
+但能……
+
+—— 其实不能。under/over 都要烘一次，两张图都得画，移来移去不减少总数。
+
+**真正能砍的是：两张图各烘 2321 条 → 合并成一张。**
+若动态精灵只有 2 个、且它们互相不交叠，可以只烘一张 `under`，
+动态精灵画完后**只补画那几个与精灵相交的 over 记录**（通常远少于 1354）。
