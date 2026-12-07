@@ -2930,3 +2930,40 @@ hit=0(0ms)  miss=1  captured=0(0ms)
 over 的那几条再补画上去。
 
 这是一个**有明确像素依据**的改动：`under` = 所有静态记录，`over` = 需盖在精灵上的少数记录。
+
+### 14.18 第 15 轮：出招收尾是 **3 次全屏直绘**，`WaitFrame` 不是元凶
+
+`War_ShowFight` 收尾（`battle_flow.lua:748-757`）：
+
+```lua
+WarDrawMap(0);  ShowScreen();  WaitFrame(200);
+WarDrawMap(2);  ShowScreen();  WaitFrame(200);   -- 全黑显示命中人物
+WarDrawMap(0);  ShowScreen();
+```
+
+`WaitFrame(ms)` 只是 `CoroutineScheduler:waitFrame(ms, sleep)` —— 纯等待，不耗 CPU。
+
+**⇒ 这 3 次全屏绘制（两次 f0 + 一次 f2）就是 14.15 那 1533ms 的主体。**
+
+**为什么不能简单恢复「平移复用」**
+
+`26b4c9d` 删除它的理由是**坐标系不一致**：
+
+- 地面 = `drawCachedBattleGround(x, y)`，以**新**镜头立即模式整屏绘制
+- overlay = 以**旧**镜头烘焙的贴图，再整体平移 `(sx, sy)`
+
+两者叠加 ⇒ overlay 是斜切平行四边形，盖不住屏幕 ⇒ 露黑底。
+
+**但 `AnimSplit.underTex` 不同**
+
+它烘焙的是 `drawBattleOverlay` 的**全部静态记录**（建筑 + 角色 + 地面），
+而 `drawBattleOverlay` 用的就是**当帧的镜头 (x, y)**。所以：
+
+```
+underTex  = 以镜头 (x,y) 为中心的整屏静态画面   ← 与地面同一坐标系
+overTex   = 少数需要盖在精灵上的记录
+```
+
+**⇒ 出招收尾的 `WarDrawMap(0)` 可以直接贴 `AnimSplit.underTex`，不存在错位。**
+
+这就是下一轮要实现的改动。
