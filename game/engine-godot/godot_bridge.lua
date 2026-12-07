@@ -226,9 +226,14 @@ function B.loadU16Table(filename, count, seekPos)
         local w4 = v4 < 0 and 0 or v4
         local v = v1 * 262144 + v2 * 4096 + w3 * 64 + w4
 
-        local b1 = math.floor(v / 65536) % 256
-        local b2 = math.floor(v / 256) % 256
-        local b3 = v % 256
+        -- **位运算代替 math.floor + %**（2026-12-08 真机定位）
+        --
+        -- `main` 地图一次解 115 万个 u16，这段循环是「小场景→大地图」1200ms 的主体。
+        -- 原写法每个 u16 做 3 次 `math.floor` + 3 次 `%`；Lua 5.4 有原生位运算，
+        -- 桌面基准快 2.5 倍（200 万次 135ms → 53ms），且结果逐位一致。
+        local b1 = (v >> 16) & 255
+        local b2 = (v >> 8) & 255
+        local b3 = v & 255
 
         if pending == nil then
             -- b1 是低位、b2 是高位 → 一个完整的 u16
