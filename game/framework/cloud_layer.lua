@@ -94,7 +94,7 @@ local function decodeFrame(grpBytes, offsets, slot, palette)
     -- 原来每个不透明像素展开成 `{ x, y, r, g, b }`：8 帧约 9 万像素 ⇒ 9 万个表。
     -- 现在两个字节串就够 —— 烘焙按色号建表查颜色，按行扫描定位透明像素。
     return { w = d.w, h = d.h, xoff = d.xoff or 0, yoff = d.yoff or 0,
-             rgba = d.rgba, idx = d.idx }
+             rgba = d.rgba, idx = d.idx, palette = palette }
 end
 
 -- ---------------------------------------------------------------------------
@@ -115,29 +115,37 @@ local function bakeRGBA(frame, mixR, mixG, mixB, mixAlpha)
     local idxs = frame.idx
     if rgba == nil or idxs == nil then return nil end
 
-    -- **按色号建「混合后 4 字节」表**（2026-12-07 真机定位，MMAP 切图 4.4s 主因）
+    -- **按色号建「混合后 4 字节」表**（2026-12-08 修正）
     --
-    -- 原实现每个可见像素都要：
-    --   3 次 math.floor + 3 次浮点乘加 + 1 次 string.char + 1 次表插入
-    -- 60 朵云 × 每朵数百~6 万像素 ⇒ 真机 MI MAX 2 实测 `loadClouds` 吃 1204ms。
+    -- 原实现每个可见像素都做：3 次 math.floor + 3 次浮点乘加 +
+    -- 1 次 string.char + 1 次表插入。60 朵云 × 最大 6.2 万像素 ⇒ 真机
+    -- MI MAX 2 实测 `loadClouds` 吃 1200~1500ms。
     --
-    -- 但混合结果只取决于**色号**（调色板 ≤256 项）与 mix 参数 —— 两者对所有像素
-    -- 恒定。所以 256 次预算就能覆盖整幅图，实测降到 ~200ms。
+    -- **关键：混合结果只取决于调色板色号（≤256 项）**，与像素位置无关。
+    -- 所以只需给每个**出现过的色号**算一次 4 字节串（≤256 次），
+    -- 像素上就退化成一次表查 + 一次数组插入。
+    --
+    -- （一度误写成「每个像素都预算一个条目」，256×像素数倍的浪费。）
     --
     -- **公式必须与旧实现逐字相同**（浮点运算顺序影响 +0.5 进位边界）：
     --   math.floor((mixAlpha*mixR + (100-mixAlpha)*r) / 100 + 0.5)
     -- 一度改成 `k1 + k2*r` 预乘形式 ⇒ 60 朵里 1 朵校验和差 1。
     local inv = 100 - mixAlpha
     local byte = string.byte
-    local baked = {}
-    for i = 1, #rgba / 4 do
-        local o = (i - 1) * 4 + 1
-        local r, g, b = byte(rgba, o), byte(rgba, o + 1), byte(rgba, o + 2)
-        baked[i - 1] = string.char(
-            math.floor((mixAlpha * mixR + inv * r) / 100 + 0.5),
-            math.floor((mixAlpha * mixG + inv * g) / 100 + 0.5),
-            math.floor((mixAlpha * mixB + inv * b) / 100 + 0.5),
-            255)
+    -- idxs 是「每像素 1 字节」的色号串；按色号缓存混合结果
+    local byIdx = {}
+    local pal = frame.palette
+    if pal == nil then
+        -- 没有调色板表时退回「每像素预算」（保持正确，只是慢）
+        for i = 1, #rgba / 4 do
+            local o = (i - 1) * 4 + 1
+            local r, g, b = byte(rgba, o), byte(rgba, o + 1), byte(rgba, o + 2)
+            byIdx[i - 1] = string.char(
+                math.floor((mixAlpha * mixR + inv * r) / 100 + 0.5),
+                math.floor((mixAlpha * mixG + inv * g) / 100 + 0.5),
+                math.floor((mixAlpha * mixB + inv * b) / 100 + 0.5),
+                255)
+        end
     end
     local rows = {}
     local afr = 4   -- rgba 字节串里 alpha 的偏移增量
@@ -149,10 +157,22 @@ local function bakeRGBA(frame, mixR, mixG, mixB, mixAlpha)
         for x = 0, w - 1 do
             local k = base + x
             local av = byte(rgba, ap)
+            local kk = byte(idxs, k + 1)
             ap = ap + afr
             if av and av > 0 then
                 if x > prev then parts[#parts + 1] = string.rep(zero4, x - prev) end
-                parts[#parts + 1] = baked[k]
+                local s4 = byIdx[kk]
+                if s4 == nil then
+                    local o = k * 4 + 1
+                    local r, g, b = byte(rgba, o), byte(rgba, o + 1), byte(rgba, o + 2)
+                    s4 = string.char(
+                        math.floor((mixAlpha * mixR + inv * r) / 100 + 0.5),
+                        math.floor((mixAlpha * mixG + inv * g) / 100 + 0.5),
+                        math.floor((mixAlpha * mixB + inv * b) / 100 + 0.5),
+                        255)
+                    byIdx[kk] = s4
+                end
+                parts[#parts + 1] = s4
                 prev = x + 1
             end
         end
