@@ -474,6 +474,37 @@ func _cache_surface(cache_key: String, width: int, height: int) -> Texture2D:
 		push_warning("[host] cache viewport texture not ready: " + cache_key)
 	return texture
 
+# **诊断**：缓存 SubViewport 的真实渲染结果（ViewportTexture.get_image() 不可靠）
+func debug_cache_image(cache_key: String) -> Image:
+	var entry: Dictionary = _cache_viewports.get(cache_key, {})
+	var viewport: SubViewport = entry.get("viewport")
+	if viewport == null:
+		return null
+	var tex_rid := RenderingServer.viewport_get_texture(viewport.get_viewport_rid())
+	if tex_rid == null or tex_rid == RID():
+		return null
+	return RenderingServer.texture_2d_get(tex_rid)
+
+
+# 返回 canvas 的统计：{ nodes, visible, commands }
+func debug_cache_canvas_info(cache_key: String) -> Dictionary:
+	var entry: Dictionary = _cache_viewports.get(cache_key, {})
+	var canvas = entry.get("canvas")
+	if canvas == null:
+		return {}
+	var vis := 0
+	for n in canvas._batch_nodes:
+		if n.visible:
+			vis += 1
+	return {
+		"nodes": canvas._batch_nodes.size(),
+		"visible": vis,
+		"commands": canvas.commands.size(),
+		"opaque": canvas.opaque,
+		"size": canvas.cache_size,
+	}
+
+
 func _cache_render(cache_key: String, b64: String, textures: Array, opaque: bool) -> bool:
 	var entry: Dictionary = _cache_viewports.get(cache_key, {})
 	var canvas: CacheCanvas = entry.get("canvas")

@@ -1234,6 +1234,24 @@ local function build(bridge, sh)
             and BattleGroundCache.lastW == w and BattleGroundCache.lastH == h
             and battle_cache_shift_ok(oldGroundX, oldGroundY, x, y)
         if changed then
+            -- **`capture()` 必须在真正的 `_draw()` 调用栈里跑**（2026-12-07 定位）
+            --
+            -- 预热（`M.warmup("battle", ...)`）在开战准备阶段调到这里，那时
+            -- `shared.drawLoop == false`：`drawBattleGround` 里所有 `draw_*` 都被
+            -- **静默丢弃** ⇒ 载荷为空 ⇒ SubViewport 的 `CacheCanvas` 拿到 0 条
+            -- 命令。但 `cacheHit` 仍然返回 true、`lastVersion/lastX/...` 全被写上，
+            -- 于是**这张空纹理被当成有效缓存长期复用** ⇒ 屏幕上一块块地面变黑。
+            --
+            -- 实测：`debug_cache_image("battle_ground")` → 1024×768 非黑 0.0%，
+            -- 而 `battle_overlay`（没被预热过）非黑 78.8%；`CacheCanvas` 的状态是
+            -- `{ nodes: 0, commands: 0 }`。
+            --
+            -- 修法：不在 drawLoop 内就**不建缓存**，直接直绘（预热的意义是加载
+            -- 贴图/texture，直绘同样会做），并保持 `changed` 状态留给下一帧真建。
+            if shared.drawLoop ~= true then
+                MR.drawBattleGround(x, y)
+                return
+            end
             cacheHit = BattleGroundCache:capture({ 0, 0, w, h }, function()
                 MR.drawBattleGround(x, y)
             end)
