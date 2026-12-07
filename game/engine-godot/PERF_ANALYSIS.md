@@ -2818,3 +2818,48 @@ if area < CC.ScreenW*CC.ScreenH/2 then
 **下一步**：在 `War_ShowFight` 的循环体里逐段计时（`WarDrawMap` / `WaitFrame` / 音效），
 找出那 2154ms 的构成。**注意：第 0 帧包含了协程创建到第一次 `process_frame` 的全部工作**，
 不只是绘制 —— 之前的探针没有区分。
+
+### 14.15 第 12 轮：**`flag=0`（待机绘制）单次 256ms，是 `flag=4` 的 5 倍**
+
+在 `WarDrawMap` 里按 flag 累加计时（真机 MI MAX 2，触发后 8 帧）：
+
+```
+触发→8帧后 2241ms
+flag0 = 1533ms  (6 次，平均 256ms/次)   ← 主因
+flag4 =  490ms  (11 次，平均 45ms/次)
+```
+
+**⇒ 出招动画慢的真正原因是它前后夹着的 `flag=0` 全屏直绘（每次 256ms），
+不是 `flag=4` 本身。**
+
+`War_ShowFight` 的收尾正是两次 `WarDrawMap(0)`（`battle_flow.lua:753, 761`），
+加上循环前的 `WarDrawMap(0)`（同文件 652）—— **6 次 × 256ms ≈ 1533ms**，
+与第 0~4 帧的 2154ms 量级吻合。
+
+**为什么 `flag=0` 这么贵**
+
+`M.drawBattle` 的 flag 0/5 分支：
+
+```lua
+local hit = BattleCache.texture and ... and not BattleCache.dirty
+if hit then
+    drawCachedBattleGround(MR, x, y)
+    BattleCache:drawQuad()
+    return                     -- 命中：两次贴图，很快
+end
+-- 未命中：直绘全屏（建筑+角色 2321 条），真机每次 ~256ms
+if BattleCache.stableFrames >= 3 and BattleCache.pendingPayload == nil then
+    BattleCache.deferCapture = true   -- 第 3 帧才开始捕获
+...
+```
+
+**⇒ 只要 `BattleCache` 失效（`dirty` 或被 `flag=4` 改动），接下来的 3 帧都要付 256ms。**
+
+而 `overlayStale` 分支现在会 `BattleCache.dirty = true`（`26b4c9d`/`d1063e5`
+删掉平移复用后引入的），出招动画进出各触发一次重建。
+
+**下一步**
+
+1. 确认这 6 次 `flag=0` 里有几次是真正的直绘（非 hit 命中）—— 加计数即可
+2. 若多数是直绘，说明「3 帧稳定窗口」在出招前后总是重新开始 ⇒ 考虑
+   **出招结束后复用出招前那张 BattleCache 贴图**（若几何/镜头未变）
