@@ -77,3 +77,4 @@ game/**/verify_shots/
 
 # 用户提供的调试截图（不入库）
 game/black.png
+game/black.png.import
