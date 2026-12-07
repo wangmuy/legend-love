@@ -1226,7 +1226,7 @@ local function build(bridge, sh)
         -- 移动但超出可复用范围 → 仍然要重建（否则贴图平移不够覆盖屏幕）
         local tooFar = moved and not battle_cache_shift_ok(
             BattleGroundCache.lastX, BattleGroundCache.lastY, x, y)
-        local changed = geomChanged or tooFar
+        local changed = geomChanged or moved
         local cacheHit = not changed
         local oldGroundX, oldGroundY = BattleGroundCache.lastX, BattleGroundCache.lastY
         local had_ground = BattleGroundCache.texture ~= nil
@@ -1262,16 +1262,41 @@ local function build(bridge, sh)
                 BattleGroundCache.lastVersion = version
             end
         end
-        if cacheHit and (not BattleGroundCache.gpuActive or BattleGroundCache.gpuReady
-                or had_ground) then
-            if BattleGroundCache.gpuActive and not BattleGroundCache.gpuReady
-                    and had_ground then
-                local ox, oy = battle_cache_shift_offset(
-                    oldGroundX, oldGroundY, x, y)
-                BattleGroundCache:drawQuad(ox, oy)
-            else
-                BattleGroundCache:drawQuad()
-            end
+        -- **缓存命中且镜头没动 → 直接贴；镜头动了 → 必须重画**
+        --
+        -- 2026-12-07 定位（用户截图：战斗中角色移动时个别地面格变黑）：
+        --
+        -- 原来这里有一个「平移复用」分支：镜头在 `MAX_STALE_SHIFT`(2 格) 内
+        -- 移动时，把旧缓存纹理按 `(ox, oy)` 偏移 `drawQuad` 贴上，省一次重画。
+        -- 但**缓存纹理是「以旧镜头为中心」渲染的一整屏内容**，按 (ox,oy) 平移后
+        -- 屏幕边缘必然露出**没有内容的条带**：
+        --     dx=2,dy=-2 → ox=128 → 露出 128×768 的一条
+        --     dx=2,dy= 2 → oy= 72 → 露出 1024×72 的一条
+        -- 这些条带就是用户看到的「应该是正常地面的地方显示为黑块」。
+        --
+        -- 而且平移只对**完全静态**的内容成立：战斗地面确实是静态的（层 0 不变），
+        -- 但平移量超过一格的几何分量时会暴露半格接缝，菱形瓦片按 32/18 的步长
+        -- 铺排，128px 的横向平移不是格步长的整数倍组合 —— 接缝处会错位。
+        --
+        -- 正确做法：**镜头一有变化就重画**（`changed` 已包含 `tooFar`，
+        -- 这里再加 `moved`）。重画成本由 CPU/GPU 合成承担，比留下黑条带正确。
+        -- **GPU 缓存必须在 `gpuReady` 之后才能贴**（2026-12-07 第二轮定位）
+        --
+        -- `capture()` 只是把绘制清单交给 SubViewport（`UPDATE_ONCE`），真正的
+        -- 渲染要等**本帧结束**才发生；`gpuCaptured → gpuReady` 的流转也在下一帧。
+        --
+        -- 原来这里写「`gpuActive` 且 `gpuReady`，**或** `had_ground`」—— `had_ground`
+        -- 只要 texture 存在、版本对、镜头在可复用范围内就为真，于是 `gpuReady`
+        -- 还是 false 时也会 `drawQuad()`，**贴出尚未渲染的空纹理**。
+        --
+        -- 实测（逐格统计「36×22 瓦片矩形几乎全黑」的格数）：角色每走一步就
+        -- 重捕获一次，中间帧贴空纹理 ⇒ 黑格数随移动步数递增 18 → 19 → 27 → 32 → 42。
+        -- 这正是用户截图里「靠近屏幕中心的一排黑块」。
+        --
+        -- 正确判据：**只在 `gpuReady`（或非 GPU 路线）时贴**；否则直绘。
+        if cacheHit and not moved and (not BattleGroundCache.gpuActive
+                or BattleGroundCache.gpuReady) then
+            BattleGroundCache:drawQuad()
         else
             MR.drawBattleGround(x, y)
         end
