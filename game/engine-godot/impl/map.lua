@@ -1738,24 +1738,25 @@ local function build(bridge, sh)
                 end
             end
         end
-        -- 行走动画帧：瓦片版本变了（角色每步都改层2/5）但其余参数一致、
-        -- 镜头平移 ≤ MAX_STALE_SHIFT 时，先按平移复用旧覆盖层贴图
-        -- （姿态滞后 ≤2 帧），限制真机每帧 ~200ms 的全量 overlay 重绘。
+        -- **不再做「行走滑动复用」**（2026-12-07 定位的战斗中心黑块根因）
+        --
+        -- 原来这里：镜头在 `MAX_STALE_SHIFT` 内移动时，先 `drawCachedBattleGround(x, y)`
+        -- 按**新**镜头画地面，再把 overlay 的**旧**贴图按 `battle_cache_shift_offset`
+        -- 平移贴上去（`slideFrames < 2`）。
+        --
+        -- 两者**不是同一坐标系**：
+        --   · 地面      = 以新镜头 (x, y) 为中心的立即模式整屏绘制
+        --   · overlay   = 以旧镜头为中心的贴图，再整体偏移 (sx, sy)
+        -- 偏移量按等距投影可达 (0,±72) / (±128,0)。平移后 overlay 覆盖的是一个
+        -- **斜切过的平行四边形**，屏幕四角落在它之外 ⇒ 露出地面的绘制边界/黑底。
+        --
+        -- 用户截图（山谷战斗，角色移动时）：可见地面区域中心比视口中心偏移
+        -- (+73, -81) px ≈ 格位移 (-1, -3.4)，与 `battle_cache_shift_offset`
+        -- 的输出量级（0/-36 或 0/-72）吻合。
+        --
+        -- 正确做法：**镜头一变就老老实实重画 overlay**（`battle_overlay_stale`
+        -- 分支已经能处理同版本平移，这里直接落到下面的全量绘制）。
         if flag == 0 or flag == 5 then
-            local slide_base = BattleCache.texture ~= nil
-                and BattleCache.lastFlag == flag
-                and BattleCache.lastW == w and BattleCache.lastH == h
-                and BattleCache.lastV1 == v1 and BattleCache.lastV2 == v2
-                and BattleCache.lastV3 == v3
-                and battle_cache_shift_ok(overlayOldX, overlayOldY, x, y)
-            if slide_base and (BattleCache.slideFrames or 0) < 2 then
-                BattleCache.slideFrames = (BattleCache.slideFrames or 0) + 1
-                drawCachedBattleGround(MR, x, y)
-                local sx, sy = battle_cache_shift_offset(
-                    overlayOldX, overlayOldY, x, y)
-                BattleCache:drawQuad(sx, sy)
-                return
-            end
             BattleCache.slideFrames = 0
         end
         drawCachedBattleGround(MR, x, y)
