@@ -3227,3 +3227,38 @@ buildy.002    非零  16097    （value==y 的有 10091 个）
 | 分块 PBA:get | ❌ 慢 17× |
 
 **剩下的唯一大方向**：惰性按块解码（改动面大、风险高）。
+
+### 14.26 第 23 轮：加载提示方向 —— Godot 侧无法同步刷屏
+
+**现有机制**
+
+工程里已有"请稍候..."文案（`jymain_adapter.lua:1340` 等），但 **`GAME_MMAP.enter`
+里没有**：它直接 `Init_MMap()`，同步阻塞 3 秒。
+
+**为什么不能"先画提示再加载"**
+
+`EngineAPI.render.presentAndWait` 在 Godot 实现里是**空操作**：
+
+```lua
+-- engine-godot/impl/render.lua:621
+function M.presentAndWait(delay)
+    -- 显式忽略 delay：不做等待（等待属于 time.sleep 的职责）
+    local _ = delay
+end
+```
+
+而 `host.gd` 只有 `queue_redraw()` / `queue_redraw`，**没有 `force_draw` 一类的同步刷屏接口**
+—— Godot 的渲染完全由帧驱动，同步代码块里画的东西不可能上屏。
+
+**⇒ 要"让等待可感知"，必须把 `Init_MMap` 拆到多帧**（中间让出控制权），
+而 `EventBridge:switchState` 是同步的（`event_bridge.lua:85`），
+拆多帧等于把状态转换改成异步 —— 改动面极大，且会波及所有调用 `switchState` 的地方。
+
+**本轮结论**：这条路的风险远高于收益，**不做**。
+
+**本会话已验证的全部方向（"单帧更快"14 条，成功 4 条）**
+
+问题 1（招式动画）：**已解决**（`e4a60d4`，max 867→115ms，真机验证）
+问题 2/3（加载慢）：`loadU16Table` 的 base64 解码是纯 Lua 的 2100ms，
+已证实 base64 往返是跨语言边界下的最优解（14.24），减少元素数是唯一方向，
+但需要惰性解码（高风险）。
