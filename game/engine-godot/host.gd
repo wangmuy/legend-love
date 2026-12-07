@@ -151,6 +151,9 @@ func _ready() -> void:
 	G["screen_w"] = int(get_viewport_rect().size.x)
 	G["screen_h"] = int(get_viewport_rect().size.y)
 	G["renderer"] = RenderingServer.get_current_rendering_method()
+	# 平台名：Lua 侧 `_G.OS` 取不到（导出表里没有，实测 "OS unavailable"），
+	# 由宿主直接给一个字符串，最省事也最不会踩 lua-gdextension 的坑。
+	G["os_name"] = OS.get_name()
 
 	# ---- 时间：**不往 GODOT 表里塞任何时间对象** ----
 	#

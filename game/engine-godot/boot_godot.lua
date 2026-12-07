@@ -194,6 +194,32 @@ function M.install()
             if V then V.fatalCount = (V.fatalCount or 0) + 1 end
         end,
     })
+
+    -- **Android 关掉主地图云层**（2026-12-08 用户要求）
+    --
+    -- 云是纯装饰，但真机 MI MAX 2 上 `loadClouds` 单独吃 **1349ms**
+    -- （60 朵云各自 mix 颜色的 GPU 纹理创建 910 + 烘焙 436），
+    -- 全部算进「小场景→大地图」的等待。关掉后这段耗时归零。
+    --
+    -- 桌面版保持开启（与原版一致）；用 `CONFIG.CloudEnabled = 1` 可手动打开。
+    do
+        local CFG = rawget(_G, "CONFIG")
+        log("cloud gate: CONFIG=" .. tostring(CFG ~= nil) .. " CloudEnabled="
+            .. tostring(CFG and CFG.CloudEnabled))
+        if CFG ~= nil then
+            -- **平台名由宿主注入**（`host.gd` 的 `G["os_name"] = OS.get_name()`）：
+            -- Lua 侧 `rawget(_G, "OS")` 在真机上取不到（实测 "OS unavailable"），
+            -- 而 GODOT 表是宿主保证会有的。
+            local osName = g.os_name
+            if osName == "Android" then
+                CFG.CloudEnabled = 0
+                log("Android: CONFIG.CloudEnabled = 0（主地图云层已关闭）")
+            else
+                log("platform: " .. tostring(osName) .. "（云层保持开启）")
+            end
+        end
+    end
+
     log("Boot.install = " .. tostring(ok))
     return ok
 end

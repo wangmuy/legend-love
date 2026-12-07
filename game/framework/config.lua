@@ -35,6 +35,15 @@ CONFIG.KeyRepeatInterval=40;  --一秒钟重复次数
 CONFIG.XScale = 18    -- 贴图宽度的一半
 CONFIG.YScale = 9     -- 贴图高度的一半
 
+-- **主地图飘云开关**（用户实测 2026-12-08）
+--
+-- 云层是纯装饰：60 朵云各自 mix 颜色、各自一张 GPU 纹理，
+-- 真机 MI MAX 2 实测「小场景→大地图」里 `loadClouds` 单独吃 **1349ms**
+-- （createFromRGBA 910 + bake 436）。关掉可省掉这一整段。
+--
+-- 默认 1（开，与原版一致）；Android 版由 `boot_godot.lua` 覆写为 0。
+CONFIG.CloudEnabled = 1
+
 
 --设置各个数据文件的路径，如果是其他目录标志和windows不同的OS, 如linux，则改为合适的路径
 CONFIG.CurrentPath =""

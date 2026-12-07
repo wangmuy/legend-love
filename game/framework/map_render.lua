@@ -402,7 +402,11 @@ function MapRender.drawMain(x, y, mypic)
     end)
 
     -- 云层（见上方 ② 的说明）
-    if EngineAPI.map.drawClouds then
+    --
+    -- `CONFIG.CloudEnabled = 0` 时整层跳过（Android 默认关，见 config.lua 的说明）。
+    -- 注意这里只省绘制；`loadClouds` 的 1349ms 在状态 enter 里，
+    -- 由 `EngineAPI.map.loadClouds` 自己按同一开关早退。
+    if EngineAPI.map.drawClouds and (CONFIG.CloudEnabled ~= 0) then
         EngineAPI.map.drawClouds(x, y)
     end
 

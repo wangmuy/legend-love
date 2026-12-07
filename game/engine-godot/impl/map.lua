@@ -551,6 +551,13 @@ local function build(bridge, sh)
     --   ① 调用方一眼看到「云也要调色板」这个隐性依赖；
     --   ② 将来 MOD 换调色板时，这里的取值点就是唯一需要改的地方。
     function M.loadClouds(idxFile, grpFile)
+        -- **`CONFIG.CloudEnabled = 0` 时整层不加载**（2026-12-08 用户要求 Android 不显示云）
+        --
+        -- 云是纯装饰，但 `CL.load` 在真机 MI MAX 2 上要 **1349ms**
+        -- （createFromRGBA 910 + bake 436），全部算在「小场景→大地图」的等待里。
+        -- 关掉这层，该耗时直接归零。
+        local CFG = rawget(_G, "CONFIG")
+        if CFG ~= nil and CFG.CloudEnabled == 0 then return 0 end
         local CL = cloudLayer()
         if CL == nil then return 0 end
         local cc = CC()
