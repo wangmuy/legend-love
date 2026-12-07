@@ -931,6 +931,12 @@ local function build(bridge, sh)
         lastVersion = nil, lastW = nil, lastH = nil,
     }, { __index = MapCache })
 
+    -- **诊断出口**（只读）：把三个缓存对象挂到 shared 上，供探针检查
+    -- image/texture/lastX/lastY 等状态。不影响任何绘制行为。
+    shared.caches = {
+        map = MapCache, battle = BattleCache, battleGround = BattleGroundCache,
+    }
+
     BattleCache = setmetatable({
         opaque = false,
         nativeGpu = true, gpuKey = "battle_overlay",
