@@ -3363,3 +3363,37 @@ GDScript 取值 —— 但那就是 14.28 说的「热的逐格回调」，每�
 **结论**：问题 2/3 的加载耗时在当前架构下已到极限。
 除非引入 **GDExtension（C++ 侧直接实现 loadU16Table 并挂到 Lua）**，
 否则 ~2900ms 消不掉。
+
+### 14.30 第 27 轮：GDExtension 可行性核查
+
+工程里已有 `game/engine-godot/addons/lua-gdextension/luagdextension.gdextension`
+（lua-gdextension 0.8.2，提供 `LuaState`）。**但它只是 Lua 运行时宿主，
+不提供"注册自定义 C++ 函数"的现成入口** —— 要在 C++ 侧实现 `loadU16Table`，
+需要：
+
+1. 编译行为 lua-gdextension 加一个自定义 C 函数（改 addon 源码或另写 module），
+2. 或者单独做一个 GDExtension 暴露 `fast_load_u16(path) -> PackedByteArray`，
+   再让 Lua 通过 `_lua_call` 拿 PBA —— **但拿回来还是要跨边界逐字节，回到 14.24 的 17× 问题**。
+
+**⇒ 就算做了 GDExtension，也要同时解决"Lua 侧如何零成本消费 C++ 数组"。**
+
+`lua-gdextension` 的 C 侧理论上可以直接往 Lua 的 table 里 push 值
+（`lua_rawseti`），那才是真正零成本的通道 —— **但这需要改 addon 源码并重新编译**，
+属于构建链路改动，本 goal 范围内不做。
+
+**问题 2/3 的最终归因（本会话完整结论）**
+
+| 项 | 真机 | 优化状态 |
+|---|---|---|
+| loadMain 5 层 u16 解码 | ~1050ms | `49f1d6a` 位运算 -25%，到纯 Lua 极限 |
+| loadClouds decode | 54ms | `ae9e511` 按色号建表（原 1929ms） |
+| loadClouds bake | 436ms | 同上 |
+| loadClouds createFromRGBA | 910ms | 60 次纹理创建，固定成本 |
+| warmup(main) | 521ms | 图集首载 |
+| **切图合计** | **~2900ms** | 原 3487ms |
+
+**已证伪 11 条路径**（14.21~14.29 逐条记录 + 本轮的 GDExtension 通道分析）。
+
+**结论：在当前"Lua 逻辑 + GDScript 宿主"架构下，问题 2/3 已无可做的优化。**
+要再快必须改数据通道本身（lua-gdextension 的 C 侧直接 push table），
+那是独立的架构工作。
