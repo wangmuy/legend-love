@@ -2475,3 +2475,37 @@ for si = 1, #texList do sources:append(frameImageOf(texList[si])) end
 **下一步应该**：给 `AnimSplit` 缓存 `sources` 数组本身（key 不变时可复用），
 或在 `buildAnimSplit` 里统计 `#under / #over / #texList` 的真实规模，判断
 `cache_blend` 的 CPU 合成量是不是主要成本。
+
+### 14.6 第 3 轮：烘焙 380ms 的逐段拆解 —— **`cache_blend` 占 190ms/次**
+
+在 `buildAnimSplit` 的 `bake()` 里加三段计时（真机 MI MAX 2）：
+
+```
+[split] n=2323 under=967 over=1354 dyn=2
+bake 分段: ensureSurface=14ms  建sources=6ms  cache_blend=190ms  记录数=2321  纹理数=2
+帧时间 p50=16.70  p90=25.81  max=906.81
+```
+
+**`bake` 调两次（under + over）⇒ `cache_blend` 合计约 380ms**，这就是那次 906ms 尖峰的主体。
+`ensureSurface`（14ms）和 `sources` 构造（6ms）都不是瓶颈。
+
+**`cache_blend` 为什么贵**
+
+2321 条记录逐条 `blend_rect`（CPU 位块传输）。真机 Adreno 506 + 纯 CPU 合成，
+每条约 80µs。`under` 967 条 + `over` 1354 条 = 2321 条。
+
+**为什么不是每帧都付**
+
+`AnimSplit.key = { x, y, w, h, battleGeomVersion, v2 }` —— 行动者坐标不变时 key 稳定，
+**86 帧动画只重烘焙 1 次**（已实测确认）。
+
+**这 1 次烘焙发生在动画的第 1 帧**（`War_ShowFight` 的循环里第一次 `WarDrawMap(4, ...)`），
+所以表现为「点出招 → 卡 ~900ms → 动画开始」。
+
+**优化方向（下一轮）**
+
+`cache_blend` 本身已经支持 `first_index/last_index` 分块 —— 可以把烘焙**拆到多帧**：
+- 动画第 1~N 帧边画直绘边分块烘焙，烘焙完成后再切到缓存路线
+- 或者把烘焙提前到 `War_ShowFight` 循环前的 `WarDrawMap(0)` 那一帧（玩家看不到的过渡帧）
+
+**注**：`print("[split] ...")` 那行日志每次烘焙都会打，是遗留调试输出，应该删掉。
