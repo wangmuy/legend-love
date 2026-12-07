@@ -2618,3 +2618,34 @@ FileAccess.get_buffer → PBA → Marshalls.raw_to_base64（C++）
 真正的解法是**减少要解的元素数**，而不是加速解码：
 `loadScene` 一次性把 84 个场景全部展开，但开局只需要场景 70。
 可改成**按场景惰性加载**（`getSceneTile` 首次访问某场景时才解那 84/1 的数据）。
+
+### 14.10 第 7 轮：排除 `detect_alpha`，`cache_blend` 的耗时就是 2321 次 `blit/blend_rect`
+
+给 `cache_blend` 的 `_mask_alpha_cache` 加命中计数（真机 MI MAX 2）：
+
+```
+待机时        hit=1646  miss=63  size=63
+招式动画后    hit=1646  miss=63  size=63     ← 完全没变
+90 帧耗时     1647ms
+```
+
+**⇒ mask 缓存命中率 96%（1646/1709），`detect_alpha()` 不是瓶颈。**
+且动画期间计数完全不变 ⇒ 动画不经过 `cache_blend`（只在第 1 帧烘焙一次）。
+
+**结论**：那 380ms 的烘焙就是 **2321 次 `Image.blit_rect_mask` / `blend_rect`**
+（under 967 + over 1354）在 Adreno 506 上的纯 CPU 位块传输成本，约 164µs/条。
+
+**下一个方向：减少烘焙的记录数**
+
+`under`/`over` 现在收录**整屏所有静态记录**（2321 条）。但两者都只是"地面/建筑/角色的
+分层快照"，而**动画期间地面内容根本不变** —— 真正每帧变化的只有动态精灵。
+
+候选：
+1. **under 复用地面缓存**：`under` 的内容 = 当帧 `drawBattleGround` 的画面。
+   可以直接把 `BattleGroundCache` 的纹理当 `under` 用（它已经存在且正确），
+   省掉 967 条的烘焙。
+2. **over 只烘与动态精灵相交的记录**：不交叠的记录永远不会画在动态精灵之上，
+   归到 under（或干脆不画，靠地面缓存）。
+
+方向 1 最划算：**967 条（42%）直接归零**，且不改变像素结果 —— 因为
+`BattleGroundCache` 烘的就是同一批地面记录。
