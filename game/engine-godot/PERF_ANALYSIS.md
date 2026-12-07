@@ -2574,3 +2574,47 @@ bake 分段: ensureSurface=14ms  建sources=6ms  cache_blend=190ms  记录数=23
 `loadScene` 的 2314ms 要单独拆：是**读文件**（8.7MB 级）还是**解码/建表**。
 引擎实现见 `engine-godot/impl/map.lua` 的 `M.loadScene`。
 如果大头是「把整份数据展开成 Lua 表」，可以改成**惰性按场景加载**（用到哪个场景才读哪个）。
+
+### 14.9 第 6 轮：`loadScene` 2314ms 拆到 `loadU16Table` —— **解码占 1929ms**
+
+**真机逐段（MI MAX 2）**
+
+```
+[U16] data/allsin.grp read+b64  182ms  ├─ 解码 2064384 个元素 1929ms   ← 主因
+[U16] data/alldef.grp read+b64   15ms  ├─ 解码  184800 个元素  173ms
+LoadRecord(0) 总 2592ms
+```
+
+**`allsin.grp` 是 84 个场景 × 64×64×6 层 = 206 万个 u16（3.94 MB）**，
+解码约 **0.93 µs/元素**。
+
+**瓶颈链路**
+
+`Bridge.loadU16Table` 的路径是：
+
+```
+FileAccess.get_buffer → PBA → Marshalls.raw_to_base64（C++）
+  → Lua 每 4 字符 base64 解回 3 字节 → 拼 u16 → 表插入
+```
+
+即对 4 MB 数据**先编码成 base64、再在纯 Lua 里解码**，多两趟往返。
+
+**试过但更慢（已回退）**
+
+改成「`EngineAPI.file.read` 一次拿整串 + `string.byte` 两字节一组解 u16」
+（与 LÖVE 版 `LoadToTable16Inner` 快路径同构）：
+
+```
+改前: LoadRecord(0) 2592ms
+改后: LoadRecord(0) 6042ms   ← 慢 2.3 倍
+```
+
+原因：`EngineAPI.file.read` 内部走 `godotOpen + get_buffer + Bridge.fromPBA`，
+在**4 MB 量级**上比 `Bridge.loadU16Table` 的 PBA→base64 路径更慢
+（后者是 C++ 一次转换，前者多了一层包装）。已回退。
+
+**下一个方向**
+
+真正的解法是**减少要解的元素数**，而不是加速解码：
+`loadScene` 一次性把 84 个场景全部展开，但开局只需要场景 70。
+可改成**按场景惰性加载**（`getSceneTile` 首次访问某场景时才解那 84/1 的数据）。
