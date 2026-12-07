@@ -1703,6 +1703,28 @@ local function build(bridge, sh)
                 BattleCache:drawQuad()
                 return
             end
+            -- **出招刚结束：复用 AnimSplit 的静态层，免掉一次全屏直绘**（2026-12-08）
+            --
+            -- 真机实测：`War_ShowFight` 收尾是 `WarDrawMap(0)` → `WarDrawMap(2)`
+            -- → `WarDrawMap(0)` 三次全屏直绘，合计约 1533ms，这才是「招式动画慢」
+            -- 的体感来源（`flag=4` 自身 15 帧才 490ms）。
+            --
+            -- `AnimSplit.underTex` 烘的是 `drawBattleOverlay` 的**全部静态记录**
+            -- （层1 建筑 + 所有非动态角色），而且用的是**当帧镜头** —— 与
+            -- `drawCachedBattleGround(x, y)` 同一坐标系。所以
+            -- 「地面缓存 + underTex + overTex」叠出来就是 f0 的完整画面。
+            --
+            -- 注意 `drawBattleOverlay` **不画地面**（`map_render.lua:632`
+            -- 的 `if part ~= "overlay"`），所以地面必须由 `drawCachedBattleGround` 提供。
+            if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil
+                    and AnimSplit.w == w and AnimSplit.h == h then
+                drawCachedBattleGround(MR, x, y)
+                sp.drawHandle({ tex = AnimSplit.underTex, w = w, h = h }, 0, 0, 1, 255)
+                if AnimSplit.overTex ~= nil then
+                    sp.drawHandle({ tex = AnimSplit.overTex, w = w, h = h }, 0, 0, 1, 255)
+                end
+                return
+            end
             local signature = table.concat({ version, x, y, w, h, flag, v1, v2, v3 }, ":")
             if BattleCache.lastDrawSignature == signature then
                 BattleCache.stableFrames = (BattleCache.stableFrames or 0) + 1
