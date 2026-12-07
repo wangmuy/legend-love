@@ -2535,3 +2535,42 @@ bake 分段: ensureSurface=14ms  建sources=6ms  cache_blend=190ms  记录数=23
 2. **缓存 `sources` 数组**：`key` 不变时 `#texList` 与内容都不变，可复用
 3. **提高 `mask_binary` 命中率**：`_mask_alpha_cache` 现在按 `(source_id, sx, sy, sw, sh)`
    打键，若地面瓦片薄片大量复用，命中率应该很高；需先测命中率
+
+### 14.8 第 5 轮：问题 2「新开始慢」逐段归因 —— **`loadScene` 占 2314ms**
+
+**真机基线**
+
+```
+新开始→属性菜单: 6662~7071ms
+属性确认→小场景: 10026ms（第一次测）/ 16ms（已加载过之后）
+```
+
+**`LoadRecord(0)` 内部逐段（真机 MI MAX 2）**
+
+```
+[LR] Person create+load      108ms  (PersonNum=320)
+[LR] Thing  create+load       68ms  (ThingNum=200)
+[LR] Scene  create+load       48ms  (SceneNum=84)
+[LR] Wugong create+load       22ms  (WugongNum=93)
+[LR] loadScene              2314ms   ← **89%**
+[LR] collectgarbage           26ms
+[LR] 函数总耗时             2604ms
+```
+
+**⇒ `EngineAPI.map.loadScene` 是「新开始→属性菜单」慢的主因。**
+
+`loadScene(sFile, tempS, sceneNum, SWidth, SHeight, dFile, DNum, 11)` ——
+一次性加载 **84 个场景的 S 层 + D 层数据**（`CC.SceneNum=84`），
+`SWidth × SHeight × 6 层` + `DNum × ...`。
+
+**试过但无效（已回退）**
+
+- `Byte.create` 不预填零：`LoadRecord` 仍 2674ms（预填的段合计只有 244ms，
+  不是主要成本；而且 `create` 的 `#t` 语义被 `LoadToFile8` 的 `oldsize` 依赖，
+  改动有风险）。已回退。
+
+**下一步**
+
+`loadScene` 的 2314ms 要单独拆：是**读文件**（8.7MB 级）还是**解码/建表**。
+引擎实现见 `engine-godot/impl/map.lua` 的 `M.loadScene`。
+如果大头是「把整份数据展开成 Lua 表」，可以改成**惰性按场景加载**（用到哪个场景才读哪个）。
