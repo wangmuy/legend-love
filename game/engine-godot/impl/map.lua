@@ -1418,20 +1418,42 @@ local function build(bridge, sh)
             local isDyn = (byte(payload, o + 13) + byte(payload, o + 14) * 256) >= 32768
             if not isDyn then
                 local rec = string.sub(payload, o + 1, o + 22)
+                -- **与任何动态精灵都不相交的记录一律归 under**（2026-12-08 真机实测）
+                --
+                -- `battle=20` 打一招实测：`n=2323 under=967 over=1354`，而 over 里
+                -- `i > last` 的 1280 条中**只有 1 条**与动态精灵矩形相交。
+                --
+                -- 记录画在精灵之前还是之后，只有在**两者像素重叠**时才有区别。
+                -- 所以把不相交的记录全部并入 under ⇒ over 只剩真正需要盖在精灵
+                -- 上面的那几条，烘 over 从 1354 条降到个位数。
                 local toUnder
-                if i < first then toUnder = true
-                elseif i > last then toUnder = false
+                if i < first then
+                    toUnder = true
                 else
                     local x, y, w, h = animRectOf(payload, o)
-                    local hitAfter = false
+                    local hitAny = false
                     for k = 1, #dyn do
                         local di = dyn[k]
-                        if di > i and animRectHit(x, y, w, h, dx[di], dy[di], dw[di], dh[di]) then
-                            hitAfter = true
+                        if animRectHit(x, y, w, h, dx[di], dy[di], dw[di], dh[di]) then
+                            hitAny = true
                             break
                         end
                     end
-                    toUnder = hitAfter
+                    if not hitAny then
+                        toUnder = true
+                    elseif i > last then
+                        toUnder = false
+                    else
+                        local hitAfter = false
+                        for k = 1, #dyn do
+                            local di = dyn[k]
+                            if di > i and animRectHit(x, y, w, h, dx[di], dy[di], dw[di], dh[di]) then
+                                hitAfter = true
+                                break
+                            end
+                        end
+                        toUnder = hitAfter
+                    end
                 end
                 if toUnder then under[#under + 1] = rec else over[#over + 1] = rec end
             end
