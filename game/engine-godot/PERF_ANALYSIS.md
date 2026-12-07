@@ -1470,3 +1470,48 @@ commands / opaque / size）。这组数据能一次区分：
 
 Android 上用 `adb shell input keyevent 131`（F9 = KEYCODE_F9）触发，
 或接键盘直接按；取文件：`adb pull /sdcard/Android/data/com.wangmuy.jygame/files/dbg_manual_*.png`。
+
+### 13.8 第 6 轮：发现「**61% 的战斗地图号越界**」
+
+**数据事实**
+
+`CC.WarFile = data/warfld.idx` / `data/warfld.grp`：
+
+```
+warfld.idx  26 条（104 字节），最后一条 offset=532480 == warfld.grp 文件大小
+warfld.grp  532480 字节
+每条地图    64×64×6×2 = 49152 字节
+=> 真正有效的只有 idx[0..24] 共 **25 张地图**（idx[25] 是越界标记）
+```
+
+而战斗数据里 `warid -> mapid` 是**直接相等**的，186 场战斗：
+
+```
+战斗 186 场：mapid 有效(0..24) 25，越界(>=25) 115   ← 61%
+越界样例: war25->map25  war26->map26  ... war34->map34
+```
+
+**越界后的行为**
+
+`map_data.readIdxOffset` 对 `mapid >= 26` 做 `seek(4*(mapid-1))` 会落到文件末尾之外 →
+`read` 失败 → 返回 nil → `loadBattle` 回退 `offset = 0` → **读到的是 map 0 的数据**。
+
+原版 `mainmap.c:JY_LoadWarMap` 同样没有边界检查（`fseek` 越界后 `fread` 读到垃圾/0），
+所以这不是移植引入的差异，但**原版通常不会因此显示"局部黑块"** —— 原版越界时
+`fread` 返回 0、`pWar` 保留上一次的内容（`JY_UnloadWarMap` 之后是全 0），
+表现应是**整屏黑**而不是局部黑。
+
+**与用户现象的关系：待确认**
+
+用户截图里地形是**有内容的**（岩壁、路径轮廓清晰），不是全黑。
+所以"读错地图"解释不了"个别格子黑"。
+
+但这个越界本身是个真实缺陷：**61% 的战斗用的是错误的地图数据**。
+修法有两条路：
+
+1. `mapid` 按 `mapid % 25` 取模（改动语义，风险高）
+2. 读越界时**明确告警并保持上一次地图**或**用 map 0 但打日志**（当前已是 map 0，
+   只是静默回退，没有任何提示）
+
+本轮没有改代码 —— 需要先确认这是不是用户看到的那个问题，否则改地图加载语义
+会影响全部战斗，风险远大于收益。
