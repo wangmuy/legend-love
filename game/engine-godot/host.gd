@@ -294,6 +294,7 @@ func _run_game() -> void:
 			g["cache_render"] = _cache_render
 			g["buildingsort_files"] = _buildingsort_files
 			g["decode_rle_frame"] = _decode_rle_frame
+			g["prewarm_picnums"] = _prewarm_picnums
 			print("[host] buildingsort_files=", typeof(_buildingsort_files))
 
 # ---------------------------------------------------------------------------
@@ -965,3 +966,53 @@ func _s16(v: int) -> int:
 	if v > 32767:
 		return v - 65536
 	return v
+
+## 主地图预热：返回可见区域用到的 picnum 列表（CSV）
+## spec = "earthPath|surfacePath|W|H|x|y|MMapAddX|MMapAddY|XScale|YScale|Width|Height"
+## 全部遍历在 GDScript 里做，Lua 只需对返回的 picnum 列表调 getHandle。
+func _prewarm_picnums(spec: String) -> String:
+	var p := spec.split("|")
+	if p.size() < 12:
+		return ""
+	var earth := _bs_load_layer(p[0])
+	var surface := _bs_load_layer(p[1])
+	var W := int(p[2])
+	var H := int(p[3])
+	var px := int(p[4])
+	var py := int(p[5])
+	var addX := int(p[6])
+	var addY := int(p[7])
+	var xs := int(p[8])
+	var ys := int(p[9])
+	var cw := int(p[10])
+	var ch := int(p[11])
+	var halfW := cw / 2
+	var halfH := ch / 2
+	@warning_ignore("integer_division")
+	var istart := (-halfW) / (2 * xs) - 1 - addX
+	var iend := (cw - halfW) / (2 * xs) + 1 + addX
+	var jstart := (-halfH) / (2 * ys) - 1
+	var jend := (ch - halfH) / (2 * ys) + 1
+	var seen := {}
+	var out := PackedStringArray()
+	var jmax := 2 * jend - 2 * jstart + addY
+	for j in range(0, jmax + 1):
+		var jh := j / 2
+		var jpar := j % 2
+		for i in range(istart, iend + 1):
+			var i1 := i + jh + jstart
+			var j1 := -i + jh + jpar + jstart
+			var gx := px + i1
+			var gy := py + j1
+			if gx >= 0 and gx < W and gy >= 0 and gy < H:
+				var idx := gy * W + gx
+				if idx >= 0 and idx < earth.size():
+					var v := earth[idx]
+					if v > 0 and not seen.has(v):
+						seen[v] = true
+						out.append(str(v))
+					var v1 := surface[idx]
+					if v1 > 0 and not seen.has(v1):
+						seen[v1] = true
+						out.append(str(v1))
+	return ",".join(out)

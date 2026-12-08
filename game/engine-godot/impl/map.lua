@@ -219,6 +219,7 @@ local function build(bridge, sh)
     local sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
     local battleDrawCells = nil
     local mainTileView = nil
+    local prewarmMainLastX, prewarmMainLastY = nil, nil
 
     -- **云抑制开关**（capture 专用）：true 时 M.drawClouds 直通返回，
     -- 让 MR.drawMain 的云绘制不进瓦片缓存的 CPU 合成（半透明像素在
@@ -1873,6 +1874,39 @@ local function build(bridge, sh)
         local jstart = cdiv(0 - math.floor(h / 2), 2 * ys) - 1
         local jend = cdiv(0 + h - math.floor(h / 2), 2 * ys) + 1
         local MWidth, MHeight = CC.MWidth or 480, CC.MHeight or 480
+        -- **GDScript 快路径：遍历在引擎侧做，Lua 只拿 picnum 列表**（2026-12-08）
+        --
+        -- 3924 次迭代 × 约 12 次 Lua 操作 = 4.7 万次操作，真机 205ms
+        -- （GDScript 时间戳实测，非 os.clock 误差）。整行取也无效 —— 瓶颈是
+        -- **Lua 执行基本操作的次数**，不是 `getTile` 调用。
+        --
+        -- 把整个遍历移进 GDScript（它自己读 earth/surface，按同样的循环参数
+        -- 算出可见区域的 picnum 集合并去重），回传一个 CSV；Lua 只对这份
+        -- 列表（约 165 项）调 `getHandle` —— 从 4.7 万次操作降到 ~200 次。
+        local g = rawget(_G, "GODOT")
+        local fnPw = g and g["prewarm_picnums"]
+        -- Callable 经 lua-gdextension 暴露给 Lua 是 userdata（不是 function）
+        if (type(fnPw) == "function" or type(fnPw) == "userdata")
+                and CC.MMapFile ~= nil and CC.MMapFile[1] and CC.MMapFile[2] then
+            local spec = table.concat({
+                CC.MMapFile[1], CC.MMapFile[2],
+                tostring(MWidth), tostring(MHeight), tostring(x), tostring(y),
+                tostring(CONFIG.MMapAddX or 2), tostring(CONFIG.MMapAddY or 18),
+                tostring(xs), tostring(ys), tostring(w), tostring(h),
+            }, "|")
+            local okp, csv = pcall(fnPw, spec)
+            if okp and type(csv) == "string" then
+                local made = 0
+                if #csv > 0 then
+                    for pv in csv:gmatch("%d+") do
+                        if SA.getHandle(0, tonumber(pv)) ~= nil then made = made + 1 end
+                    end
+                end
+                prewarmMainLastX, prewarmMainLastY = x, y
+                return made > 0
+            end
+        end
+
         local getTile = EA.map.getTile
         local seen = {}
         local made = 0
