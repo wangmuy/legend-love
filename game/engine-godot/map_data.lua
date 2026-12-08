@@ -517,12 +517,49 @@ local dmap = {}             -- 场景 D 数据
 -- @param width, height number 场景尺寸
 -- @param dFile string
 -- @param dNum1, dNum2 number
+--- 场景 S 层的按场景懒加载表
+--
+-- `smap` 的下标是 `sceneW*sceneH*(sceneId*6+layer) + y*sceneW + x + 1`，
+-- 所以「一个场景」对应**连续的一段**，可以整段 seek 读取。
+--
+-- @return table 空表 + __index
+local function lazySceneSmap(filename, w, h, num)
+    local tbl = {}
+    local loaded = {}
+    local perScene = w * h * 6
+    local count = perScene * num
+    return setmetatable(tbl, {
+        __index = function(t, k)
+            if type(k) ~= "number" or k < 1 or k > count then return 0 end
+            local si = math.floor((k - 1) / perScene)
+            if not loaded[si] then
+                loaded[si] = true
+                local chunk = loadTable16(filename, perScene, si * perScene * 2)
+                local base = si * perScene
+                for i = 1, perScene do t[base + i] = chunk[i] or 0 end
+            end
+            local v = rawget(t, k)
+            if v == nil then return 0 end
+            return v
+        end,
+    })
+end
+
 function M.loadScene(sFile, tmpFile, num, width, height, dFile, dNum1, dNum2)
     sceneW = dimOf(width, "SWidth")
     sceneH = dimOf(height, "SHeight")
     sceneNum = math.floor(tonumber(num) or 0)
 
-    smap = loadTable16(sFile, sceneW * sceneH * 6 * sceneNum)
+    -- **按场景懒加载**（2026-12-08，同 loadMain 的按行块方案）
+    --
+    -- 原来一次解 `sceneW × sceneH × 6 层 × sceneNum` = 64×64×6×84 = **206 万个 u16**，
+    -- 真机 MI MAX 2 实测 ~1600ms，全部算在「新开始→属性菜单」的等待里。
+    -- 但其实一次只用**一个**场景（开局是场景 70）—— 84 个场景里 83 个是白解的。
+    --
+    -- `lazySceneSmap` 返回空表 + `__index`：首次读到某场景的某格时，
+    -- 把**该场景的 6 层全解出来**（一个场景 64×64×6 = 24576 个 u16，约 19ms），
+    -- 此后该场景的所有访问都命中真值。
+    smap = lazySceneSmap(sFile, sceneW, sceneH, sceneNum)
 
     -- D 的尺寸参数必须**先赋值再算 d_size**：原版顺序如此（`lib_love.lua:716-721`），
     -- 而且 D 的索引公式用的就是这两个数，写反会让事件数据整体错位。
