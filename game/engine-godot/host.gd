@@ -292,7 +292,8 @@ func _run_game() -> void:
 			g["cache_blend"] = _cache_blend
 			g["cache_surface"] = _cache_surface
 			g["cache_render"] = _cache_render
-			print("[host] batch_flush installed")
+			g["buildingsort_files"] = _buildingsort_files
+			print("[host] buildingsort_files=", typeof(_buildingsort_files))
 
 # ---------------------------------------------------------------------------
 # 批量绘制（Lua 侧攒好一批，这里一次画完）
@@ -727,3 +728,108 @@ func get_touch_points() -> Array:
 	for k in _touches:
 		out.append({"id": k, "x": _touches[k].x, "y": _touches[k].y})
 	return out
+
+
+# ---------------------------------------------------------------------------
+# 建筑深度排序（GDScript 版，**自己读地图文件**；Lua 只传路径，零搬运）
+# ---------------------------------------------------------------------------
+#
+# Lua 版三重循环真机 465ms（切图 698ms 里最大的一块）。
+# 让 Lua 拼 CSV 传 24849 格 ⇒ 搬运比算法还贵（793ms，净亏）。
+# 这一版 GDScript **直接读 building/buildx/buildy 三个 .002 文件**
+# （480×480 u16 平坦数组），按路径缓存；Lua 只传约 100 字节的路径+视口参数。
+var _bs_cache: Dictionary = {}
+
+func _bs_load_layer(path: String) -> PackedInt32Array:
+	if _bs_cache.has(path):
+		return _bs_cache[path]
+	var out := PackedInt32Array()
+	# CC.MMapFile 里是相对路径（"data/buildx.002"），FileAccess 需要 res:// 前缀
+	var p := path
+	if not (p.begins_with("res://") or p.begins_with("user://")
+			or p.begins_with("content://") or p.begins_with("/")):
+		p = "res://" + p
+	var f := FileAccess.open(p, FileAccess.READ)
+	if f == null:
+		_bs_cache[path] = out
+		return out
+	var pba := f.get_buffer(f.get_length())
+	f.close()
+	var n := pba.size() / 2
+	out.resize(n)
+	for i in range(n):
+		out[i] = pba.decode_s16(i * 2)
+	_bs_cache[path] = out
+	return out
+
+## spec = "buildx路径|buildy路径|building路径|xmin,xmax,ymin,ymax,W"
+func _buildingsort_files(spec: String) -> String:
+	var parts := spec.split("|")
+	if parts.size() < 4:
+		return ""
+	var bx := _bs_load_layer(parts[0])
+	var by := _bs_load_layer(parts[1])
+	var bld := _bs_load_layer(parts[2])
+	if bx.size() == 0 or by.size() == 0 or bld.size() == 0:
+		return ""
+	var vp := parts[3].split(",")
+	if vp.size() < 5:
+		return ""
+	var xmin := int(vp[0])
+	var xmax := int(vp[1])
+	var ymin := int(vp[2])
+	var ymax := int(vp[3])
+	var W := int(vp[4])
+	var lstX := PackedInt32Array(); lstX.resize(2000)
+	var lstY := PackedInt32Array(); lstY.resize(2000)
+	var lstN := PackedInt32Array(); lstN.resize(2000)
+	var p := 0
+	for i in range(xmin, xmax + 1):
+		var dy := ymin
+		for j in range(ymin, ymax + 1):
+			var idx := j * W + i
+			if idx < 0 or idx >= bx.size():
+				continue
+			var ij3 := bx[idx]
+			var ij4 := by[idx]
+			if ij3 != 0 and ij4 != 0:
+				var seenbefore := false
+				for k in range(0, p):
+					if lstX[k] == ij3 and lstY[k] == ij4:
+						seenbefore = true
+						if k == p - 1:
+							break
+						for m in range(j - 1, dy - 1, -1):
+							var mi := m * W + i
+							if mi < 0 or mi >= bx.size():
+								break
+							var im3 := bx[mi]
+							var im4 := by[mi]
+							if im3 != 0 and im4 != 0:
+								if im3 != ij3 or im4 != ij4:
+									if im3 != lstX[k] or im4 != lstY[k]:
+										var tX := lstX[p]
+										var tY := lstY[p]
+										var tN := lstN[p]
+										for t in range(p, k, -1):
+											lstX[t] = lstX[t - 1]
+											lstY[t] = lstY[t - 1]
+											lstN[t] = lstN[t - 1]
+										lstX[k] = tX
+										lstY[k] = tY
+										lstN[k] = tN
+						dy = j + 1
+						break
+				if not seenbefore:
+					lstX[p] = ij3
+					lstY[p] = ij4
+					var bi := ij4 * W + ij3
+					if bi >= 0 and bi < bld.size():
+						lstN[p] = bld[bi]
+					else:
+						lstN[p] = 0
+					p += 1
+	var out := PackedStringArray()
+	for k in range(0, p):
+		out.append("%d,%d,%d" % [lstX[k], lstY[k], lstN[k]])
+	return ",".join(out)

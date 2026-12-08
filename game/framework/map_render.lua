@@ -134,11 +134,54 @@ function MapRender.buildingSort(x, y, mypic)
     local ymin=limitX(y-range,1,CC.MHeight-1)
     local ymax=limitX(y+range,1,CC.MHeight-1)
 
-    local tmpBuild=nil
-
+    -- 主角/船临时写进建筑层参与深度排序（两条路径共用）
     EngineAPI.map.setTile(x,y,2, Bit.band(mypic * 2, 0xFFFF))
     EngineAPI.map.setTile(x,y,3,x)
     EngineAPI.map.setTile(x,y,4,y)
+
+    -- **GDScript 快路径：引擎自己读地图文件**（2026-12-08）
+    --
+    -- Lua 版三重循环真机 465ms。让 Lua 拼 CSV 传过来反而更慢（793ms）。
+    -- 这一版**只传文件路径 + 视口参数**（约 100 字节），数据由 GDScript
+    -- 用 `decode_s16` 直接读三个 .002 文件并按路径缓存 —— **零搬运**。
+    do
+        local g = rawget(_G, "GODOT")
+        local fn = g and g["buildingsort_files"]
+        -- Callable 经 lua-gdextension 暴露给 Lua 是 userdata，不是 function
+        if (type(fn) == "function" or type(fn) == "userdata") and CC.MMapFile ~= nil then
+            local spec = table.concat({
+                CC.MMapFile[4], CC.MMapFile[5], CC.MMapFile[3],
+                string.format("%d,%d,%d,%d,%d", xmin, xmax, ymin, ymax, CC.MWidth),
+            }, "|")
+            local t0 = EngineAPI.time and EngineAPI.time.getTime and EngineAPI.time.getTime() or 0
+            local okc, csv = pcall(fn, spec)
+            local dbg = rawget(_G, "__GDB")
+            if dbg then
+                dbg.n = (dbg.n or 0) + 1
+                dbg.ms = (dbg.ms or 0) + ((EngineAPI.time and EngineAPI.time.getTime and EngineAPI.time.getTime() or 0) - t0)
+                dbg.ok = tostring(okc)
+                dbg.len = (type(csv) == "string") and #csv or -1
+            end
+            if okc and type(csv) == "string" then
+                local n3 = 0
+                for vx, vy, vn in csv:gmatch("(%-?%d+),(%-?%d+),(%-?%d+)") do
+                    local idxp = n3 + 1
+                    if buildList[idxp] == nil then buildList[idxp] = newBuilding() end
+                    buildList[idxp].x = tonumber(vx)
+                    buildList[idxp].y = tonumber(vy)
+                    buildList[idxp].num = tonumber(vn)
+                    n3 = n3 + 1
+                end
+                buildNumber = n3
+                EngineAPI.map.setTile(x,y,2,bak)
+                EngineAPI.map.setTile(x,y,3,bakx)
+                EngineAPI.map.setTile(x,y,4,baky)
+                return true
+            end
+        end
+    end
+
+    local tmpBuild=nil
 
     -- **把单列处理抽成可重复调用的闭包**（2026-12-08 分帧预加载）
     --
