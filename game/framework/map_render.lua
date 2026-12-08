@@ -140,11 +140,18 @@ function MapRender.buildingSort(x, y, mypic)
     EngineAPI.map.setTile(x,y,3,x)
     EngineAPI.map.setTile(x,y,4,y)
 
+    -- **把单列处理抽成可重复调用的闭包**（2026-12-08 分帧预加载）
+    --
+    -- 外层 `i`（x 列）循环有状态：`p`（已收集建筑数）与 `buildList` 跨列累积。
+    -- 抽成闭包后，`buildingSort` 可以一次跑完（正常绘制路径），
+    -- `buildingSortSlice` 也可以每次只跑若干列（小场景预加载路径）。
     local p = 0
     local seenbefore = false
-    for i=xmin,xmax do
+    local colJob = { i = xmin, p = 0, done = false }
+    local function sortColumn(i)
         local dy = ymin
-        for j=ymin,ymax do
+        do
+            for j=ymin,ymax do
             local ij3 = getMainTile(i,j,3)
             local ij4 = getMainTile(i,j,4)
             if ij3~=0 and ij4~=0 then
@@ -193,7 +200,12 @@ function MapRender.buildingSort(x, y, mypic)
                 end
             end
         end
+        end
+        colJob.p = p
     end
+
+    -- 正常绘制路径：一次跑完
+    for i=xmin,xmax do sortColumn(i) end
 
     buildNumber=p
     --Debug("BuildingSort: x=%d,y=%d, buildNumber=%d", x, y, buildNumber)
