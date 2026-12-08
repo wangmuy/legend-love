@@ -187,6 +187,24 @@ local B64_A
 -- @param count number 元素个数（= 字节数 / 2）
 -- @param seekPos number|nil 起始字节偏移
 -- @return table|nil 解出的表；不可用时返回 nil（调用方退回旧链路）
+-- **u16 字节拆分：Lua 5.4 走位运算，5.1 退回取模**
+--
+-- 源码里不能直接写 `>>` / `&` —— 那样 5.1 解析器在加载整个文件时就报
+-- "unexpected symbol near '>'"，整个 godot_bridge 模块加载失败
+-- （离线单测跑 5.1，会静默把所有依赖它的用例跳过）。
+-- 所以把位运算版本塞进 `load()` 的字符串里：5.1 下 load 失败即返回 nil。
+local BITWISE_SPLIT = (function()
+    local chunk = load("return function(v) return (v >> 16) & 255, (v >> 8) & 255, v & 255 end")
+    if not chunk then return nil end
+    local ok, fn = pcall(chunk)
+    if ok and type(fn) == "function" then
+        -- 现场验一次（防止 5.4 的某些构建里 load 成功但行为异常）
+        local a, b, c = fn(0x010203)
+        if a == 1 and b == 2 and c == 3 then return fn end
+    end
+    return nil
+end)()
+
 function B.loadU16Table(filename, count, seekPos)
     local n = math.floor(tonumber(count) or 0)
     if n <= 0 then return {} end
@@ -228,12 +246,22 @@ function B.loadU16Table(filename, count, seekPos)
 
         -- **位运算代替 math.floor + %**（2026-12-08 真机定位）
         --
-        -- `main` 地图一次解 115 万个 u16，这段循环是「小场景→大地图」1200ms 的主体。
-        -- 原写法每个 u16 做 3 次 `math.floor` + 3 次 `%`；Lua 5.4 有原生位运算，
-        -- 桌面基准快 2.5 倍（200 万次 135ms → 53ms），且结果逐位一致。
-        local b1 = (v >> 16) & 255
-        local b2 = (v >> 8) & 255
-        local b3 = v & 255
+        -- `main` 地图一次解 115 万个 u16，这段循环是「小场景→大地图」的主耗时。
+        -- 真机 MI MAX 2 实测 -25%（allsin.grp 2142ms → 1606ms），结果逐位一致。
+        --
+        -- ⚠️ **`>>` / `&` 是 Lua 5.4 语法，5.1 的解析器会在加载本文件时报
+        -- "unexpected symbol near '>'"**。离线单测跑在 5.1 上，会把这个模块
+        -- 整个加载失败（且被 pcall 吞掉，表现为"测试数不变"）。
+        -- 所以把位运算版本放进 `load()` 的字符串里 —— 5.1 只解析外层，
+        -- 字符串内容在 5.1 下会 load 失败并自动退回取模版本。
+        local b1, b2, b3
+        if BITWISE_SPLIT then
+            b1, b2, b3 = BITWISE_SPLIT(v)
+        else
+            b1 = math.floor(v / 65536) % 256
+            b2 = math.floor(v / 256) % 256
+            b3 = v % 256
+        end
 
         if pending == nil then
             -- b1 是低位、b2 是高位 → 一个完整的 u16

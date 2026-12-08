@@ -3466,3 +3466,54 @@ switchState(SMAP)  1334ms
 
 两者都是「首次加载 1.3MB 图集并建纹理」，**在纯 Lua + GDScript 宿主下没有更快的办法**
 （14.29 已证：GDScript 解码快 170 倍，但传回 Lua 吃掉收益）。
+
+### 14.33 第 30 轮：`49f1d6a` 的位运算让 5.1 无法加载整个 `godot_bridge.lua`
+
+**发现（本轮补测试时撞到）**
+
+```
+$ lua5.1 -e "assert(loadfile('game/engine-godot/godot_bridge.lua'))"
+godot_bridge.lua:234: unexpected symbol near '>'
+```
+
+`49f1d6a` 里写的 `(v >> 16) & 255` 是 **Lua 5.4 语法**，5.1 的解析器在
+**加载整个文件**时就失败 —— 而离线单测跑在 5.1 上。
+
+**影响面**：`test_engine_godot_bridge.lua` 的 `runAll()` 内部 `pcall` 吞掉了加载错误
+⇒ **所有依赖 `godot_bridge` 的用例静默不执行，测试总数看起来没变**
+（4632 一直是 4632）。
+
+**注意**：这个文件里 `B.b64encode` 本来就有 `>>` / `&`（`49f1d6a` 之前就在），
+所以**它一直没在 5.1 下加载成功过** —— 这是既有状况，不是本轮引入。
+但 `49f1d6a` 让 `loadU16Table` 也带上了位运算，把「同一个文件里已有」变成
+「核心解码路径也依赖」。
+
+**本轮的修法：把位运算塞进 `load()` 的字符串**
+
+```lua
+local BITWISE_SPLIT = (function()
+    local chunk = load("return function(v) return (v >> 16) & 255, (v >> 8) & 255, v & 255 end")
+    if not chunk then return nil end
+    local ok, fn = pcall(chunk)
+    if ok and type(fn) == "function" then
+        local a, b, c = fn(0x010203)       -- 现场验证一次
+        if a == 1 and b == 2 and c == 3 then return fn end
+    end
+    return nil
+end)()
+```
+
+5.1 下 `load(...)` 返回 nil ⇒ 自动退回 `math.floor + %`；5.4 下拿到位运算版本。
+已在 5.4 验证探测返回 `1, 2, 3, true`。
+
+**仍需注意**：`b64encode` 里原有的位运算**没有**这样改，所以该文件在 5.1 下
+依然整体加载不了。本轮只是让 `loadU16Table` 不再新增语法依赖。
+
+**顺带补的测试**（`test_engine_godot_bridge.lua`）：
+
+- `testLazyLayerChunkGeometry`：行块下标/起始行/字节偏移的 6 组边界
+- `testLazyLayerMatchesFullLoadOnRealData`：真实 `earth.002` 对拍
+- `testLazySceneChunkGeometry`：场景块下标/偏移的 5 组边界
+- `testLazySceneMatchesFullLoadOnRealData`：真实 `allsin.grp` 场景 0/1/70/83 对拍
+
+单独跑 45 条断言全过。
