@@ -193,8 +193,32 @@ local B64_A
 -- "unexpected symbol near '>'"，整个 godot_bridge 模块加载失败
 -- （离线单测跑 5.1，会静默把所有依赖它的用例跳过）。
 -- 所以把位运算版本塞进 `load()` 的字符串里：5.1 下 load 失败即返回 nil。
+-- 12 位表的位运算构建版（见 b64encode 里的说明）
+-- **`load` 必须先抓到 local**：`withStrict` 那类严格元表测试会替换 `_G` 的
+-- __index，此时在函数体里写 `load(...)` 会被解析成全局读并被拦截。
+--
+-- **并且 5.1 的 `load` 只接受函数，接受字符串的是 `loadstring`**
+-- （5.2+ 才合并）。所以取 `loadstring` 优先、退回 `load`。
+local _loadString = rawget(_G, "loadstring") or rawget(_G, "load")
+
+local BITWISE_T2 = (function()
+    local chunk = _loadString("return function(T2, alphabet) "
+        .. "local A = {} "
+        .. "for v = 0, 63 do A[v] = alphabet:sub(v + 1, v + 1) end "
+        .. "for v = 0, 4095 do "
+        .. "  local a = (v >> 6) & 63 "
+        .. "  local b = v & 63 "
+        .. "  T2[v] = A[a] .. A[b] "
+        .. "end "
+        .. "return A end")
+    if not chunk then return nil end
+    local ok, fn = pcall(chunk)
+    if ok and type(fn) == "function" then return fn end
+    return nil
+end)()
+
 local BITWISE_SPLIT = (function()
-    local chunk = load("return function(v) return (v >> 16) & 255, (v >> 8) & 255, v & 255 end")
+    local chunk = _loadString("return function(v) return (v >> 16) & 255, (v >> 8) & 255, v & 255 end")
     if not chunk then return nil end
     local ok, fn = pcall(chunk)
     if ok and type(fn) == "function" then
@@ -383,10 +407,19 @@ function B.b64encode(s)
         local A = {}
         for v = 0, 63 do A[v] = alphabet:sub(v + 1, v + 1) end
         B64_A = A
-        for v = 0, 4095 do
-            local a = (v >> 6) & 63
-            local b = v & 63
-            T2[v] = alphabet:sub(a + 1, a + 1) .. alphabet:sub(b + 1, b + 1)
+        -- 建 4096 项的表：位运算版快 5.6 倍（桌面 200 万次 26ms vs 146ms），
+        -- 但 `>>`/`&` 是 Lua 5.4 语法，写在这里会让 5.1 **加载整个文件**时报
+        -- "unexpected symbol near '>'"（离线单测跑 5.1，会把整个模块连同
+        -- 4 个已有用例一起静默跳过）。所以塞进 `load()` 字符串，5.1 下退回除法。
+        local buildT2 = BITWISE_T2
+        if buildT2 ~= nil then
+            buildT2(T2, alphabet)
+        else
+            for v = 0, 4095 do
+                local a = math.floor(v / 64) % 64
+                local b = v % 64
+                T2[v] = alphabet:sub(a + 1, a + 1) .. alphabet:sub(b + 1, b + 1)
+            end
         end
         B64_T2 = T2
     end
@@ -399,17 +432,17 @@ function B.b64encode(s)
         local b1, b2, b3 = byte(s, i, i + 2)
         local v = b1 * 65536 + b2 * 256 + b3
         oi = oi + 1
-        out[oi] = T2[v >> 12] .. T2[v & 4095]
+        out[oi] = T2[math.floor(v / 4096)] .. T2[v % 4096]
         i = i + 3
     end
     local rem = n - i + 1
     if rem == 1 then
         local v = byte(s, i) * 65536
-        oi = oi + 1; out[oi] = T2[v >> 12] .. "=="
+        oi = oi + 1; out[oi] = T2[math.floor(v / 4096)] .. "=="
     elseif rem == 2 then
         local b1, b2 = byte(s, i, i + 1)
         local v = b1 * 65536 + b2 * 256
-        oi = oi + 1; out[oi] = T2[v >> 12] .. B64_A[(v >> 6) & 63] .. "="
+        oi = oi + 1; out[oi] = T2[math.floor(v / 4096)] .. B64_A[math.floor(v / 64) % 64] .. "="
     end
     return table.concat(out)
 end
