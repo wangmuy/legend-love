@@ -1846,11 +1846,75 @@ local function build(bridge, sh)
     -- @param kind string "scene" | "main"
     -- @param ... 与 MR.drawScene / MR.drawMain 同参
     -- @return boolean
+    --- 主地图预热：只把可见区域用到的图集帧纹理建好
+    --
+    -- 见 `M.warmup` 里 kind=="main" 的注释：`drawMain` 在 `drawLoop==false` 时
+    -- 一像素都画不出来，只是空跑 7848 次五层嵌套调用（368ms）。
+    -- 真正有价值的副作用只有 `getHandle`（首次解码 RLE + 建纹理）。
+    --
+    -- @param x, y number 主角地图坐标
+    -- @return boolean
+    local function prewarmMainTiles(x, y)
+        local EA = rawget(_G, "EngineAPI")
+        if EA == nil or EA.sprite == nil or EA.map == nil then return false end
+        local okSA, SA = pcall(require, "framework.sprite_atlas")
+        if not okSA or SA == nil or type(SA.getHandle) ~= "function" then return false end
+        local CONFIG = rawget(_G, "CONFIG") or {}
+        local CC = rawget(_G, "CC") or {}
+        local xs, ys = CONFIG.XScale or 18, CONFIG.YScale or 9
+        local w, h = CONFIG.Width or 1024, CONFIG.Height or 768
+        -- 与 drawMain 相同的循环参数（保证预热的正是绘制会用到的帧）
+        local function cdiv(a, b)
+            local q = a / b
+            return q < 0 and math.ceil(q) or math.floor(q)
+        end
+        local istart = cdiv(0 - math.floor(w / 2), 2 * xs) - 1 - (CONFIG.MMapAddX or 2)
+        local iend = cdiv(0 + w - math.floor(w / 2), 2 * xs) + 1 + (CONFIG.MMapAddX or 2)
+        local jstart = cdiv(0 - math.floor(h / 2), 2 * ys) - 1
+        local jend = cdiv(0 + h - math.floor(h / 2), 2 * ys) + 1
+        local MWidth, MHeight = CC.MWidth or 480, CC.MHeight or 480
+        local getTile = EA.map.getTile
+        local seen = {}
+        local made = 0
+        for j = 0, 2 * jend - 2 * jstart + (CONFIG.MMapAddY or 18) do
+            for i = istart, iend do
+                local i1 = i + math.floor(j / 2) + jstart
+                local j1 = -i + math.floor(j / 2) + j % 2 + jstart
+                local gx, gy = x + i1, y + j1
+                if gx >= 0 and gx < MWidth and gy >= 0 and gy < MHeight then
+                    local p0 = getTile(gx, gy, 0)
+                    if p0 > 0 and not seen[p0] then
+                        seen[p0] = true
+                        if SA.getHandle(0, p0) ~= nil then made = made + 1 end
+                    end
+                    local p1 = getTile(gx, gy, 1)
+                    if p1 > 0 and not seen[p1] then
+                        seen[p1] = true
+                        if SA.getHandle(0, p1) ~= nil then made = made + 1 end
+                    end
+                end
+            end
+        end
+        return made > 0
+    end
+
     function M.warmup(kind, ...)
         local MR = mapRender()
         if kind == "main" then
-            if type(MR.drawMain) ~= "function" then return false end
-            MR.drawMain(...)
+            -- **主地图预热：只预建图集纹理，不跑 drawMain 的绘制循环**（2026-12-08）
+            --
+            -- 原来这里直接调 `MR.drawMain(...)`。但 warmup 是在 `_draw()` 之外
+            -- 被调用的 —— `shared.drawLoop == false`，于是循环里的每一次
+            -- `drawTile → SA.draw → getHandle → drawHandle → drawTexture`
+            -- 都会在 `drawTexture` 的第一行 `if shared.drawLoop ~= true then
+            -- return false end` 直接弹回。**3924 格 × 2 层 × 5 层嵌套调用，
+            -- 一个像素都没画，却要花 368ms**（真机 MI MAX 2 实测）。
+            --
+            -- drawMain 里唯一有副作用、值得提前做的只有 `getHandle`
+            -- （首次访问某 picnum 会解 RLE 并建纹理）。所以这里只遍历
+            -- 可见区域的 picnum 调 getHandle，跳过坐标计算与绘制调用。
+            local x, y = ...
+            return prewarmMainTiles(x, y)
         elseif kind == "battle" then
             -- **战斗预热**：直接调 `MR.drawBattle`（不经过 `M.drawBattle` 的
             -- drawLoop 守卫）。SpriteAtlas 的解码/建纹理、以及
