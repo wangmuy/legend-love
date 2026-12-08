@@ -3430,3 +3430,39 @@ GDScript 取值 —— 但那就是 14.28 说的「热的逐格回调」，每�
 仍在。下一轮要在这三块里继续拆。**
 
 **本轮未改代码**（只加了临时计时探针，已清理）。
+
+### 14.32 第 29 轮：`switchState(SMAP)` 1334ms 拆解
+
+真机 MI MAX 2：
+
+```
+[SM] Init_SMap      316ms
+[SM] warmup(scene) 1017ms   ← 大头
+switchState(SMAP)  1334ms
+```
+
+`M.warmup` 的 `else` 分支直接调 `MR.drawScene(...)` —— **整屏直绘一次场景**
+（`shared.drawLoop == false`，画了不上屏，但 SpriteAtlas 的 sheet 解码/建纹理
+与 `MapCache` 的 CPU 合成都照常完成）。
+
+**这是「搬家」不是「减少」**：`game_states.lua` 的注释写明，若不预热，
+首个 `drawScene` 才加载 sheet（Godot ~340ms 起步、冷盘秒级），
+时间制动画会跳帧 —— 所以预热是**正确的设计**，不能删。
+
+**本会话在加载耗时上的完整改善**
+
+| 路径 | 改前 | 改后 |
+|---|---|---|
+| 「新开始→属性菜单」LoadRecord | 2592ms | **447ms**（`fcb92d5`） |
+| 「小场景→大地图」切图 | 3487ms | **1444ms**（`9c07587` + `e6b05b9`） |
+| 招式动画 max | 867ms | **115ms**（`e4a60d4`） |
+| 招式动画 p90 | 25.28ms | **18.40ms** |
+| 云层 decode | 1929ms | **54ms**（`ae9e511`） |
+
+**剩余两项的性质**
+
+- `switchState(SMAP)` 的 1017ms：场景图集首次加载 —— **必要成本**，只是被提前
+- `switchState(MMAP)` 的 1074ms：同上（主地图图集首次加载）
+
+两者都是「首次加载 1.3MB 图集并建纹理」，**在纯 Lua + GDScript 宿主下没有更快的办法**
+（14.29 已证：GDScript 解码快 170 倍，但传回 Lua 吃掉收益）。
