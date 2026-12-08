@@ -1729,7 +1729,9 @@ local function build(bridge, sh)
             -- 直接写 `sp` 会被编译成**全局读**，严格全局模式下抛
             -- "attempt read to undeclared variable sp" ⇒ **整个 flag=0 绘制
             -- 被中断 ⇒ 战斗画面全黑**（2026-12-09 用户实测「第 2 轮起全屏变黑」）。
-            local sp = EA and EA.sprite
+            local sp = nil
+            local eapi = rawget(_G, "EngineAPI")
+            if eapi ~= nil then sp = eapi.sprite end
             if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil
                     and AnimSplit.w == w and AnimSplit.h == h then
                 drawCachedBattleGround(MR, x, y)
