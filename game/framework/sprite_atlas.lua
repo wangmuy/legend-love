@@ -43,7 +43,8 @@ local SpriteAtlas = {}
 --   archiveId 是**散布在业务逻辑里的常量**（2 = 物品档案，0 = 主地图）。
 --   一次性改成对象传递会动 9 处 war_async + 2 处 item_async，
 --   风险大于收益。所以保留数字 id，但**解析归 framework**。
-local atlases = {}
+local atlases = {}      -- 组合键 "id|idxFile" -> atlas（主地图与各小场景可共存）
+local active = {}       -- atlasId -> 当前活跃的 atlas（按 atlasId 访问的老代码走这里）
 
 -- ---------------------------------------------------------------------------
 -- 档案加载
@@ -233,11 +234,29 @@ function SpriteAtlas.load(atlasId, opts)
         return nil
     end
 
+    -- **同文件已加载 → 直接复用**（2026-12-08 真机定位）
+    --
+    -- `GAME_MMAP.enter` 每次进主地图都调 `Init_MMap()` → `LoadArchiveBoth(...)`
+    -- → 本函数，此前每次都重读 1.57MB 的 mmap.grp + 34.9KB idx、
+    -- 重建 8700 帧索引 —— 真机 MI MAX 2 实测 **354ms**，读的却是同一份没变的文件。
+    --
+    -- **键必须是 `atlasId|idxFile` 的组合**：主地图与所有小场景**共用 atlasId 0**
+    -- （见 framework/jymap 的 LoadArchiveBoth 调用），若只按 atlasId 存，
+    -- 两者会轮流把对方挤掉 ⇒ 每进一次主地图都要重读一次（实测 1431/1460ms 无改善）。
+    -- 组合键让「主地图图集」与「当前小场景图集」共存，代价是多占 1.57MB 内存。
+    local key = atlasId .. "|" .. opts.idxFile
+    local hit = atlases[key]
+    if hit ~= nil then
+        active[atlasId] = hit
+        return hit
+    end
+
     -- **优先 PNG 图集**（REQ-PA-001）：命中且指纹一致 → 不读 .idx/.grp，
     -- 帧纹理来自图集 PNG 的子区域；未命中 → 走下面的 RLE 老路。
     local pngAtlas = tryLoadPngAtlas(atlasId, opts)
     if pngAtlas then
-        atlases[atlasId] = pngAtlas
+        atlases[key] = pngAtlas
+        active[atlasId] = pngAtlas
         return pngAtlas
     end
 
@@ -273,7 +292,8 @@ function SpriteAtlas.load(atlasId, opts)
         meta        = {},        -- handleId -> { w, h, xoff, yoff }
         frameCount  = #offsets - 1,
     }
-    atlases[atlasId] = atlas
+    atlases[key] = atlas
+    active[atlasId] = atlas
     return atlas
 end
 
@@ -308,24 +328,26 @@ function SpriteAtlas._injectForTest(atlasId, atlas)
     if type(atlasId) ~= "number" or type(atlas) ~= "table" then return false end
     atlas.cache = atlas.cache or {}
     atlas.meta = atlas.meta or {}
-    atlases[atlasId] = atlas
+    atlases[atlasId .. "|" .. tostring(atlas.idxFile or "")] = atlas
+    active[atlasId] = atlas
     return true
 end
 
 --- 取一个已加载的档案
 -- @return table|nil
 function SpriteAtlas.get(atlasId)
-    return atlases[atlasId]
+    return active[atlasId]
 end
 
 --- 卸载档案（释放纹理引用）
 function SpriteAtlas.unload(atlasId)
-    atlases[atlasId] = nil
+    active[atlasId] = nil
 end
 
 --- 清空全部档案（测试 / 场景重置用）
 function SpriteAtlas.clear()
     atlases = {}
+    active = {}
 end
 
 -- ---------------------------------------------------------------------------
@@ -389,7 +411,7 @@ end
 -- @param atlasId number
 -- @return number 本次成功加载的 sheet 数
 function SpriteAtlas.preloadSheets(atlasId)
-    local atlas = atlases[atlasId]
+    local atlas = active[atlasId]
     if not atlas or not atlas.pngMode then return 0 end
     if type(atlas.manifest) ~= "table" or type(atlas.manifest.sheets) ~= "table" then
         return 0
@@ -423,7 +445,7 @@ function SpriteAtlas.preloadSheets(atlasId)
 end
 
 function SpriteAtlas.getHandle(atlasId, frameId)
-    local atlas = atlases[atlasId]
+    local atlas = active[atlasId]
     if not atlas then return nil end
 
     -- PNG 图集模式：子区域句柄，不走 RLE 解码
@@ -498,7 +520,7 @@ end
 --
 -- @return table|nil { w=, h=, xoff=, yoff= }
 function SpriteAtlas.getMeta(atlasId, frameId)
-    local atlas = atlases[atlasId]
+    local atlas = active[atlasId]
     if not atlas then return nil end
     local slot = frameToSlot(frameId)
     if not slot then return nil end
