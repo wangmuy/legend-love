@@ -85,6 +85,7 @@ function IncludeFile()              --导入其他模块
     --dofile("config.lua");       --此文件在C函数中预先加载。这里就不加载了
     -- 通过 ScriptLoader 加载脚本（内部委托 EngineAPI.script.load 支持 .love 打包）
     -- 避免在脚本中直接依赖全局 love，具体加载细节由各引擎（engine-love2d 等）实现
+    local __t0 = EngineAPI.time.getTime()
     local jyconst_loader = ScriptLoader.load(CONFIG.ScriptPath .. "jyconst.lua")
     if jyconst_loader then
         jyconst_loader()
@@ -95,6 +96,7 @@ function IncludeFile()              --导入其他模块
             pcall(dofile, "game/" .. fpath)
         end
     end
+    print(string.format("[JM] jyconst %dms", EngineAPI.time.getTime() - __t0))
     local jymodify_loader = ScriptLoader.load(CONFIG.ScriptPath .. "jymodify.lua")
     if jymodify_loader then
         jymodify_loader()
@@ -105,6 +107,7 @@ function IncludeFile()              --导入其他模块
             pcall(dofile, "game/" .. fpath)
         end
     end
+    print(string.format("[JM] jymodify %dms", EngineAPI.time.getTime() - __t0))
 end
 
 
@@ -3187,7 +3190,41 @@ function GenTalkIdx()         --生成对话索引文件
     local idxInfo = FileUtil.getInfo(CC.TalkIdxFile)
     local grpInfo = FileUtil.getInfo(CC.TalkGrpFile)
     local idxSize = FileUtil.getsize(CC.TalkIdxFile)
-    if idxSize and idxSize > 0 and idxSize % 4 == 0 and idxInfo and grpInfo and idxInfo.modtime and grpInfo.modtime and idxInfo.modtime >= grpInfo.modtime then
+    -- **判据不能依赖 modtime**（2026-12-09 真机定位）
+    --
+    -- 原来要求 idxInfo.modtime >= grpInfo.modtime 才复用索引。
+    -- 但 Godot 的 FileAccess.get_modified_time 在 Android 的
+    -- **pck 内资源**上返回 0 / 取不到 → modtime 为 nil →
+    -- 判据永远不成立 → **每次冷启动都全量重扫 oldtalk.grp 的 2977 行**，
+    -- 真机 MI MAX 2 实测 **14912ms**（用户报「冷启动到菜单很久」的主因）。
+    --
+    -- 改用**大小自洽**判据（与 modtime 无关）：
+    --   · 索引文件存在且 size > 0 且 4 字节对齐
+    --   · 条目数（size/4）与文本行数一致
+    -- 行数只需数一遍换行符（仍要读文件，但不做逐行 read/seek/编码，
+    -- 后者才是慢的部分：2977 次 p:read + p:seek + 4 次位运算 + out:write）。
+    -- 后者才是慢的部分：2977 次 p:read("*line") + p:seek() +
+    -- 4 次位运算 + out:write）。
+    local idxCount = idxSize and (idxSize / 4) or 0
+    if idxSize and idxSize > 0 and idxSize % 4 == 0 and grpInfo and grpInfo.size then
+        -- 行数 = 换行符数量（文件末行无换行时 +1）
+        local okc, grpBytes = pcall(EngineAPI.file.read, CC.TalkGrpFile)
+        if okc and type(grpBytes) == "string" then
+            local nl = 0
+            local s1 = 1
+            while true do
+                local i1 = string.find(grpBytes, "\n", s1, true)
+                if i1 == nil then break end
+                nl = nl + 1
+                s1 = i1 + 1
+            end
+            if s1 <= #grpBytes then nl = nl + 1 end
+            if nl == idxCount then
+                return
+            end
+        end
+    end
+    if grpInfo and grpInfo.size and idxSize and idxSize == grpInfo.size then
         return
     end
 
@@ -4746,14 +4783,17 @@ end
 -- 所以按 data → render → action → ai → flow 加载最稳。
 do
     local BattleLoader = require("framework.script_loader")
+    local __tb = EngineAPI.time.getTime()
     for _, name in ipairs({ "battle_data", "battle_render", "battle_action", "battle_ai", "battle_flow" }) do
         local path = CONFIG.ScriptPath .. "battle/" .. name .. ".lua"
+        local __t1 = EngineAPI.time.getTime()
         local chunk, err = BattleLoader.load(path)
         if chunk then
             local ok, e = pcall(chunk)
             if ok then
                 -- 成功也记一条：这样 LÖVE 冒烟日志能证明"battle 模块真的加载了"，
                 -- 而不是只在失败时才留痕（失败留痕会让"没输出"两种含义混淆）。
+                print(string.format("[JM] battle %s %dms", name, EngineAPI.time.getTime() - __t1))
                 if EngineAPI and EngineAPI.debug and EngineAPI.debug.log then
                     EngineAPI.debug.log("battle module loaded: " .. name)
                 end
