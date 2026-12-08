@@ -1856,6 +1856,13 @@ local function build(bridge, sh)
     -- @param x, y number 主角地图坐标
     -- @return boolean
     local function prewarmMainTiles(x, y)
+        -- **幂等**：同一坐标预热过就直接返回（图集纹理已建好且不随场景卸载）
+        --
+        -- `SpriteAtlas` 的 cache 没有生产代码清理（只有测试用 `clear()`），
+        -- 所以同一坐标的第二次预热没有任何新工作可做。
+        if prewarmMainLastX == x and prewarmMainLastY == y then
+            return true
+        end
         local EA = rawget(_G, "EngineAPI")
         if EA == nil or EA.sprite == nil or EA.map == nil then return false end
         local okSA, SA = pcall(require, "framework.sprite_atlas")
