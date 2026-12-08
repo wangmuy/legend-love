@@ -36,6 +36,7 @@ local T = {
     mmap_depth = require("tests.unit.test_mmap_depth"),
     cloud = require("tests.unit.test_cloud"),
     session_fixes = require("tests.unit.test_session_fixes"),
+    lazy_loading = require("tests.unit.test_lazy_loading"),
     version_compat = require("tests.unit.test_version_compat"),
     settings = require("tests.unit.test_settings"),
     settings_store = require("tests.unit.test_settings_store"),
@@ -478,6 +479,17 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + sfStats.passed
     totalStats.failed = totalStats.failed + sfStats.failed
     allPassed = allPassed and sfResult
+
+    print("\n" .. string.rep("-", 60))
+    print("运行懒加载分块几何 + 真实数据对拍...")
+    print(string.rep("-", 60))
+    TestHelper.resetCounts()
+    local llResult = T.lazy_loading.runAll()
+    local llStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + llStats.total
+    totalStats.passed = totalStats.passed + llStats.passed
+    totalStats.failed = totalStats.failed + llStats.failed
+    allPassed = allPassed and llResult
 
     print("\n" .. string.rep("-", 60))
     print("运行跨版本兼容性测试...")
