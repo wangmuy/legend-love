@@ -764,7 +764,12 @@ func _bs_load_layer(path: String) -> PackedInt32Array:
 	_bs_cache[path] = out
 	return out
 
-## spec = "buildx路径|buildy路径|building路径|xmin,xmax,ymin,ymax,W"
+## spec = "buildx路径|buildy路径|building路径|xmin,xmax,ymin,ymax,W|px,py,pic"
+##
+## 最后一节 px,py,pic 是**主角/船**：原版把主角临时写进建筑层参与同一份深度排序
+## （拆出去单独画会导致「走到大山背后整块露出来」，commit 2c8a644 的回归）。
+## GDScript 读的是**磁盘文件**，看不到 Lua 侧 `setTile` 写进内存的主角格 ——
+## 所以必须由 Lua 把主角位置显式传进来，这里当作一个建筑格处理。
 func _buildingsort_files(spec: String) -> String:
 	var parts := spec.split("|")
 	if parts.size() < 4:
@@ -777,6 +782,16 @@ func _buildingsort_files(spec: String) -> String:
 	var vp := parts[3].split(",")
 	if vp.size() < 5:
 		return ""
+	# 主角（可选）：px,py,pic —— 与 Lua 侧 setTile(x,y,3,x)/setTile(x,y,4,y) 等价
+	var ppx := -1
+	var ppy := -1
+	var ppic := 0
+	if parts.size() >= 5:
+		var pp := parts[4].split(",")
+		if pp.size() >= 3:
+			ppx = int(pp[0])
+			ppy = int(pp[1])
+			ppic = int(pp[2])
 	var xmin := int(vp[0])
 	var xmax := int(vp[1])
 	var ymin := int(vp[2])
@@ -794,6 +809,12 @@ func _buildingsort_files(spec: String) -> String:
 				continue
 			var ij3 := bx[idx]
 			var ij4 := by[idx]
+			# **主角格覆盖**：与 Lua 侧 setTile(x,y,3,x)/setTile(x,y,4,y) 同语义。
+			# 不覆盖的话主角不在 buildList 里 → 大地图上「隐身」（2026-12-09 用户实测）。
+			var isPlayer := (ppx >= 0 and i == ppx and j == ppy)
+			if isPlayer:
+				ij3 = ppx
+				ij4 = ppy
 			if ij3 != 0 and ij4 != 0:
 				var seenbefore := false
 				for k in range(0, p):
@@ -825,11 +846,14 @@ func _buildingsort_files(spec: String) -> String:
 				if not seenbefore:
 					lstX[p] = ij3
 					lstY[p] = ij4
-					var bi := ij4 * W + ij3
-					if bi >= 0 and bi < bld.size():
-						lstN[p] = bld[bi]
+					if isPlayer:
+						lstN[p] = ppic * 2
 					else:
-						lstN[p] = 0
+						var bi := ij4 * W + ij3
+						if bi >= 0 and bi < bld.size():
+							lstN[p] = bld[bi]
+						else:
+							lstN[p] = 0
 					p += 1
 	var out := PackedStringArray()
 	for k in range(0, p):

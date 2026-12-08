@@ -149,9 +149,14 @@ function MapRender.buildingSort(x, y, mypic)
         local fn = g and g["buildingsort_files"]
         -- Callable 经 lua-gdextension 暴露给 Lua 是 userdata，不是 function
         if (type(fn) == "function" or type(fn) == "userdata") and CC.MMapFile ~= nil then
+            -- **主角必须显式传进去**（2026-12-09 用户实测「走大地图主角隐身」）：
+            -- GDScript 读的是磁盘上的 .002，看不到上面 setTile 写进内存的主角格。
+            -- 不传的话主角不在 buildList 里 → 画不出来 = 隐身。
+            -- 传原始 mypic，GDScript 内部按 `pic*2` 换算（与 drawTile 的编号约定一致）。
             local spec = table.concat({
                 CC.MMapFile[4], CC.MMapFile[5], CC.MMapFile[3],
                 string.format("%d,%d,%d,%d,%d", xmin, xmax, ymin, ymax, CC.MWidth),
+                string.format("%d,%d,%d", x, y, mypic or 0),
             }, "|")
             local t0 = EngineAPI.time and EngineAPI.time.getTime and EngineAPI.time.getTime() or 0
             local okc, csv = pcall(fn, spec)
