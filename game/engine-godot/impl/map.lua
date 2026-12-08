@@ -1724,6 +1724,12 @@ local function build(bridge, sh)
             --
             -- 注意 `drawBattleOverlay` **不画地面**（`map_render.lua:632`
             -- 的 `if part ~= "overlay"`），所以地面必须由 `drawCachedBattleGround` 提供。
+            -- **`sp` 必须在这里重新取**：上面的 `local sp` 属于
+            -- `drawCachedBattleAnim` 的作用域，本分支看不到它。
+            -- 直接写 `sp` 会被编译成**全局读**，严格全局模式下抛
+            -- "attempt read to undeclared variable sp" ⇒ **整个 flag=0 绘制
+            -- 被中断 ⇒ 战斗画面全黑**（2026-12-09 用户实测「第 2 轮起全屏变黑」）。
+            local sp = EA and EA.sprite
             if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil
                     and AnimSplit.w == w and AnimSplit.h == h then
                 drawCachedBattleGround(MR, x, y)
