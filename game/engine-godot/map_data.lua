@@ -306,17 +306,68 @@ end
 -- @param earthFile, surfaceFile, buildingFile, buildXFile, buildYFile string
 -- @param width, height number
 -- @param x, y number 初始坐标（未使用）
+-- ---------------------------------------------------------------------------
+-- 主地图懒加载（按行块）
+-- ---------------------------------------------------------------------------
+--
+-- 主地图 5 层 × 480×480 = 115 万 u16。一次解完真机要 ~1050ms（`49f1d6a` 之后
+-- 仍是纯 Lua 的 base64 解码），而一屏只看得见约 40 行。
+--
+-- `lazyLayer` 返回一张**空表 + __index**：首次读到某格时，把该格所在的
+-- **行块**（`MAIN_ROW_CHUNK` 行 × 全宽）整体解出来写进表，此后所有访问
+-- 都命中真值 —— 热路径（每帧 3 万次 `getTile`）不受影响。
+--
+-- 越界（x/y 超出 [0,W)×[0,H)）直接返回 0，与 `getMMap` 的越界语义一致。
+local MAIN_ROW_CHUNK = 64
+
+local function lazyLayer(filename, w, h)
+    local tbl = {}
+    local loaded = {}          -- chunkIndex → true
+    local count = w * h
+    return setmetatable(tbl, {
+        __index = function(t, k)
+            -- k 是 1 基下标；换算成 y，找到所在行块
+            if type(k) ~= "number" or k < 1 or k > count then return 0 end
+            local y = math.floor((k - 1) / w)
+            local ci = math.floor(y / MAIN_ROW_CHUNK)
+            if not loaded[ci] then
+                loaded[ci] = true
+                local y0 = ci * MAIN_ROW_CHUNK
+                local rows = math.min(MAIN_ROW_CHUNK, h - y0)
+                local n = rows * w
+                local chunk = loadTable16(filename, n, y0 * w * 2)
+                local base = y0 * w
+                for i = 1, n do t[base + i] = chunk[i] or 0 end
+            end
+            local v = rawget(t, k)
+            if v == nil then return 0 end
+            return v
+        end,
+    })
+end
+
 function M.loadMain(earthFile, surfaceFile, buildingFile, buildXFile, buildYFile,
                     width, height, x, y)
     mainW = dimOf(width, "MWidth")
     mainH = dimOf(height, "MHeight")
     local size = mainW * mainH
 
-    mmap.earth    = loadTable16(earthFile,    size)
-    mmap.surface  = loadTable16(surfaceFile,  size)
-    mmap.building = loadTable16(buildingFile, size)
-    mmap.buildx   = loadTable16(buildXFile,   size)
-    mmap.buildy   = loadTable16(buildYFile,   size)
+    -- **按行块懒加载**（2026-12-08，用户提的「只加载视图内的部分」）
+    --
+    -- 原来 5 层一次解 115 万个 u16，真机 MI MAX 2 实测 ~1050ms —— 全算在
+    -- 「小场景→大地图」的等待里。而主地图一屏只看得见约 40 行。
+    --
+    -- 改成：`mmap.<layer>` 是**空表**，metatable 的 `__index` 在首次访问某格时
+    -- 解出**该格所在的行块**（`MAIN_ROW_CHUNK` 行），填进表里再返回。
+    -- 之后所有访问都命中已填的真值 —— 热路径仍然是「一次表索引」。
+    --
+    -- ⚠️ **必须 `pairs` 已填内容时跳过洞**：`MAIN_LAYERS` 被 `setTile` 直接写，
+    -- 懒表也要能接受写入（写过的格就是真值，不再触发 __index）。
+    mmap.earth    = lazyLayer(earthFile,    mainW, mainH)
+    mmap.surface  = lazyLayer(surfaceFile,  mainW, mainH)
+    mmap.building = lazyLayer(buildingFile, mainW, mainH)
+    mmap.buildx   = lazyLayer(buildXFile,   mainW, mainH)
+    mmap.buildy   = lazyLayer(buildYFile,   mainW, mainH)
 
     -- 同步热路径数组（0-based = flag 值）
     MAIN_LAYERS[0] = mmap.earth
