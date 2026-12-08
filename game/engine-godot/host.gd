@@ -293,6 +293,7 @@ func _run_game() -> void:
 			g["cache_surface"] = _cache_surface
 			g["cache_render"] = _cache_render
 			g["buildingsort_files"] = _buildingsort_files
+			g["decode_rle_frame"] = _decode_rle_frame
 			print("[host] buildingsort_files=", typeof(_buildingsort_files))
 
 # ---------------------------------------------------------------------------
@@ -833,3 +834,134 @@ func _buildingsort_files(spec: String) -> String:
 	for k in range(0, p):
 		out.append("%d,%d,%d" % [lstX[k], lstY[k], lstN[k]])
 	return ",".join(out)
+
+# ---------------------------------------------------------------------------
+# 图集帧解码（sprite_atlas.decodeFrame 的 GDScript 版）
+# ---------------------------------------------------------------------------
+#
+# **为什么**（2026-12-08 真机定位）：`warmup("main")` 390ms 里绝大部分是
+# **642 种地形帧的首次 RLE 解码**（earth 461 种 + surface 181 种）。桌面实测
+# 解 642 帧要 56ms，真机 ARM 无 JIT 约 7~10 倍 ⇒ 390~560ms。
+#
+# GDScript 解字节比 Lua 快 10~170 倍（第 14.29 轮：解 103 万 u16 只 9ms）。
+# 输入仍是**文件路径**（零搬运），输出是 RGBA（PackedByteArray）。
+#
+# RLE 格式（与 framework/sprite_decoder.lua 的 decodeRLE 逐字一致）：
+#   帧头 8 字节：w(u16) h(u16) xoff(i16) yoff(i16)
+#   然后每行：count(u8)，接着 count 个 "trans(u8) solid(u8) c1..cSolid" 三元组
+#   trans = 透明像素数，solid = 实心像素数，随后 solid 个调色板色号
+var _atlas_cache: Dictionary = {}
+
+func _atlas_frames(grpPath: String, idxPath: String) -> Array:
+	var key := grpPath + "|" + idxPath
+	if _atlas_cache.has(key):
+		return _atlas_cache[key]
+	var out := []
+	var fi := FileAccess.open(_res(idxPath), FileAccess.READ)
+	var fg := FileAccess.open(_res(grpPath), FileAccess.READ)
+	if fi == null or fg == null:
+		_atlas_cache[key] = out
+		return out
+	var idx := fi.get_buffer(fi.get_length())
+	var grp := fg.get_buffer(fg.get_length())
+	# offsets[0] = 0，随后每 4 字节一个小端 u32（钳制到 grp 长度）
+	var offs := PackedInt32Array()
+	offs.resize(idx.size() / 4 + 1)
+	offs[0] = 0
+	var grpLen := grp.size()
+	var n := idx.size() / 4
+	for i in range(n):
+		var o := i * 4
+		var v := int(idx[o]) | (int(idx[o + 1]) << 8) | (int(idx[o + 2]) << 16) | (int(idx[o + 3]) << 24)
+		if v > grpLen:
+			v = grpLen
+		offs[i + 1] = v
+	out = [grp, offs]
+	_atlas_cache[key] = out
+	return out
+
+func _res(p: String) -> String:
+	if p.begins_with("res://") or p.begins_with("user://") or p.begins_with("content://") or p.begins_with("/"):
+		return p
+	return "res://" + p
+
+## 解一帧 RLE；返回 [w, h, xoff, yoff, PackedByteArray rgba]；失败返回空数组
+## spec = "grpPath|idxPath|slot(0基)|palettePath"
+func _decode_rle_frame(spec: String) -> Array:
+	var p := spec.split("|")
+	if p.size() < 4:
+		return []
+	var fa := _atlas_frames(p[0], p[1])
+	if fa.size() < 2:
+		return []
+	var grp: PackedByteArray = fa[0]
+	var offs: PackedInt32Array = fa[1]
+	var slot := int(p[2])          # 0 基
+	if slot < 0 or slot + 1 >= offs.size():
+		return []
+	var s := offs[slot]
+	var e := offs[slot + 1]
+	if e <= s or s < 0 or e > grp.size():
+		return []
+	# 调色板：256 × RGB
+	var pal := PackedByteArray()
+	pal.resize(256 * 3)
+	var fc := FileAccess.open(_res(p[3]), FileAccess.READ)
+	if fc == null:
+		return []
+	var col := fc.get_buffer(fc.get_length())
+	fc.close()
+	for i in range(min(256 * 3, col.size())):
+		pal[i] = col[i]
+	if e - s < 8:
+		return []
+	var w := int(grp[s]) | (int(grp[s + 1]) << 8)
+	var h := int(grp[s + 2]) | (int(grp[s + 3]) << 8)
+	var xoff := _s16(grp[s + 4] | (grp[s + 5] << 8))
+	var yoff := _s16(grp[s + 6] | (grp[s + 7] << 8))
+	if w <= 0 or h <= 0 or w > 4096 or h > 4096:
+		return []
+	var total := w * h * 4
+	var rgba := PackedByteArray()
+	rgba.resize(total)            # 默认全 0（透明）
+	var pos := s + 8
+	var outIdx := 0
+	for y in range(h):
+		if pos >= e:
+			break
+		var count := int(grp[pos])
+		pos += 1
+		var x := 0
+		var consumed := 0
+		while consumed < count and pos < e:
+			var trans := int(grp[pos]); pos += 1; consumed += 1
+			if trans > 0:
+				outIdx += trans * 4
+				x += trans
+			if pos >= e:
+				break
+			var solid := int(grp[pos]); pos += 1; consumed += 1
+			for _k in range(solid):
+				if pos >= e:
+					break
+				var ci := int(grp[pos]); pos += 1; consumed += 1
+				if outIdx + 3 < total:
+					rgba[outIdx] = pal[ci * 3]
+					rgba[outIdx + 1] = pal[ci * 3 + 1]
+					rgba[outIdx + 2] = pal[ci * 3 + 2]
+					rgba[outIdx + 3] = 255
+				outIdx += 4
+				x += 1
+		# 行尾对齐
+		if x < w:
+			outIdx += (w - x) * 4
+	if outIdx > total:
+		rgba.resize(total)
+	elif outIdx < total:
+		rgba.resize(outIdx)
+	return [w, h, xoff, yoff, rgba]
+
+func _s16(v: int) -> int:
+	if v > 32767:
+		return v - 65536
+	return v
