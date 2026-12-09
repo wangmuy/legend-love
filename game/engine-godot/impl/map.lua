@@ -211,6 +211,14 @@ local function build(bridge, sh)
     local MapCache, BattleCache, BattleGroundCache, BattleAnimCache
     local BattleAnimDynCache, BattleAnimFrontCache
     local battleMapVersion, battleGroundVersion = 0, 0
+    -- **overlay 内容版本**（2026-12-09）：层 2（战斗人编号）/ 层 5（战斗人贴图）
+    -- 变化时递增。与 `battleMapVersion` 的区别：
+    --   · battleMapVersion 只管「几何」—— 进 `AnimSplit.key`，**不能**含层 2/5
+    --     （否则 WarSetPerson 每帧清写让武功动画永续全屏捕获，实测 32fps）
+    --   · battleOverlayVersion 只管「overlay 内容」—— 角色换位/换贴图必须让
+    --     `BattleCache.texture` 失效，否则贴出旧画面（**回合结束后角色
+    --     消失一瞬**的根因，2026-12-09 用户实测）
+    local battleOverlayVersion = 0
     local AnimSplit = { key = nil }
     -- 几何版本：只在建筑/人物/效果格（层 1/2/4）变化时递增，**不含层 5 姿态**。
     -- 武功动画（flag=4）每帧只改层 5 姿态与全局特效帧 v3，几何不变 ——
@@ -288,6 +296,7 @@ local function build(bridge, sh)
         battleMapVersion = 0
         battleGroundVersion = 0
         battleGeomVersion = 0
+        battleOverlayVersion = 0
         battleTileView = nil
         battleDrawCells = nil
         local D = data()
@@ -431,6 +440,11 @@ local function build(bridge, sh)
             if layer == 1 or layer == 4 then
                 battleGeomVersion = battleGeomVersion + 1
             end
+            -- **overlay 内容变了**：角色编号(2)或贴图(5)变化必须让
+            -- BattleCache.texture 失效（但它不进 AnimSplit.key，见变量注释）
+            if layerIsMask then
+                battleOverlayVersion = battleOverlayVersion + 1
+            end
         end
         return D.setBattleTile(x, y, layer, value)
     end
@@ -469,6 +483,10 @@ local function build(bridge, sh)
         -- （WarSetPerson 每帧都做，否则武功动画缓存永远落不到区域复用）。
         if layer == 1 or layer == 4 then
             battleGeomVersion = battleGeomVersion + 1
+        end
+        -- 同 setBattleTile：overlay 内容版本（不进 AnimSplit.key）
+        if picOnly then
+            battleOverlayVersion = battleOverlayVersion + 1
         end
         return data().clearBattleTile(layer, value)
     end
@@ -1012,6 +1030,7 @@ local function build(bridge, sh)
         self.lastFlag = nil
         self.lastV1, self.lastV2, self.lastV3 = nil, nil, nil
         self.lastVersion = nil
+        self.lastOverlayVersion = nil
         self.seenVersion = nil
         self.lastDrawSignature = nil
         self.stableFrames = 0
@@ -1775,6 +1794,7 @@ local function build(bridge, sh)
                 BattleCache.lastW, BattleCache.lastH = key.w, key.h
                 BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = key.v1, key.v2, key.v3
                 BattleCache.lastVersion = key.version
+                BattleCache.lastOverlayVersion = key.overlayVersion
             elseif overlayStale then
                 -- **`overlayStale`（同版本、只有镜头变了）也不能按旧贴图平移**：
                 -- 地面按新镜头画、overlay 按旧贴图平移 = 坐标系不一致，
@@ -1785,6 +1805,7 @@ local function build(bridge, sh)
         end
         if flag == 0 or flag == 5 then
             local hit = BattleCache.texture and BattleCache.lastVersion == version
+                and BattleCache.lastOverlayVersion == battleOverlayVersion
                 and BattleCache.lastX == x and BattleCache.lastY == y
                 and BattleCache.lastW == w and BattleCache.lastH == h
                 and BattleCache.lastFlag == flag
@@ -1888,6 +1909,7 @@ local function build(bridge, sh)
                 BattleCache.pendingKey = {
                     flag = flag, x = x, y = y, w = w, h = h,
                     v1 = v1, v2 = v2, v3 = v3, version = version,
+                    overlayVersion = battleOverlayVersion,
                 }
                 local overlayOldX, overlayOldY = BattleCache.lastX, BattleCache.lastY
                 local had_overlay = battle_overlay_stale(
@@ -1905,6 +1927,7 @@ local function build(bridge, sh)
                     BattleCache.lastW, BattleCache.lastH = w, h
                     BattleCache.lastV1, BattleCache.lastV2, BattleCache.lastV3 = v1, v2, v3
                     BattleCache.lastVersion = version
+                    BattleCache.lastOverlayVersion = battleOverlayVersion
                     drawCachedBattleGround(MR, x, y)
                     -- **不能再按旧贴图平移**（2026-12-07 第二轮，与下面
                     -- `slideFrames` 那处是同一个 bug）：
