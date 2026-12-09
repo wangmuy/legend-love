@@ -27,25 +27,33 @@ end
 -- ---------------------------------------------------------------------------
 -- 1) 四向判定
 -- ---------------------------------------------------------------------------
-function T.joystickRight()
-    TestHelper.assertEquals(InputActions.RIGHT, act(80, 0), "正右")
-    TestHelper.assertEquals(InputActions.RIGHT, act(80, 30), "右偏下但 |dx|>|dy|")
-    TestHelper.assertEquals(InputActions.RIGHT, act(80, -30), "右偏上但 |dx|>|dy|")
+-- **等距视角映射**（2026-12-10 用户需求）：
+--   摇杆左上 → 左键    摇杆左下 → 下键
+--   摇杆右上 → 上键    摇杆右下 → 右键
+
+function T.joystickUpperRightIsUp()
+    -- dx>0, dy<0 = 屏幕右上象限 ⇒ 上键
+    TestHelper.assertEquals(InputActions.UP, act(60, -60), "右上象限 ⇒ UP")
+    TestHelper.assertEquals(InputActions.UP, act(80, -20), "偏横向的右上 ⇒ UP")
+    TestHelper.assertEquals(InputActions.UP, act(20, -80), "偏纵向的右上 ⇒ UP")
 end
 
-function T.joystickLeft()
-    TestHelper.assertEquals(InputActions.LEFT, act(-80, 0), "正左")
-    TestHelper.assertEquals(InputActions.LEFT, act(-80, 30), "左偏下")
+function T.joystickLowerRightIsRight()
+    TestHelper.assertEquals(InputActions.RIGHT, act(60, 60), "右下象限 ⇒ RIGHT")
+    TestHelper.assertEquals(InputActions.RIGHT, act(80, 20), "偏横向的右下 ⇒ RIGHT")
+    TestHelper.assertEquals(InputActions.RIGHT, act(20, 80), "偏纵向的右下 ⇒ RIGHT")
 end
 
-function T.joystickDown()
-    TestHelper.assertEquals(InputActions.DOWN, act(0, 80), "正下")
-    TestHelper.assertEquals(InputActions.DOWN, act(30, 80), "下偏右但 |dy|>|dx|")
+function T.joystickUpperLeftIsLeft()
+    TestHelper.assertEquals(InputActions.LEFT, act(-60, -60), "左上象限 ⇒ LEFT")
+    TestHelper.assertEquals(InputActions.LEFT, act(-80, -20), "偏横向的左上 ⇒ LEFT")
+    TestHelper.assertEquals(InputActions.LEFT, act(-20, -80), "偏纵向的左上 ⇒ LEFT")
 end
 
-function T.joystickUp()
-    TestHelper.assertEquals(InputActions.UP, act(0, -80), "正上")
-    TestHelper.assertEquals(InputActions.UP, act(-30, -80), "上偏左")
+function T.joystickLowerLeftIsDown()
+    TestHelper.assertEquals(InputActions.DOWN, act(-60, 60), "左下象限 ⇒ DOWN")
+    TestHelper.assertEquals(InputActions.DOWN, act(-80, 20), "偏横向的左下 ⇒ DOWN")
+    TestHelper.assertEquals(InputActions.DOWN, act(-20, 80), "偏纵向的左下 ⇒ DOWN")
 end
 
 -- ---------------------------------------------------------------------------
@@ -94,10 +102,11 @@ end
 -- 4) 45° 分界（|dx| >= |dy| 判横向）
 -- ---------------------------------------------------------------------------
 function T.joystickDiagonalBoundary()
-    -- 正好 45°：|dx| == |dy| ⇒ 按代码是横向
-    TestHelper.assertEquals(InputActions.RIGHT, act(50, 50), "45° 归横向（|dx|>=|dy|）")
-    -- 略偏纵向就该是 DOWN
-    TestHelper.assertEquals(InputActions.DOWN, act(49, 51), "略偏纵 ⇒ DOWN")
+    -- 等距映射下，象限内不再由主导轴决定方向 —— 整个象限同一个动作。
+    TestHelper.assertEquals(InputActions.RIGHT, act(50, 50), "右下 ⇒ RIGHT")
+    TestHelper.assertEquals(InputActions.RIGHT, act(49, 51), "右下(偏纵) ⇒ RIGHT")
+    TestHelper.assertEquals(InputActions.UP, act(50, -50), "右上 ⇒ UP")
+    TestHelper.assertEquals(InputActions.UP, act(49, -51), "右上(偏纵) ⇒ UP")
 end
 
 -- ---------------------------------------------------------------------------
@@ -138,10 +147,10 @@ function T.runAll()
     print("虚拟摇杆 → 离散方向测试")
     print(string.rep("=", 60))
 
-    T.joystickRight()
-    T.joystickLeft()
-    T.joystickDown()
-    T.joystickUp()
+    T.joystickUpperRightIsUp()
+    T.joystickLowerRightIsRight()
+    T.joystickUpperLeftIsLeft()
+    T.joystickLowerLeftIsDown()
     T.joystickDeadzoneCenter()
     T.joystickDeadzoneInside()
     T.joystickOutsideDeadzone()

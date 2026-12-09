@@ -248,10 +248,20 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 end
             end
             if owner == nil then
+                -- **必须从中心附近起手**（2026-12-10 用户需求）
+                --
+                -- 用户要的是「点击拖拽的摇杆：从中心点击开始，到四个方向边缘」。
+                -- 原来在 1.2r 内任意位置点一下就能激活 —— 那更像虚拟触摸板，
+                -- 玩家手指落在哪都不确定中心在哪，方向判定会跳。
+                --
+                -- 现在只有落在**中心启动区**（半径 45% 以内）才捕获这个手指，
+                -- 之后手指拖到哪都行（盘内盘外都跟），方向按相对**圆心**的偏移算。
+                -- 圆心固定 = 玩家看到摇杆盘的那一刻就知道起点在哪。
+                local startR = r * VirtualPad.STICK_START_RATIO
                 for _, t in ipairs(touches) do
                     if t and t.id ~= nil then
                         local dx, dy = t.x - cx, t.y - cy
-                        if (dx * dx + dy * dy) <= (r * r * 1.44) then  -- 1.2r 内可激活
+                        if (dx * dx + dy * dy) <= (startR * startR) then
                             owner = t
                             break
                         end
@@ -370,6 +380,9 @@ function VirtualPad.draw(screenW, screenH)
         return false
     end
 
+    -- **半透明参数**（2026-12-10 用户实测：原来完全不透明，因为
+    -- `Bridge.color` 只认第二参数 alpha、忽略表里的 `c.a`，已修）。
+    -- 现在这些值才真正生效 —— 全屏游戏里不透明圆盘会挡住地图。
     local baseAlpha = 0.30
     local pressAlpha = 0.55
 
@@ -449,6 +462,9 @@ end
 -- 比例而非像素 —— 不同屏幕密度下手感一致。
 
 VirtualPad.STICK_DEADZONE_RATIO = 0.25   -- 半径的 25% 以内算死区
+-- **启动区**：手指必须落在半径的这个比例以内才能"抓住"摇杆。
+-- 抓住之后拖到哪里都跟（这才是"点击拖拽"的手感）。
+VirtualPad.STICK_START_RATIO = 0.45
 
 --- 把摇杆的偏移量换算成离散方向动作
 --
@@ -461,16 +477,49 @@ function VirtualPad.stickToAction(dx, dy, r)
     local dist = math.sqrt(dx * dx + dy * dy)
     local ratio = (r and r > 0) and (dist / r) or 0
     if ratio < VirtualPad.STICK_DEADZONE_RATIO then return nil, ratio end
-    -- 角度分区：屏幕坐标 y 向下 ⇒ atan2 的符号与直觉相反，这里直接按象限判。
+    -- **等距视角映射**（2026-12-10 用户实测修正）
     --
-    -- 用 **|dx| 与 |dy| 比较** 而不是 atan2：结果等价（45° 分界），
-    -- 但避免每帧 atan2 的三角运算开销，且没有浮点边界抖动。
-    if math.abs(dx) >= math.abs(dy) then
-        if dx > 0 then return InputActions.RIGHT, ratio end
-        return InputActions.LEFT, ratio
+    -- 游戏是 45° 等距地图，屏幕方向与地图方向是**斜的**：
+    --
+    --   摇杆左上 → 左键      摇杆右上 → 上键
+    --   摇杆左下 → 下键      摇杆右下 → 右键
+    --
+    -- 也就是说：屏幕的「左上」这个对角象限 = 地图的「左」。
+    -- 用户的原话：「摇杆左上=左键 摇杆左下=下键 摇杆右上=上键 摇杆右下=右键」。
+    --
+    -- 实现：先按屏幕象限判（上/下 + 左/右），再映射到地图动作。
+    --   dy < 0（拇指在上） + dx < 0（偏左） ⇒ 左上象限 ⇒ LEFT
+    --   dy > 0（拇指在下） + dx < 0（偏左） ⇒ 左下象限 ⇒ DOWN
+    --   dy < 0（拇指在上） + dx > 0（偏右） ⇒ 右上象限 ⇒ UP
+    --   dy > 0（拇指在下） + dx > 0（偏右） ⇒ 右下象限 ⇒ RIGHT
+    --
+    -- 用 |dx| 与 |dy| 比较（等价 45° 分界），避免 atan2 的三角运算与浮点抖动。
+    -- **先判象限，再映射**：每个 90° 象限对应一个地图方向。
+    -- 用 |dx| 与 |dy| 的大小关系选主导轴，再结合符号定象限：
+    --
+    --   主导轴 | 符号      | 象限   | 动作
+    --   -------|-----------|--------|------
+    --   横向   | dx>0 dy<0 | 右上   | UP
+    --   横向   | dx>0 dy>0 | 右下   | RIGHT
+    --   横向   | dx<0 dy<0 | 左上   | LEFT
+    --   横向   | dx<0 dy>0 | 左下   | DOWN
+    --   纵向   | dy<0 dx>0 | 右上   | UP
+    --   纵向   | dy>0 dx>0 | 右下   | RIGHT
+    --   纵向   | dy<0 dx<0 | 左上   | LEFT
+    --   纵向   | dy>0 dx<0 | 左下   | DOWN
+    --
+    -- 两种主导轴给出同一个结果 —— 即整个象限统一，与用户要的
+    -- 「摇杆左上=左键」一致。
+    if dx > 0 then
+        if dy < 0 then return InputActions.UP, ratio end
+        return InputActions.RIGHT, ratio
+    elseif dx < 0 then
+        if dy < 0 then return InputActions.LEFT, ratio end
+        return InputActions.DOWN, ratio
     else
-        if dy > 0 then return InputActions.DOWN, ratio end
-        return InputActions.UP, ratio
+        -- dx == 0：纯上下
+        if dy < 0 then return InputActions.UP, ratio end
+        return InputActions.DOWN, ratio
     end
 end
 

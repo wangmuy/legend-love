@@ -623,8 +623,19 @@ end
 -- @param alpha number|nil 0-255
 -- @return Color
 function B.color(c, alpha)
+    -- **alpha 的优先级**（2026-12-09 修「虚拟按键半透明不生效」）：
+    --   ① 显式第二参数 alpha（0-255，LÖVE 的 setColor 语义）
+    --   ② 表里的 `c.a`（0-1，契约里 `render.fillRect` 的 color 表就是这种）
+    --   ③ 缺省 1.0（不透明）
+    --
+    -- 原来只认 ① —— 而 `render.fillRect(x1,y1,x2,y2,color)` 只传一个参数，
+    -- `color.a` 被直接忽略 ⇒ 所有 fillRect 都画成不透明。
     local a = 1.0
-    if alpha ~= nil then a = alpha / 255 end
+    if alpha ~= nil then
+        a = alpha / 255
+    elseif type(c) == "table" and type(c.a) == "number" then
+        a = c.a
+    end
 
     if type(c) == "number" then
         local r = math.floor(c / 65536) % 256
