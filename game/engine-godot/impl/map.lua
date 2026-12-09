@@ -358,6 +358,9 @@ local function build(bridge, sh)
                 dirty     = c.dirty,
                 lastX = c.lastX, lastY = c.lastY,
                 lastFlag = c.lastFlag,
+                lastOverlayVersion = c.lastOverlayVersion,
+                pendingPayload = c.pendingPayload ~= nil,
+                stableFrames = c.stableFrames,
             }
         end
         return { battle = snap(BattleCache), ground = snap(BattleGroundCache),
