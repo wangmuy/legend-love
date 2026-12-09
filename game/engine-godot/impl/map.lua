@@ -360,6 +360,8 @@ local function build(bridge, sh)
                  anim = snap(BattleAnimCache),
                  -- **拦截计数**：这两个数 > 0 就说明用户遇到的正是这两类窗口
                  blockedPending = shared.cacheBlockedPending or 0,
+                 overlayVersion = battleOverlayVersion,
+                 mapVersion = battleMapVersion,
                  blockedGpu     = shared.cacheBlockedGpu or 0 }
     end
 
@@ -1804,7 +1806,11 @@ local function build(bridge, sh)
             end
         end
         if flag == 0 or flag == 5 then
+            -- **lastOverlayVersion 为 nil 视为「不匹配」**：说明缓存建立时
+            -- 没记录 overlay 版本（早期代码路径），此时不能信任它 —— 宁可重建一次，
+            -- 也比贴出可能过期的角色层安全。
             local hit = BattleCache.texture and BattleCache.lastVersion == version
+                and BattleCache.lastOverlayVersion ~= nil
                 and BattleCache.lastOverlayVersion == battleOverlayVersion
                 and BattleCache.lastX == x and BattleCache.lastY == y
                 and BattleCache.lastW == w and BattleCache.lastH == h
