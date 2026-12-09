@@ -348,7 +348,10 @@ local function build(bridge, sh)
             }
         end
         return { battle = snap(BattleCache), ground = snap(BattleGroundCache),
-                 anim = snap(BattleAnimCache) }
+                 anim = snap(BattleAnimCache),
+                 -- **拦截计数**：这两个数 > 0 就说明用户遇到的正是这两类窗口
+                 blockedPending = shared.cacheBlockedPending or 0,
+                 blockedGpu     = shared.cacheBlockedGpu or 0 }
     end
 
     function M._getMainTileView()
@@ -659,6 +662,35 @@ local function build(bridge, sh)
     }
 
     --- 缓存是否启用（CONFIG.MapCache = 0 可关；默认开）
+    --- **缓存是否可以安全贴出**（2026-12-09，四处漏判的统一收敛）
+    --
+    -- 背景：本次排查发现 4 个「贴缓存前漏判据」的缺陷，都是同一类问题：
+    --   1) eb7e62f  flag=0/5 的 AnimSplit 快路径没有校验镜头 key
+    --   2) 5e8efbf  flag=0/5 的 hit 分支没有看 gpuReady
+    --   3) 1689499  capture + deferCapture 窗口内 image 已填黑但 texture 未更新
+    --   4) 3a87665  drawBattleAnimCached 贴烘焙图没有校验 AnimSplit.key
+    --
+    -- **根因不是某一条判据写错，而是「判据分散在每个调用点手写」** ——
+    -- 每加一条新绘制路径就可能漏一个。所以收敛到这一个函数：
+    -- 任何 `X:drawQuad()` 之前都先问它。
+    --
+    -- @param cache table MapCache / BattleCache / BattleGroundCache / ...
+    -- @return boolean true = 贴出来的内容与当前画面一致
+    local function cacheSafeToDraw(cache)
+        if cache == nil or cache.texture == nil then return false end
+        -- 分批消费未完成：image 可能已被 capture 填黑，texture 还是旧内容
+        if cache.pendingPayload ~= nil then
+            shared.cacheBlockedPending = (shared.cacheBlockedPending or 0) + 1
+            return false
+        end
+        -- GPU 路线：capture 只提交清单，真正的渲染要等本帧结束（gpuReady 下一帧才真）
+        if cache.gpuActive and not cache.gpuReady then
+            shared.cacheBlockedGpu = (shared.cacheBlockedGpu or 0) + 1
+            return false
+        end
+        return true
+    end
+
     local function cacheEnabled()
         local cfg = rawget(_G, "CONFIG")
         return cfg == nil or cfg.MapCache ~= 0
@@ -1323,8 +1355,7 @@ local function build(bridge, sh)
         -- 这正是用户截图里「靠近屏幕中心的一排黑块」。
         --
         -- 正确判据：**只在 `gpuReady`（或非 GPU 路线）时贴**；否则直绘。
-        if cacheHit and not moved and (not BattleGroundCache.gpuActive
-                or BattleGroundCache.gpuReady) then
+        if cacheHit and not moved and cacheSafeToDraw(BattleGroundCache) then
             BattleGroundCache:drawQuad()
         else
             MR.drawBattleGround(x, y)
@@ -1784,8 +1815,7 @@ local function build(bridge, sh)
                 --
                 -- 判据与 `advance()` 的完成条件一致：`pendingPayload == nil`
                 -- 才说明 texture 与 image 同步。
-                if BattleCache.pendingPayload == nil
-                        and (not BattleCache.gpuActive or BattleCache.gpuReady) then
+                if cacheSafeToDraw(BattleCache) then
                     drawCachedBattleGround(MR, x, y)
                     BattleCache:drawQuad()
                     return
@@ -1886,7 +1916,7 @@ local function build(bridge, sh)
                     --
                     -- 正确做法：GPU 缓存**只有 `gpuReady` 时才贴**（此时贴的是
                     -- 以当前镜头渲染好的纹理），否则直绘。
-                    if BattleCache.gpuActive and not BattleCache.gpuReady then
+                    if not cacheSafeToDraw(BattleCache) then
                         MR.drawBattleOverlay(flag, x, y, v1, v2, v3)
                     else
                         BattleCache:drawQuad()
