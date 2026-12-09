@@ -330,6 +330,27 @@ local function build(bridge, sh)
         return result
     end
 
+    --- **只读诊断**：战斗缓存的内部状态（排障用，不影响任何绘制行为）
+    -- @return table { battle = {...}, ground = {...} }
+    function M._cacheStats()
+        local function snap(c)
+            if c == nil then return nil end
+            return {
+                pending   = c.pendingPayload ~= nil,
+                pendingNext = c.pendingNext,
+                stable    = c.stableFrames,
+                hasTexture = c.texture ~= nil,
+                gpuActive = c.gpuActive,
+                gpuReady  = c.gpuReady,
+                dirty     = c.dirty,
+                lastX = c.lastX, lastY = c.lastY,
+                lastFlag = c.lastFlag,
+            }
+        end
+        return { battle = snap(BattleCache), ground = snap(BattleGroundCache),
+                 anim = snap(BattleAnimCache) }
+    end
+
     function M._getMainTileView()
         if mainTileView == nil then mainTileView = {} end
         return mainTileView
