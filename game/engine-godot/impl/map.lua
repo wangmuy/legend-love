@@ -1732,8 +1732,19 @@ local function build(bridge, sh)
             local sp = nil
             local eapi = rawget(_G, "EngineAPI")
             if eapi ~= nil then sp = eapi.sprite end
+            -- **必须校验完整 key**（2026-12-09 用户实测「回合结束后角色消失+地面黑块」）
+            --
+            -- underTex 烘的是**某个特定镜头**（key 里含 x,y）下的静态记录。
+            -- 只比较 w/h 的话，镜头一移动（走位、换人、回合结束回中）
+            -- 就会把旧镜头烘的贴图画到 0,0：
+            --   1) 旧贴图里没有当前画面上的角色 -> 角色集体消失一瞬
+            --   2) 旧贴图不做平移，盖不住新镜头下的屏幕 -> 露出黑底
+            --
+            -- 判定方式与 buildAnimSplit 的 key 逐字一致：
+            --   table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
+            local splitKey = table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
             if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil
-                    and AnimSplit.w == w and AnimSplit.h == h then
+                    and AnimSplit.key == splitKey then
                 drawCachedBattleGround(MR, x, y)
                 sp.drawHandle({ tex = AnimSplit.underTex, w = w, h = h }, 0, 0, 1, 255)
                 if AnimSplit.overTex ~= nil then
