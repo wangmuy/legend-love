@@ -1707,9 +1707,22 @@ local function build(bridge, sh)
                 and BattleCache.lastV1 == v1 and BattleCache.lastV2 == v2
                 and BattleCache.lastV3 == v3 and not BattleCache.dirty
             if hit then
-                drawCachedBattleGround(MR, x, y)
-                BattleCache:drawQuad()
-                return
+                -- **GPU 缓存必须等 gpuReady 才能贴**（2026-12-09）
+                --
+                -- 与 `drawCachedBattleGround` 末尾同一判据。`capture()` 只是把
+                -- 绘制清单交给 SubViewport（UPDATE_ONCE），真正的渲染要等**本帧
+                -- 结束**；`gpuCaptured -> gpuReady` 的流转在下一帧开头。
+                --
+                -- 原来这里无条件 `drawQuad()`：gpuReady 还是 false 时贴出的是
+                -- **尚未渲染的空纹理** —— 屏幕上角色全没了、地面变黑，下一帧
+                -- gpuReady 一置真又恢复正常。这正是用户报的
+                -- 「角色消失一瞬又出现 + 地面黑块」。
+                if not BattleCache.gpuActive or BattleCache.gpuReady then
+                    drawCachedBattleGround(MR, x, y)
+                    BattleCache:drawQuad()
+                    return
+                end
+                -- 还没就绪：落到下面直绘（画面正确，代价是一次全屏重画）
             end
             -- **出招刚结束：复用 AnimSplit 的静态层，免掉一次全屏直绘**（2026-12-08）
             --
