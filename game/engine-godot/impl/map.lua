@@ -418,6 +418,13 @@ local function build(bridge, sh)
         return data().getBattleDrawCells()
     end
 
+    --- 战斗格子集合版本（非契约）：角色落到新格子时递增
+    function M._getBattleCellSetVersion()
+        local D = data()
+        if type(D.getBattleCellSetVersion) ~= "function" then return 0 end
+        return D.getBattleCellSetVersion()
+    end
+
     --- 写战斗地图瓦片（layer 0..5）
     --
     -- **这里不能像 clearBattleTile 那样跳过 picOnly**（实测：跳过会让
@@ -1583,7 +1590,17 @@ local function build(bridge, sh)
         local sp = EA and EA.sprite
         -- v3 的有无只影响动态精灵（每帧重画），不改变 under/over 的静态
         -- 记录集合；不进 key，避免动画中反复烘焙（真机 8 次 -> 4 次）。
-        local key = table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
+        -- **必须含格子集合版本**（2026-12-09）：
+        --
+        -- AnimSplit 的 isDyn 用「格子 == 当前镜头坐标」判定动态格
+        -- （computeAnimBand）。角色换到新格子后，哪些格是动态的会变，
+        -- 但 battleGeomVersion 只在层 1/4 变化时递增 —— 层 2/5（角色换位）
+        -- 不动它 ⇒ key 不变 ⇒ 复用旧烘焙 ⇒ 角色显示错乱/消失。
+        --
+        -- 不能直接用「层2/5 任意变化」（那每帧都变 → 武功动画永续捕获 32fps）；
+        -- battleCellSetVersion 只在**角色落到新格子**时递增，进入 key 安全。
+        local cellVer = M._getBattleCellSetVersion and M._getBattleCellSetVersion() or 0
+        local key = table.concat({ x, y, w, h, battleGeomVersion, v2, cellVer }, ":")
         if AnimSplit.key ~= key then
             local sink = {}
             shared.collectResult = sink
@@ -1900,7 +1917,8 @@ local function build(bridge, sh)
             --
             -- 判定方式与 buildAnimSplit 的 key 逐字一致：
             --   table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
-            local splitKey = table.concat({ x, y, w, h, battleGeomVersion, v2 }, ":")
+            local splitKey = table.concat({ x, y, w, h, battleGeomVersion, v2,
+                M._getBattleCellSetVersion and M._getBattleCellSetVersion() or 0 }, ":")
             if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil
                     and AnimSplit.key == splitKey then
                 drawCachedBattleGround(MR, x, y)

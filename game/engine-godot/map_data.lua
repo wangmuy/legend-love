@@ -717,6 +717,12 @@ local battleNum = 0   -- 原 War_Num（应为 6）
 local warmap = {}
 local battleDrawCells
 local battleDrawCellsDirty = true
+-- **格子集合版本**（2026-12-09）：只在角色落到**新格子**时递增。
+--
+-- 与 battleDrawCellsPicDirty（只刷已有格）区分开：那个每帧都变，
+-- 不能进 AnimSplit.key（会让武功动画永续捕获 32fps）；
+-- 这个只在格子集合真的变了才变，进 key 是正确且廉价的。
+local battleCellSetVersion = 0
 -- 层2（人物编号）/层5（人物贴图/姿态）变化时置位：格子的几何（x/y/建筑/效果）
 -- 不变，只需就地刷新 fighter/picture，免去全图扫描 + 排序。
 -- 武功动画每帧 WarSetPerson() 会清层2/5 再写回同一批格子 —— 走快路径后
@@ -809,6 +815,12 @@ end
 
 --- 取战斗地图尺寸
 -- @return table {w=, h=}
+--- 战斗格子集合版本（非契约）：角色落到新格子时递增
+-- @return number
+function M.getBattleCellSetVersion()
+    return battleCellSetVersion
+end
+
 function M.getBattleSize()
     return { w = battleW, h = battleH }
 end
@@ -920,6 +932,10 @@ function M.setBattleTile(x, y, layer, value)
             battleDirtyPicCells[#battleDirtyPicCells + 1] = cell
         else
             battleDrawCellsDirty = true
+            -- **角色落到新格子**（真正改变「哪些格是动态格」）
+            -- AnimSplit 的 isDyn 用「格子 == 当前镜头」判定，换格后失效 ——
+            -- 必须让 AnimSplit 的 key 变（见 map.lua 的 battleCellSetVersion）。
+            battleCellSetVersion = battleCellSetVersion + 1
         end
     elseif layer == 1 or layer == 4 then
         battleDrawCellsDirty = true
