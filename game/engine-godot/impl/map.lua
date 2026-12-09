@@ -1717,7 +1717,22 @@ local function build(bridge, sh)
                 -- **尚未渲染的空纹理** —— 屏幕上角色全没了、地面变黑，下一帧
                 -- gpuReady 一置真又恢复正常。这正是用户报的
                 -- 「角色消失一瞬又出现 + 地面黑块」。
-                if not BattleCache.gpuActive or BattleCache.gpuReady then
+                -- **分批消费未完成时也不能贴**（2026-12-09 第三个根因）
+                --
+                -- `deferCapture` 期间：`capture()` 先把 image 填黑，但
+                -- `consume()` 检测到 deferCapture 只**存 payload 不 blend**，
+                -- 返回 false；之后 `advance()` 每帧消费 128 条，最后一批才
+                -- `texture:update(image)`。
+                --
+                -- overlay 载荷约 2900 条 ⇒ 约 23 帧（真机 ~380ms）里
+                -- `texture` 还是**旧内容**，image 是**黑的**。
+                -- 这段窗口里贴缓存 = 角色在错误位置 / 消失 + 地面黑块 --
+                -- 正是用户报的「回合结束后角色消失一瞬又出现」。
+                --
+                -- 判据与 `advance()` 的完成条件一致：`pendingPayload == nil`
+                -- 才说明 texture 与 image 同步。
+                if BattleCache.pendingPayload == nil
+                        and (not BattleCache.gpuActive or BattleCache.gpuReady) then
                     drawCachedBattleGround(MR, x, y)
                     BattleCache:drawQuad()
                     return
