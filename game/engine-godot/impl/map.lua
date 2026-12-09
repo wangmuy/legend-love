@@ -1714,8 +1714,17 @@ local function build(bridge, sh)
         if __cfg ~= nil and __cfg.BattleDrawTrace == 1 and shared.drawLoop == true then
             local __ea = rawget(_G, "EngineAPI")
             local cur = (__ea and __ea.sprite and __ea.sprite.debugDrawCount) and __ea.sprite.debugDrawCount() or nil
-            if shared.battleTracePrev ~= nil and cur ~= nil
-                    and shared.battleTracePrev > 200 and cur < shared.battleTracePrev * 0.5 then
+            -- **drawCount 是累计值、从不重置** ⇒ 必须取**每帧增量**才是"这一帧画了多少"。
+            -- （早期版本直接比较累计值，判据 `cur < prev*0.5` 永远不成立 —— 死代码。）
+            local dCur = nil
+            if cur ~= nil then
+                if shared.battleTraceLastTotal ~= nil then
+                    dCur = cur - shared.battleTraceLastTotal
+                end
+                shared.battleTraceLastTotal = cur
+            end
+            if shared.battleTracePrevD ~= nil and dCur ~= nil
+                    and shared.battleTracePrevD > 200 and dCur < shared.battleTracePrevD * 0.5 then
                 shared.battleTraceHits = (shared.battleTraceHits or 0) + 1
                 if shared.battleTraceHits <= 5 then
                     local b = BattleCache or {}
@@ -1724,7 +1733,7 @@ local function build(bridge, sh)
                         "[BD!] 绘制骤降 %s -> %s | flag=%s x=%s y=%s v1=%s v2=%s v3=%s"
                         .. " | B tex=%s gpu=%s/%s pend=%s stable=%s last=(%s,%s,ov%s)"
                         .. " | G tex=%s gpu=%s/%s last=(%s,%s) | ver=%s ov=%s 拦gpu=%s pend=%s",
-                        tostring(shared.battleTracePrev), tostring(cur),
+                        tostring(shared.battleTracePrevD), tostring(dCur),
                         tostring(flag), tostring(x), tostring(y),
                         tostring(v1), tostring(v2), tostring(v3),
                         tostring(b.texture ~= nil), tostring(b.gpuActive), tostring(b.gpuReady),
@@ -1736,7 +1745,7 @@ local function build(bridge, sh)
                         tostring(shared.cacheBlockedGpu or 0), tostring(shared.cacheBlockedPending or 0)))
                 end
             end
-            if cur ~= nil then shared.battleTracePrev = cur end
+            if dCur ~= nil then shared.battleTracePrevD = dCur end
         end
         local MR = mapRender()
         if type(MR.drawBattle) ~= "function" then
