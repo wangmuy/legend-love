@@ -225,7 +225,13 @@ local function build(bridge, sh)
     -- 据此判定动画缓存可复用，仅重合成动态区域（见 drawBattleAnimCached）。
     local battleGeomVersion = 0
     local sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
-    local battleDrawCells = nil
+    -- **不要在这里再加一个 `battleDrawCells` 缓存**（2026-12-09）：
+    -- 历史上曾有 `local battleDrawCells = nil`，在 4 处被赋 nil，但
+    -- `M.getBattleDrawCells()` 直接转发给 `data().getBattleDrawCells()`，
+    -- **那个变量从未被读取**。真正的稀疏表重建由 `map_data` 的
+    -- `battleDrawCellsDirty` / `battleDrawCellsPicDirty` 两个标志负责
+    -- （层 2/5 落在已有格子只刷该格，落新格子才全量重建）。
+    -- 两套同名机制并存极易让人误判「这里清了 sparse 表」，实为死代码。
     local mainTileView = nil
     local prewarmMainLastX, prewarmMainLastY = nil, nil
 
@@ -298,7 +304,6 @@ local function build(bridge, sh)
         battleGeomVersion = 0
         battleOverlayVersion = 0
         battleTileView = nil
-        battleDrawCells = nil
         local D = data()
         D.loadBattle(idxFile, grpFile, mapId, num, width, height)
         recordSize("battle", D.getBattleSize and D.getBattleSize())
@@ -314,7 +319,6 @@ local function build(bridge, sh)
         AnimSplit.key, AnimSplit.underTex = nil, nil
         BattleAnimFrontCache:reset()
         sceneTileViews, sceneEventViews, battleTileView = {}, {}, nil
-        battleDrawCells = nil
         mainTileView = nil
         data().unload()
     end
@@ -426,7 +430,6 @@ local function build(bridge, sh)
         local layerIsMask = (layer == 2 or layer == 5)
         if not layerIsMask then
             battleTileView = nil
-            battleDrawCells = nil
         end
         local D = data()
         if D.getBattleTile(x, y, layer) ~= value then
@@ -475,7 +478,6 @@ local function build(bridge, sh)
         local picOnly = (layer == 2 or layer == 5)
         if not picOnly then
             battleTileView = nil
-            battleDrawCells = nil
             battleMapVersion = battleMapVersion + 1
         end
         if layer == 0 then
