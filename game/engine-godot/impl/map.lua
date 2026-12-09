@@ -1713,21 +1713,40 @@ local function build(bridge, sh)
         -- 用户报「多轮战斗回合结束后角色消失 + 地面黑块」，但任何探针都复现不出。
         -- 打开这个开关后，每一次 drawBattle 都会打印 flag/镜头/缓存状态，
         -- 让用户真实游玩一轮即可从 logcat 定位到出问题的那一帧。
+        -- **只在异常帧打印**（CONFIG.BattleDrawTrace = 1 时开启）
+        --
+        -- 每帧都打会把日志淹没，用户翻不出哪一帧异常。改用「绘制数骤降」
+        -- 做判据：用户描述「战场角色几乎全部消失」时，那一帧的
+        -- `sprite.drawHandle` 调用数会锐减（每少画一个角色就是 2 层）。
+        --
+        -- 只在骤降时打印一次完整诊断，最多 5 次，日志里就几行。
         local __cfg = rawget(_G, "CONFIG")
-        if __cfg ~= nil and __cfg.BattleDrawTrace == 1 then
-            local b = BattleCache or {}
-            local g = BattleGroundCache or {}
-            print(string.format(
-                "[BD] flag=%s x=%s y=%s v1=%s v2=%s v3=%s | "
-                .. "B tex=%s gpu=%s/%s pend=%s stable=%s last=(%s,%s) "
-                .. "G tex=%s gpu=%s/%s last=(%s,%s) ver=%s",
-                tostring(flag), tostring(x), tostring(y),
-                tostring(v1), tostring(v2), tostring(v3),
-                tostring(b.texture ~= nil), tostring(b.gpuActive), tostring(b.gpuReady),
-                tostring(b.pendingPayload ~= nil), tostring(b.stableFrames),
-                tostring(b.lastX), tostring(b.lastY),
-                tostring(g.texture ~= nil), tostring(g.gpuActive), tostring(g.gpuReady),
-                tostring(g.lastX), tostring(g.lastY), tostring(battleMapVersion)))
+        if __cfg ~= nil and __cfg.BattleDrawTrace == 1 and shared.drawLoop == true then
+            local __ea = rawget(_G, "EngineAPI")
+            local cur = (__ea and __ea.sprite and __ea.sprite.debugDrawCount) and __ea.sprite.debugDrawCount() or nil
+            if shared.battleTracePrev ~= nil and cur ~= nil
+                    and shared.battleTracePrev > 200 and cur < shared.battleTracePrev * 0.5 then
+                shared.battleTraceHits = (shared.battleTraceHits or 0) + 1
+                if shared.battleTraceHits <= 5 then
+                    local b = BattleCache or {}
+                    local g = BattleGroundCache or {}
+                    print(string.format(
+                        "[BD!] 绘制骤降 %s -> %s | flag=%s x=%s y=%s v1=%s v2=%s v3=%s"
+                        .. " | B tex=%s gpu=%s/%s pend=%s stable=%s last=(%s,%s,ov%s)"
+                        .. " | G tex=%s gpu=%s/%s last=(%s,%s) | ver=%s ov=%s 拦gpu=%s pend=%s",
+                        tostring(shared.battleTracePrev), tostring(cur),
+                        tostring(flag), tostring(x), tostring(y),
+                        tostring(v1), tostring(v2), tostring(v3),
+                        tostring(b.texture ~= nil), tostring(b.gpuActive), tostring(b.gpuReady),
+                        tostring(b.pendingPayload ~= nil), tostring(b.stableFrames),
+                        tostring(b.lastX), tostring(b.lastY), tostring(b.lastOverlayVersion),
+                        tostring(g.texture ~= nil), tostring(g.gpuActive), tostring(g.gpuReady),
+                        tostring(g.lastX), tostring(g.lastY),
+                        tostring(battleMapVersion), tostring(battleOverlayVersion),
+                        tostring(shared.cacheBlockedGpu or 0), tostring(shared.cacheBlockedPending or 0)))
+                end
+            end
+            if cur ~= nil then shared.battleTracePrev = cur end
         end
         local MR = mapRender()
         if type(MR.drawBattle) ~= "function" then
