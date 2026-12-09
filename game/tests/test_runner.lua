@@ -37,6 +37,7 @@ local T = {
     cloud = require("tests.unit.test_cloud"),
     session_fixes = require("tests.unit.test_session_fixes"),
     lazy_loading = require("tests.unit.test_lazy_loading"),
+    battle_overlay_version = require("tests.unit.test_battle_overlay_version"),
     version_compat = require("tests.unit.test_version_compat"),
     settings = require("tests.unit.test_settings"),
     settings_store = require("tests.unit.test_settings_store"),
@@ -490,6 +491,14 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + llStats.passed
     totalStats.failed = totalStats.failed + llStats.failed
     allPassed = allPassed and llResult
+
+    TestHelper.resetCounts()
+    local bovResult = T.battle_overlay_version.runAll()
+    local bovStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + bovStats.total
+    totalStats.passed = totalStats.passed + bovStats.passed
+    totalStats.failed = totalStats.failed + bovStats.failed
+    allPassed = allPassed and bovResult
 
     print("\n" .. string.rep("-", 60))
     print("运行跨版本兼容性测试...")

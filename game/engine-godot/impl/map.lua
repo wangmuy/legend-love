@@ -1393,19 +1393,6 @@ local function build(bridge, sh)
             and cache.lastV3 == v3
     end
 
-    --- 「镜头平移后仍可复用」判定：flag/尺寸/附加参数与瓦片版本一致，
-    --- 仅镜头 (x,y) 变化 —— 此时旧贴图整张按等距投影平移即为正确画面，
-    --- 可省掉一次全量 overlay 重绘（真机一次约 200ms）。
-    local function battle_overlay_stale(cache, flag, w, h, v1, v2, v3, version)
-        return cache ~= nil and cache.texture ~= nil
-            and cache.lastFlag == flag
-            and cache.lastW == w and cache.lastH == h
-            and cache.lastV1 == v1 and cache.lastV2 == v2
-            and cache.lastV3 == v3
-            and cache.lastVersion == version
-    end
-
-
     -- 武功动画区域：主角格 + 所有效果格的屏幕外接框 + 边距（纳入向上延伸的
     -- 精灵与南侧探入的建筑）。只含几何/区域相关的量进 key，v1/v3 每帧变不进 key。
     -- 动态精灵的真实屏幕包围盒：用 SpriteAtlas.getMeta 的 w/h/xoff/yoff，
