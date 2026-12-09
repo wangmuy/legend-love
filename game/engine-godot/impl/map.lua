@@ -1579,7 +1579,18 @@ local function build(bridge, sh)
                 tostring(uw), tostring(uh), tostring(AnimSplit.w),
                 tostring(v1), tostring(v2), tostring(v3)))
         end
-        if AnimSplit.underTex ~= nil and sp ~= nil and sp.drawHandle ~= nil then
+        -- **必须校验 AnimSplit.key 与当前镜头一致**（2026-12-09 第 15 轮）
+        --
+        -- 上面 `if AnimSplit.key ~= key then ... end` 只在 **key 变了** 时重新烘焙；
+        -- 但如果烘焙**失败**（`sink.payload == nil` 或 `buildAnimSplit` 抛错），
+        -- `AnimSplit.key` 仍是**上一次**的值，而 `underTex` 也是**上一次镜头**烘的。
+        -- 原来这里只看 `underTex ~= nil` ⇒ 把旧镜头的贴图直接画到 (0,0)：
+        --   · 贴图里没有当前画面上的角色 ⇒ 角色集体消失
+        --   · 旧贴图盖不住新镜头下的屏幕 ⇒ 露出黑底
+        --
+        -- 判据与烘焙用的 key **逐字一致**：`x:y:w:h:battleGeomVersion:v2`。
+        if AnimSplit.underTex ~= nil and AnimSplit.key == key
+                and sp ~= nil and sp.drawHandle ~= nil then
             local hUnder = { tex = AnimSplit.underTex, w = AnimSplit.w, h = AnimSplit.h }
             local hOver = { tex = AnimSplit.overTex, w = AnimSplit.w, h = AnimSplit.h }
             -- **这里不能套 `RB.wrap`**（2026-12-05 实测，武功动画不渲染的根因）：
