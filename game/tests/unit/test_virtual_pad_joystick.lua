@@ -65,15 +65,32 @@ function T.joystickDeadzoneCenter()
 end
 
 function T.joystickDeadzoneInside()
-    -- 25% 半径以内是死区
-    local a = act(20, 0)
-    TestHelper.assertTrue(a == nil, "20% 半径内必须无方向，实得 " .. tostring(a))
+    -- 死区是 STICK_DEADZONE_RATIO（2026-12-10 从 0.25 降到 0.12）
+    -- 取死区的一半，确保在区内
+    local dz = VirtualPad.STICK_DEADZONE_RATIO
+    local a = act(math.floor(R * dz * 0.5), 0)
+    TestHelper.assertTrue(a == nil,
+        string.format("%.0f%% 半径内（死区一半）必须无方向，实得 %s", dz * 50, tostring(a)))
 end
 
 function T.joystickOutsideDeadzone()
-    -- 30% 半径外应有方向
-    local a = act(30, 0)
-    TestHelper.assertEquals(InputActions.RIGHT, a, "30% 半径外必须有方向")
+    -- 死区的 1.5 倍处必须有方向
+    local dz = VirtualPad.STICK_DEADZONE_RATIO
+    local a = act(math.floor(R * dz * 1.5) + 1, 0)
+    TestHelper.assertEquals(InputActions.RIGHT, a,
+        "刚出死区就必须有方向（响应灵敏）")
+end
+
+function T.joystickDeadzoneNotTooLarge()
+    -- 用户反馈"响应不灵敏"：死区必须 <= 15%（现代手游摇杆的常见上限）
+    TestHelper.assertTrue(VirtualPad.STICK_DEADZONE_RATIO <= 0.15,
+        "死区应 <= 0.15，实得 " .. tostring(VirtualPad.STICK_DEADZONE_RATIO))
+end
+
+function T.joystickStartZoneLarge()
+    -- 用户反馈"点击中央没有反馈、拖不顺手"：启动区应足够大（>= 0.6）
+    TestHelper.assertTrue(VirtualPad.STICK_START_RATIO >= 0.6,
+        "启动区应 >= 0.6，实得 " .. tostring(VirtualPad.STICK_START_RATIO))
 end
 
 -- ---------------------------------------------------------------------------
@@ -154,6 +171,8 @@ function T.runAll()
     T.joystickDeadzoneCenter()
     T.joystickDeadzoneInside()
     T.joystickOutsideDeadzone()
+    T.joystickDeadzoneNotTooLarge()
+    T.joystickStartZoneLarge()
     T.joystickRatioFull()
     T.joystickRatioHalf()
     T.joystickRatioBeyondRadius()

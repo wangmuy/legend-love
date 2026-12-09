@@ -39,16 +39,19 @@ VirtualPad.DEFAULT_BUTTONS = {
     -- （`input_actions` 的 value 字段已预留 "0..1 摇杆派生事件带力度"）。
     -- 现在摇杆**输出离散方向**，消费方完全不用改；将来要模拟量时，
     -- emit 已经能带 value，链路不用重构。
+    -- **尺寸**（2026-12-10 用户实测：太小、不灵敏）
+    --   摇杆 110→150（+36%），A 64→78（+22%），B 56→70（+25%），菜单 44→56（+27%）
+    --   同时把摇杆中心外移到 ox=180，避免放大后压住屏幕左边。
     { id = "stick", action = InputActions.UP, anchor = "bottom-left",
-      ox = 160, oy = -170, r = 110, label = "", kind = "joystick" },
+      ox = 180, oy = -185, r = 150, label = "", kind = "joystick" },
     -- 右手两个动作键
     { id = "accept", action = InputActions.ACCEPT, anchor = "bottom-right",
-      ox = -110, oy = -230, r = 64, label = "A" },
+      ox = -120, oy = -250, r = 78, label = "A" },
     { id = "cancel", action = InputActions.CANCEL, anchor = "bottom-right",
-      ox = -230, oy = -130, r = 56, label = "B" },
+      ox = -255, oy = -140, r = 70, label = "B" },
     -- 系统菜单键
     { id = "menu", action = InputActions.MENU, anchor = "top-right",
-      ox = -80, oy = 80, r = 44, label = "≡" },
+      ox = -88, oy = 88, r = 56, label = "≡" },
 }
 
 --- 平台默认值（照 mouse_menu.lua 的 platformDefaults 模式）
@@ -393,7 +396,8 @@ function VirtualPad.draw(screenW, screenH)
     -- 手机上肉眼不可见，而每帧只多 12 次 fillRect（相对战斗 3000+ 次可忽略）。
     local function fillCircle(cx, cy, r, color)
         if r <= 0 then return true end
-        local bands = 12
+        -- 半径 150 的盘用 16 条带（更大的圆需要更多带才不显锯齿）
+        local bands = math.max(12, math.floor(r / 9))
         local bandH = (2 * r) / bands
         for i = 0, bands - 1 do
             local y0 = cy - r + i * bandH
@@ -411,36 +415,64 @@ function VirtualPad.draw(screenW, screenH)
         local r = b.r or 48
         local alpha = b.pressed and pressAlpha or baseAlpha
         if b.kind == "joystick" then
-            -- **摇杆盘**：外圈半透明底 + 内圈（拇指位置）+ 中心十字。
-            -- 半透明是关键：全屏游戏中不透明圆盘会挡住地图，
-            -- 0.30 的底 + 0.55 按下态是"看得见又不挡"的实测值。
-            fillCircle(cx, cy, r, { r = 1, g = 1, b = 1, a = alpha * 0.6 })
-            fillCircle(cx, cy, r * 0.92, { r = 0.15, g = 0.15, b = 0.18, a = alpha })
-            -- 拇指位置（相对圆心偏移，死区内居中）
+            -- **摇杆盘**（2026-12-10 重做）
+            --
+            -- 用户反馈：「半透明后不明显，需要高亮的外围表达按键范围」。
+            -- 所以改成三层：
+            --   ① 外圈**亮边**（不透明描边，半径 r）—— 明确"按到哪里算范围内"
+            --   ② 内盘半透明填充（0.86r）—— 看清是摇杆但能透出地图
+            --   ③ 拇指头（0.30r）—— 跟随手指；未按下时在圆心画个"待命点"
+            --
+            -- 描边用「大圆减中圆」的两层填充实现：先画 r 的亮圈，
+            -- 再用内盘色盖住 r*0.90 以内，露出的环就是边框。
+            fillCircle(cx, cy, r,
+                { r = b.pressed and 0.85 or 0.55,
+                  g = b.pressed and 0.90 or 0.62,
+                  b = b.pressed and 1.00 or 0.70,
+                  a = b.pressed and 0.95 or 0.75 })   -- ① 亮边（高亮外圈）
+            fillCircle(cx, cy, r * 0.90,
+                { r = 0.10, g = 0.12, b = 0.16, a = 0.34 })   -- ② 半透明内盘
+            -- 拇指位置（相对圆心偏移；未按下或死区内居中）
             local lr = b.lastRatio or 0
             local hx, hy = cx, cy
             if b.pressed and lr > 0 then
                 local ang = b.lastAngle
                 if ang ~= nil then
-                    local push = math.min(1, lr) * (r - r * 0.30)
+                    local push = math.min(1, lr) * (r * 0.66)
                     hx = cx + math.cos(ang) * push
                     hy = cy + math.sin(ang) * push
                 end
             end
-            fillCircle(hx, hy, r * 0.26,
-                { r = 1, g = 1, b = 1, a = b.pressed and 0.85 or 0.5 })
+            -- ③ 拇指头：按下时更亮更大，未按下时是"待命点"（中央反馈）
+            local hr = b.pressed and (r * 0.30) or (r * 0.22)
+            fillCircle(hx, hy, hr,
+                { r = 1, g = 1, b = 1,
+                  a = b.pressed and 0.95 or 0.55 })    -- ③ 拇指头 / 待命点
+            -- 中心十字：即使拇指移开也能看到圆心在哪（对准更容易）
+            local arm = r * 0.10
+            local t = math.max(2, r * 0.025)
+            local cc = { r = 1, g = 1, b = 1, a = b.pressed and 0.75 or 0.40 }
+            pcall(EngineAPI.render.fillRect, cx - arm, cy - t / 2, cx + arm, cy + t / 2, cc)
+            pcall(EngineAPI.render.fillRect, cx - t / 2, cy - arm, cx + t / 2, cy + arm, cc)
         else
-            -- 动作键（A/B/菜单）：仍然画圆，取消"灰色方框"
+            -- **动作键**（2026-12-10 重做）：同样用「亮边 + 半透明内盘」
+            -- 表达按键范围（用户反馈：半透明后不明显，需要高亮外围）。
             fillCircle(cx, cy, r,
-                { r = b.pressed and 0.9 or 0.25,
-                  g = b.pressed and 0.9 or 0.25,
-                  b = b.pressed and 0.9 or 0.30,
-                  a = alpha })
+                { r = b.pressed and 1.00 or 0.72,
+                  g = b.pressed and 0.95 or 0.78,
+                  b = b.pressed and 0.85 or 0.85,
+                  a = b.pressed and 0.98 or 0.80 })   -- 亮边
+            fillCircle(cx, cy, r * 0.86,
+                { r = 0.10, g = 0.12, b = 0.16, a = 0.38 })   -- 半透明内盘
         end
-        if b.label ~= "" and b.pressed and b.kind ~= "joystick" then
+        -- **标签常显**（不只按下时）：不然半透明按钮看不出是什么键
+        if b.label ~= "" and b.kind ~= "joystick" then
             local RF = rawget(_G, "RenderFacade")
             if RF and RF.text then
-                pcall(RF.text, cx - 8, cy - 10, b.label, { r = 0, g = 0, b = 0, a = 0.9 }, 20)
+                local tx = cx - (b.pressed and 7 or 7)
+                local ty = cy - 11
+                pcall(RF.text, tx, ty, b.label,
+                    { r = 1, g = 1, b = 1, a = b.pressed and 0.95 or 0.80 }, 22)
             end
         end
     end
@@ -461,10 +493,18 @@ end
 -- **死区**：拇指离圆心比 `deadzoneRatio` 更近时视为"没按方向"。
 -- 比例而非像素 —— 不同屏幕密度下手感一致。
 
-VirtualPad.STICK_DEADZONE_RATIO = 0.25   -- 半径的 25% 以内算死区
+-- **死区**：2026-12-10 从 0.25 降到 0.12 —— 用户反馈"响应不灵敏"。
+-- 现代手游摇杆死区普遍在 10~15%，0.25 太大，要推到很远才出方向。
+VirtualPad.STICK_DEADZONE_RATIO = 0.12
 -- **启动区**：手指必须落在半径的这个比例以内才能"抓住"摇杆。
 -- 抓住之后拖到哪里都跟（这才是"点击拖拽"的手感）。
-VirtualPad.STICK_START_RATIO = 0.45
+-- 启动区：从 0.45 放大到 0.75 —— 用户反馈"点击中央没有反馈、拖不顺手"。
+-- 盘已经放大到 r=150，0.75 意味着 112px 半径内都能起手，更容易抓住；
+-- 抓住后拖出盘外也继续跟随。
+VirtualPad.STICK_START_RATIO = 0.75
+-- **最小生效距离**（像素）：拇指相对圆心移动超过它才算"开始拖动"。
+-- 防止手指微小抖动立刻触发方向（那会显得"跳"）。
+VirtualPad.STICK_MIN_DRAG_PX = 6
 
 --- 把摇杆的偏移量换算成离散方向动作
 --
@@ -477,6 +517,8 @@ function VirtualPad.stickToAction(dx, dy, r)
     local dist = math.sqrt(dx * dx + dy * dy)
     local ratio = (r and r > 0) and (dist / r) or 0
     if ratio < VirtualPad.STICK_DEADZONE_RATIO then return nil, ratio end
+    -- 像素下限兜底：小屏上 0.12 的比例可能只有几像素，手指微抖就跳方向。
+    if dist < (VirtualPad.STICK_MIN_DRAG_PX or 0) then return nil, ratio end
     -- **等距视角映射**（2026-12-10 用户实测修正）
     --
     -- 游戏是 45° 等距地图，屏幕方向与地图方向是**斜的**：
