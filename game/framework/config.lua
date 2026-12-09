@@ -44,6 +44,14 @@ CONFIG.YScale = 9     -- 贴图高度的一半
 -- 默认 1（开，与原版一致）；Android 版由 `boot_godot.lua` 覆写为 0。
 CONFIG.CloudEnabled = 1
 
+-- **战斗绘制排障开关**（默认 0 = 关闭）
+--
+-- =1 时每次 `EngineAPI.map.drawBattle` 都会打印 flag/镜头/两级缓存状态到
+-- logcat（见 engine-godot/impl/map.lua 的 [BD] 日志）。用于定位
+-- 「回合结束后角色消失 + 地面黑块」这类只在真实游玩中出现、探针复现不了的问题。
+-- **平时必须保持 0**：每帧多行 print 会显著拖慢帧率。
+CONFIG.BattleDrawTrace = 0
+
 
 --设置各个数据文件的路径，如果是其他目录标志和windows不同的OS, 如linux，则改为合适的路径
 CONFIG.CurrentPath =""

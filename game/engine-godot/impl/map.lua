@@ -1643,6 +1643,27 @@ local function build(bridge, sh)
 
     --- 绘制战斗地图（flag 0..5 见 map_render.drawBattle 的注释）
     function M.drawBattle(flag, x, y, v1, v2, v3)
+        -- **排障日志**（CONFIG.BattleDrawTrace = 1 时开启）
+        --
+        -- 用户报「多轮战斗回合结束后角色消失 + 地面黑块」，但任何探针都复现不出。
+        -- 打开这个开关后，每一次 drawBattle 都会打印 flag/镜头/缓存状态，
+        -- 让用户真实游玩一轮即可从 logcat 定位到出问题的那一帧。
+        local __cfg = rawget(_G, "CONFIG")
+        if __cfg ~= nil and __cfg.BattleDrawTrace == 1 then
+            local b = BattleCache or {}
+            local g = BattleGroundCache or {}
+            print(string.format(
+                "[BD] flag=%s x=%s y=%s v1=%s v2=%s v3=%s | "
+                .. "B tex=%s gpu=%s/%s pend=%s stable=%s last=(%s,%s) "
+                .. "G tex=%s gpu=%s/%s last=(%s,%s) ver=%s",
+                tostring(flag), tostring(x), tostring(y),
+                tostring(v1), tostring(v2), tostring(v3),
+                tostring(b.texture ~= nil), tostring(b.gpuActive), tostring(b.gpuReady),
+                tostring(b.pendingPayload ~= nil), tostring(b.stableFrames),
+                tostring(b.lastX), tostring(b.lastY),
+                tostring(g.texture ~= nil), tostring(g.gpuActive), tostring(g.gpuReady),
+                tostring(g.lastX), tostring(g.lastY), tostring(battleMapVersion)))
+        end
         local MR = mapRender()
         if type(MR.drawBattle) ~= "function" then
             error("map_render.drawBattle missing", 2)
