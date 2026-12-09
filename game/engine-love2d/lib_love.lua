@@ -164,7 +164,15 @@ function FillColor(x1, y1, x2, y2, color)
         local oldScissor = {love.graphics.getScissor()}
         love.graphics.setScissor(x1, y1, x2-x1, y2-y1)
         -- 使用矩形填充而不是clear，因为clear不受scissor影响
-        love.graphics.setColor(r, g, b, 1)
+        -- **支持表里的 alpha**（2026-12-10，与 Godot 实现同步）：
+        -- `render.fillRect(x1,y1,x2,y2,{r=,g=,b=,a=})` 的 `a` 是 0..1；
+        -- 原来硬编码 1，导致虚拟按键等半透明 UI 全部画成不透明。
+        -- 整屏清除分支仍用 clear（不受 alpha 影响，语义就是「清屏」）。
+        local ca = 1
+        if type(color) == "table" and type(color.a) == "number" then
+            ca = color.a
+        end
+        love.graphics.setColor(r, g, b, ca)
         love.graphics.rectangle("fill", x1, y1, x2-x1, y2-y1)
         love.graphics.setColor(1, 1, 1, 1)  -- 恢复默认颜色
         -- 恢复原来的scissor（如果存在）
