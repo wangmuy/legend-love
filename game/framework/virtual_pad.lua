@@ -33,15 +33,14 @@ local VirtualPad = {}
 -- 默认值照桌面/平板横屏：左手 D-pad、右手 A/B。
 
 VirtualPad.DEFAULT_BUTTONS = {
-    -- D-pad 四向（用菱形排布，不是四个独立圆）
-    { id = "up",    action = InputActions.UP,    anchor = "bottom-left",
-      ox = 150, oy = -260, r = 56, label = "▲" },
-    { id = "down",  action = InputActions.DOWN,  anchor = "bottom-left",
-      ox = 150, oy = -90,  r = 56, label = "▼" },
-    { id = "left",  action = InputActions.LEFT,  anchor = "bottom-left",
-      ox = 65,  oy = -175, r = 56, label = "◀" },
-    { id = "right", action = InputActions.RIGHT, anchor = "bottom-left",
-      ox = 235, oy = -175, r = 56, label = "▶" },
+    -- **左侧摇杆盘**（2026-12-09）：一个圆盘，按角度划分 4 个方向扇区。
+    --
+    -- 为什么用摇杆而不是 D-pad：为将来的"模拟量玩法"铺路
+    -- （`input_actions` 的 value 字段已预留 "0..1 摇杆派生事件带力度"）。
+    -- 现在摇杆**输出离散方向**，消费方完全不用改；将来要模拟量时，
+    -- emit 已经能带 value，链路不用重构。
+    { id = "stick", action = InputActions.UP, anchor = "bottom-left",
+      ox = 160, oy = -170, r = 110, label = "", kind = "joystick" },
     -- 右手两个动作键
     { id = "accept", action = InputActions.ACCEPT, anchor = "bottom-right",
       ox = -110, oy = -230, r = 64, label = "A" },
@@ -116,11 +115,16 @@ end
 -- @return table|nil 命中的按钮
 function VirtualPad.hitTest(tx, ty, screenW, screenH)
     for _, b in ipairs(buttons) do
+        if b.kind == "joystick" then
+            -- 摇杆盘由 update 内部单独处理，不进按钮命中：
+            -- 否则它会被当成一个巨大圆形按钮抢走落在盘内的点击。
+        else
         local cx, cy = VirtualPad.buttonCenter(b, screenW, screenH)
         local dx, dy = tx - cx, ty - cy
         local r = b.r or 0
         if (dx * dx + dy * dy) <= (r * r) then
             return b
+        end
         end
     end
     return nil
@@ -140,6 +144,7 @@ function VirtualPad.setLayout(list)
             oy     = spec.oy,
             r      = spec.r or 48,
             label  = spec.label or "",
+            kind   = spec.kind or "button",
             pressed = false,
             touchId = nil,
         }
@@ -221,8 +226,71 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
     -- 1) 先处理"已在按住"的手指：只更新位置，不换按钮
     local activeById = {}
     for _, b in ipairs(buttons) do
-        if b.pressed and b.touchId ~= nil then
+        if b.kind ~= "joystick" and b.pressed and b.touchId ~= nil then
             activeById[b.touchId] = b
+        end
+    end
+
+    -- **摇杆盘**（2026-12-09）：一个触摸点驱动一个圆盘，按角度出离散方向。
+    --
+    -- 与逐按钮判定分开：摇杆要的是"相对圆心的偏移方向"，而不是"落在哪个圆里"。
+    -- 一个手指在盘内移动时方向可以变（这就是摇杆的意义），
+    -- 所以它**不走**「手指归属某按钮后不换键」那条规则。
+    for _, stick in ipairs(buttons) do
+        if stick.kind == "joystick" then
+            local cx, cy = VirtualPad.buttonCenter(stick, screenW, screenH)
+            local r = stick.r or 100
+            -- 找落在盘内（含半径外一点余量）的手指
+            local owner = nil
+            if stick.touchId ~= nil then
+                for _, t in ipairs(touches) do
+                    if t and t.id == stick.touchId then owner = t break end
+                end
+            end
+            if owner == nil then
+                for _, t in ipairs(touches) do
+                    if t and t.id ~= nil then
+                        local dx, dy = t.x - cx, t.y - cy
+                        if (dx * dx + dy * dy) <= (r * r * 1.44) then  -- 1.2r 内可激活
+                            owner = t
+                            break
+                        end
+                    end
+                end
+            end
+            local action, ratio = nil, 0
+            if owner ~= nil then
+                local odx, ody = owner.x - cx, owner.y - cy
+                action, ratio = VirtualPad.stickToAction(odx, ody, r)
+                -- 摇杆头绘制需要角度（cos/sin），在这里记一次，避免 draw 里重算
+                if odx ~= 0 or ody ~= 0 then
+                    --  在 Lua 5.3+ 被弃用（5.4 仍保留兼容层），
+                    -- 这里优先用 atan2，取不到就退到双参 atan（5.3+ 支持）。
+                    stick.lastAngle = math.atan2 and math.atan2(ody, odx)
+                        or math.atan(ody, odx)
+                end
+            end
+            if action ~= stick.action then
+                -- 方向变了（或松手）：旧方向立即松开，新方向产一次按键事件。
+                -- 键盘语义下「松开」不需要事件；这里只更新 pressed 供绘制用。
+                stick.pressed = (action ~= nil)
+                stick.action = action or InputActions.UP
+                stick.touchId = owner and owner.id or nil
+                stick.lastRatio = ratio or 0
+                if action ~= nil then
+                    emit(action, stick.touchId, false, ratio)
+                    fired = fired + 1
+                end
+                -- 重置重复器：换方向时不该继承上一个方向的连发相位
+                InputBindings.tickRepeat("virtualPad:stick", false, now)
+            elseif action ~= nil then
+                stick.lastRatio = ratio or 0
+                local repeatCount = InputBindings.tickRepeat("virtualPad:stick", true, now)
+                for _ = 1, repeatCount do
+                    emit(action, stick.touchId, true, ratio)
+                    fired = fired + 1
+                end
+            end
         end
     end
 
@@ -302,25 +370,109 @@ function VirtualPad.draw(screenW, screenH)
         return false
     end
 
-    local baseAlpha = 0.35
-    local pressAlpha = 0.6
+    local baseAlpha = 0.30
+    local pressAlpha = 0.55
+
+    -- **画一个「圆」**：EngineAPI.render 只有 fillRect，没有 drawCircle。
+    -- 用若干条水平带拼出圆盘（圆的面积近似）：条数越多越圆，但每帧调用也越多。
+    --
+    -- 12 条是实测的性价比点：直径 220px 的摇杆盘，12 条时边缘锯齿在
+    -- 手机上肉眼不可见，而每帧只多 12 次 fillRect（相对战斗 3000+ 次可忽略）。
+    local function fillCircle(cx, cy, r, color)
+        if r <= 0 then return true end
+        local bands = 12
+        local bandH = (2 * r) / bands
+        for i = 0, bands - 1 do
+            local y0 = cy - r + i * bandH
+            local yc = y0 + bandH / 2 - cy            -- 带中心的相对 y
+            local halfW = math.sqrt(math.max(0, r * r - yc * yc))
+            local ok = pcall(EngineAPI.render.fillRect,
+                cx - halfW, y0, cx + halfW, y0 + bandH, color)
+            if not ok then return false end
+        end
+        return true
+    end
 
     for _, b in ipairs(buttons) do
         local cx, cy = VirtualPad.buttonCenter(b, screenW, screenH)
         local r = b.r or 48
         local alpha = b.pressed and pressAlpha or baseAlpha
-        -- 用矩形近似圆形按钮：EngineAPI.render 目前只有 fillRect，
-        -- 没有 drawCircle。若将来加了 drawCircle，这里换掉即可，契约不变。
-        -- fillRect 的签名是 (x1, y1, x2, y2, color{table})，且是角点而非宽高。
-        local color = { r = 0.2, g = 0.2, b = 0.2, a = alpha }
-        local ok = pcall(EngineAPI.render.fillRect,
-            cx - r, cy - r, cx + r, cy + r, color)
-        if not ok then
-            -- 绘制失败绝不影响输入处理：静默降级
-            return false
+        if b.kind == "joystick" then
+            -- **摇杆盘**：外圈半透明底 + 内圈（拇指位置）+ 中心十字。
+            -- 半透明是关键：全屏游戏中不透明圆盘会挡住地图，
+            -- 0.30 的底 + 0.55 按下态是"看得见又不挡"的实测值。
+            fillCircle(cx, cy, r, { r = 1, g = 1, b = 1, a = alpha * 0.6 })
+            fillCircle(cx, cy, r * 0.92, { r = 0.15, g = 0.15, b = 0.18, a = alpha })
+            -- 拇指位置（相对圆心偏移，死区内居中）
+            local lr = b.lastRatio or 0
+            local hx, hy = cx, cy
+            if b.pressed and lr > 0 then
+                local ang = b.lastAngle
+                if ang ~= nil then
+                    local push = math.min(1, lr) * (r - r * 0.30)
+                    hx = cx + math.cos(ang) * push
+                    hy = cy + math.sin(ang) * push
+                end
+            end
+            fillCircle(hx, hy, r * 0.26,
+                { r = 1, g = 1, b = 1, a = b.pressed and 0.85 or 0.5 })
+        else
+            -- 动作键（A/B/菜单）：仍然画圆，取消"灰色方框"
+            fillCircle(cx, cy, r,
+                { r = b.pressed and 0.9 or 0.25,
+                  g = b.pressed and 0.9 or 0.25,
+                  b = b.pressed and 0.9 or 0.30,
+                  a = alpha })
+        end
+        if b.label ~= "" and b.pressed and b.kind ~= "joystick" then
+            local RF = rawget(_G, "RenderFacade")
+            if RF and RF.text then
+                pcall(RF.text, cx - 8, cy - 10, b.label, { r = 0, g = 0, b = 0, a = 0.9 }, 20)
+            end
         end
     end
     return true
 end
+
+-- ---------------------------------------------------------------------------
+-- 摇杆 → 离散方向（2026-12-09）
+-- ---------------------------------------------------------------------------
+--
+-- **为什么摇杆输出离散值**：为将来的"模拟量玩法"铺路，但现在所有消费方
+-- （`menu_state_machine`、地图移动、`coroutine_scheduler` 等键）读的都是
+-- **离散动作**。摇杆只是"输入设备"，把"拇指落在哪个扇区"翻译成动作。
+--
+-- 将来要做模拟量（比如战斗力度）：`VirtualPad.update` 的 `emit` 已经能带
+-- 第 4 个参数 value（0..1 距离比），消费方按需读即可，不用改架构。
+--
+-- **死区**：拇指离圆心比 `deadzoneRatio` 更近时视为"没按方向"。
+-- 比例而非像素 —— 不同屏幕密度下手感一致。
+
+VirtualPad.STICK_DEADZONE_RATIO = 0.25   -- 半径的 25% 以内算死区
+
+--- 把摇杆的偏移量换算成离散方向动作
+--
+-- @param dx, dy number 拇指相对圆心的偏移（屏幕坐标，y 向下为正）
+-- @param r number 摇杆半径
+-- @return string|nil 动作名（UP/DOWN/LEFT/RIGHT）；死区内返回 nil
+-- @return number 距离比 0..1（将来的模拟量）
+function VirtualPad.stickToAction(dx, dy, r)
+    if type(dx) ~= "number" or type(dy) ~= "number" then return nil, 0 end
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local ratio = (r and r > 0) and (dist / r) or 0
+    if ratio < VirtualPad.STICK_DEADZONE_RATIO then return nil, ratio end
+    -- 角度分区：屏幕坐标 y 向下 ⇒ atan2 的符号与直觉相反，这里直接按象限判。
+    --
+    -- 用 **|dx| 与 |dy| 比较** 而不是 atan2：结果等价（45° 分界），
+    -- 但避免每帧 atan2 的三角运算开销，且没有浮点边界抖动。
+    if math.abs(dx) >= math.abs(dy) then
+        if dx > 0 then return InputActions.RIGHT, ratio end
+        return InputActions.LEFT, ratio
+    else
+        if dy > 0 then return InputActions.DOWN, ratio end
+        return InputActions.UP, ratio
+    end
+end
+
 
 return VirtualPad

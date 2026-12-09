@@ -1,0 +1,159 @@
+-- test_virtual_pad_joystick.lua
+-- 虚拟摇杆 → 离散方向的转换（2026-12-09）
+--
+-- 背景：原来的虚拟手柄是 D-pad（四个独立圆）。用户希望改成**摇杆**，
+-- 为将来的模拟量玩法铺路（input_actions 的 value 字段已预留
+-- "0..1 摇杆派生事件带力度"）。
+--
+-- 设计：摇杆盘按 |dx| 与 |dy| 比较分区（等价于 45° 分界），
+-- 死区按半径比例（25%），输出**离散动作**给现有消费方，同时把距离比
+-- 作为 emit 的第 4 个参数带出去（消费方按需读）。
+--
+-- TestHelper 签名：assertEquals(expected, actual, message) / assertTrue(v, msg)
+
+local TestHelper = require("tests.test_helper")
+local VirtualPad = require("framework.virtual_pad")
+local InputActions = require("framework.input_actions")
+
+local T = {}
+local R = 100
+
+--- 把偏移量喂给 stickToAction 并返回动作名
+local function act(dx, dy, r)
+    local a = VirtualPad.stickToAction(dx, dy, r or R)
+    return a
+end
+
+-- ---------------------------------------------------------------------------
+-- 1) 四向判定
+-- ---------------------------------------------------------------------------
+function T.joystickRight()
+    TestHelper.assertEquals(InputActions.RIGHT, act(80, 0), "正右")
+    TestHelper.assertEquals(InputActions.RIGHT, act(80, 30), "右偏下但 |dx|>|dy|")
+    TestHelper.assertEquals(InputActions.RIGHT, act(80, -30), "右偏上但 |dx|>|dy|")
+end
+
+function T.joystickLeft()
+    TestHelper.assertEquals(InputActions.LEFT, act(-80, 0), "正左")
+    TestHelper.assertEquals(InputActions.LEFT, act(-80, 30), "左偏下")
+end
+
+function T.joystickDown()
+    TestHelper.assertEquals(InputActions.DOWN, act(0, 80), "正下")
+    TestHelper.assertEquals(InputActions.DOWN, act(30, 80), "下偏右但 |dy|>|dx|")
+end
+
+function T.joystickUp()
+    TestHelper.assertEquals(InputActions.UP, act(0, -80), "正上")
+    TestHelper.assertEquals(InputActions.UP, act(-30, -80), "上偏左")
+end
+
+-- ---------------------------------------------------------------------------
+-- 2) 死区
+-- ---------------------------------------------------------------------------
+function T.joystickDeadzoneCenter()
+    local a = act(0, 0)
+    TestHelper.assertTrue(a == nil, "圆心必须无方向，实得 " .. tostring(a))
+end
+
+function T.joystickDeadzoneInside()
+    -- 25% 半径以内是死区
+    local a = act(20, 0)
+    TestHelper.assertTrue(a == nil, "20% 半径内必须无方向，实得 " .. tostring(a))
+end
+
+function T.joystickOutsideDeadzone()
+    -- 30% 半径外应有方向
+    local a = act(30, 0)
+    TestHelper.assertEquals(InputActions.RIGHT, a, "30% 半径外必须有方向")
+end
+
+-- ---------------------------------------------------------------------------
+-- 3) 距离比（将来的模拟量）
+-- ---------------------------------------------------------------------------
+function T.joystickRatioFull()
+    local _, ratio = VirtualPad.stickToAction(R, 0, R)
+    TestHelper.assertTrue(math.abs(ratio - 1.0) < 0.01,
+        "满半径距离比应约 1.0，实得 " .. tostring(ratio))
+end
+
+function T.joystickRatioHalf()
+    local _, ratio = VirtualPad.stickToAction(R * 0.5, 0, R)
+    TestHelper.assertTrue(math.abs(ratio - 0.5) < 0.01,
+        "半半径距离比应约 0.5，实得 " .. tostring(ratio))
+end
+
+function T.joystickRatioBeyondRadius()
+    -- 拇指移到盘外：距离比可以 >1，调用方自行 clamp
+    local _, ratio = VirtualPad.stickToAction(R * 1.5, 0, R)
+    TestHelper.assertTrue(ratio > 1.0,
+        "盘外距离比应 >1（由调用方钳制），实得 " .. tostring(ratio))
+end
+
+-- ---------------------------------------------------------------------------
+-- 4) 45° 分界（|dx| >= |dy| 判横向）
+-- ---------------------------------------------------------------------------
+function T.joystickDiagonalBoundary()
+    -- 正好 45°：|dx| == |dy| ⇒ 按代码是横向
+    TestHelper.assertEquals(InputActions.RIGHT, act(50, 50), "45° 归横向（|dx|>=|dy|）")
+    -- 略偏纵向就该是 DOWN
+    TestHelper.assertEquals(InputActions.DOWN, act(49, 51), "略偏纵 ⇒ DOWN")
+end
+
+-- ---------------------------------------------------------------------------
+-- 5) 布局：默认含摇杆、不含独立方向键
+-- ---------------------------------------------------------------------------
+function T.joystickDefaultLayoutHasStick()
+    local hasStick = false
+    local dirButtons = 0
+    for _, spec in ipairs(VirtualPad.DEFAULT_BUTTONS) do
+        if spec.kind == "joystick" then hasStick = true end
+        if spec.id == "up" or spec.id == "down"
+            or spec.id == "left" or spec.id == "right" then
+            dirButtons = dirButtons + 1
+        end
+    end
+    TestHelper.assertTrue(hasStick, "默认布局必须有摇杆（kind = joystick）")
+    TestHelper.assertEquals(0, dirButtons,
+        "默认布局不应再有独立方向键（摇杆取代 D-pad）")
+end
+
+function T.joystickActionButtonsPreserved()
+    local ids = {}
+    for _, spec in ipairs(VirtualPad.DEFAULT_BUTTONS) do ids[spec.id] = true end
+    TestHelper.assertTrue(ids.accept == true, "A 键必须保留")
+    TestHelper.assertTrue(ids.cancel == true, "B 键必须保留")
+    TestHelper.assertTrue(ids.menu == true, "菜单键必须保留")
+end
+
+function T.joystickDeadzoneRatioSane()
+    local r = VirtualPad.STICK_DEADZONE_RATIO
+    TestHelper.assertTrue(type(r) == "number" and r > 0 and r < 0.5,
+        "死区比例应在 (0, 0.5)，实得 " .. tostring(r))
+end
+
+-- ---------------------------------------------------------------------------
+function T.runAll()
+    print(string.rep("=", 60))
+    print("虚拟摇杆 → 离散方向测试")
+    print(string.rep("=", 60))
+
+    T.joystickRight()
+    T.joystickLeft()
+    T.joystickDown()
+    T.joystickUp()
+    T.joystickDeadzoneCenter()
+    T.joystickDeadzoneInside()
+    T.joystickOutsideDeadzone()
+    T.joystickRatioFull()
+    T.joystickRatioHalf()
+    T.joystickRatioBeyondRadius()
+    T.joystickDiagonalBoundary()
+    T.joystickDefaultLayoutHasStick()
+    T.joystickActionButtonsPreserved()
+    T.joystickDeadzoneRatioSane()
+
+    return TestHelper.getStats().failed == 0
+end
+
+return T

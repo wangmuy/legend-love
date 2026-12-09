@@ -62,6 +62,7 @@ local T = {
     menu_align = require("tests.unit.test_menu_align"),
     sprite_decoder = require("tests.unit.test_sprite_decoder"),
     virtual_pad_wiring = require("tests.unit.test_virtual_pad_wiring"),
+    virtual_pad_joystick = require("tests.unit.test_virtual_pad_joystick"),
     engine_conformance = require("tests.unit.test_engine_conformance"),
     sprite_anim = require("tests.unit.test_sprite_anim"),
     battle_rules = require("tests.unit.test_battle_rules"),
@@ -697,6 +698,14 @@ function TestRunner.runAll()
     totalStats.passed = totalStats.passed + vpwStats.passed
     totalStats.failed = totalStats.failed + vpwStats.failed
     allPassed = allPassed and vpwResult
+
+    TestHelper.resetCounts()
+    local vpjResult = T.virtual_pad_joystick.runAll()
+    local vpjStats = TestHelper.getStats()
+    totalStats.total = totalStats.total + vpjStats.total
+    totalStats.passed = totalStats.passed + vpjStats.passed
+    totalStats.failed = totalStats.failed + vpjStats.failed
+    allPassed = allPassed and vpjResult
 
     TestHelper.resetCounts()
     local ecfResult = T.engine_conformance.runAll()
