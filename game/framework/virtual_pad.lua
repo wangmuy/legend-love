@@ -272,10 +272,25 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 end
             end
             local action, ratio = nil, 0
+            if owner == nil then
+                stick.grabbed = false
+                stick.lastDX, stick.lastDY = 0, 0
+            end
             if owner ~= nil then
                 local odx, ody = owner.x - cx, owner.y - cy
                 action, ratio = VirtualPad.stickToAction(odx, ody, r)
-                -- 摇杆头绘制需要角度（cos/sin），在这里记一次，避免 draw 里重算
+                -- **摇杆头的位置每帧都要更新**（2026-12-10 用户实测：
+                -- 「高亮点没有随手变位置，感觉没有即时反馈」）
+                --
+                -- 原来 lastAngle 只在这个 if 块里算，而方向不变时走的是
+                -- 下面的 elseif 分支 —— 视觉上拇指头就冻在第一次的角度，
+                -- 手指在同一象限里移动完全没有反馈。这里改成**只要手指抓住
+                -- 就每帧更新比例与角度**，与方向判定解耦。
+                stick.lastRatio = ratio or 0
+                -- **抓住状态与方向无关**：手指按在中心（死区）也算抓住，
+                -- 这样待命点会有「被按住」的视觉反馈（2026-12-10）。
+                stick.grabbed = true
+                stick.lastDX, stick.lastDY = odx, ody
                 if odx ~= 0 or ody ~= 0 then
                     --  在 Lua 5.3+ 被弃用（5.4 仍保留兼容层），
                     -- 这里优先用 atan2，取不到就退到双参 atan（5.3+ 支持）。
@@ -469,22 +484,29 @@ function VirtualPad.draw(screenW, screenH)
                   a = b.pressed and 0.95 or 0.75 })   -- ① 亮边（高亮外圈）
             fillCircle(cx, cy, r * 0.90,
                 { r = 0.10, g = 0.12, b = 0.16, a = 0.34 })   -- ② 半透明内盘
-            -- 拇指位置（相对圆心偏移；未按下或死区内居中）
-            local lr = b.lastRatio or 0
+            -- **拇指头位置：直接用记录的精确偏移**（2026-12-10）
+            --
+            -- 原来走 angle + cos/sin 还原，且只在方向变化时更新 ⇒ 拇指头冻住。
+            -- 现在 update 每帧把 `lastDX/lastDY` 存下来，这里**按比例缩放**：
+            -- 手指偏移超过半径就贴到边缘（视觉上"推到底"），
+            -- 所以拇指头永远跟着手指走，手感即时。
             local hx, hy = cx, cy
-            if b.pressed and lr > 0 then
-                local ang = b.lastAngle
-                if ang ~= nil then
-                    local push = math.min(1, lr) * (r * 0.66)
-                    hx = cx + math.cos(ang) * push
-                    hy = cy + math.sin(ang) * push
+            if b.grabbed then
+                local dxp = b.lastDX or 0
+                local dyp = b.lastDY or 0
+                local d = math.sqrt(dxp * dxp + dyp * dyp)
+                local maxPush = r * 0.62          -- 拇指头能移动的最大距离
+                if d > maxPush and d > 0 then
+                    local k = maxPush / d
+                    dxp, dyp = dxp * k, dyp * k
                 end
+                hx, hy = cx + dxp, cy + dyp
             end
-            -- ③ 拇指头：按下时更亮更大，未按下时是"待命点"（中央反馈）
-            local hr = b.pressed and (r * 0.30) or (r * 0.22)
+            -- ③ 拇指头：抓住时更亮更大；未抓住时是"待命点"
+            local hr = b.grabbed and (r * 0.30) or (r * 0.22)
             fillCircle(hx, hy, hr,
                 { r = 1, g = 1, b = 1,
-                  a = b.pressed and 0.95 or 0.55 })    -- ③ 拇指头 / 待命点
+                  a = b.grabbed and 0.95 or 0.55 })    -- ③ 拇指头 / 待命点
             -- 中心十字：即使拇指移开也能看到圆心在哪（对准更容易）
             local arm = r * 0.10
             local t = math.max(2, r * 0.025)

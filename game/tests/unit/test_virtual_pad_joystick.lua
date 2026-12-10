@@ -223,6 +223,72 @@ function T.dragSameDirectionNoRepeat()
     TestHelper.assertTrue(feed(st, 70, 65) == nil, "同方向第三帧不出按下事件")
 end
 
+
+-- ---------------------------------------------------------------------------
+-- 7) 拇指头跟随（2026-12-10 用户实测：「高亮点没有随手变位置」）
+-- ---------------------------------------------------------------------------
+--
+-- 根因：`lastAngle` 只在方向变化时算，同一方向内移动时拇指头冻住。
+-- 修法：update 每帧记录 `lastDX/lastDY`（精确偏移），draw 按比例缩放到
+-- `r*0.62` 以内画拇指头。
+
+local THUMB_MAX = 0.62   -- 与 draw 里的 maxPush 比例一致
+
+--- 复刻 draw 里的拇指头位移计算
+-- @return number hx, hy 相对圆心的偏移（已按 maxPush 钳制）
+local function thumbOffset(dx, dy, r)
+    local d = math.sqrt(dx * dx + dy * dy)
+    local maxPush = r * THUMB_MAX
+    if d > maxPush and d > 0 then
+        local k = maxPush / d
+        return dx * k, dy * k
+    end
+    return dx, dy
+end
+
+function T.thumbFollowsExactlyInsideRadius()
+    local hx, hy = thumbOffset(30, -20, R)
+    TestHelper.assertTrue(math.abs(hx - 30) < 0.01, "半径内 x 应等于手指偏移")
+    TestHelper.assertTrue(math.abs(hy + 20) < 0.01, "半径内 y 应等于手指偏移")
+end
+
+function T.thumbClampedAtEdge()
+    -- 手指推到盘外：拇指头贴在 r*0.62 处，不跟出盘
+    local hx, hy = thumbOffset(500, 0, R)
+    TestHelper.assertTrue(math.abs(hx - R * THUMB_MAX) < 0.01,
+        "盘外应钳到 r*0.62，实得 " .. tostring(hx))
+    TestHelper.assertTrue(math.abs(hy) < 0.01, "y 不应有分量")
+end
+
+function T.thumbClampKeepsDirection()
+    -- 钳制只改长度不改方向：斜推 (300,300) 的 hx/hy 应相等
+    local hx, hy = thumbOffset(300, 300, R)
+    TestHelper.assertTrue(math.abs(hx - hy) < 0.01,
+        "对角钳制后仍应 45°，实得 (" .. tostring(hx) .. "," .. tostring(hy) .. ")")
+    local dist = math.sqrt(hx * hx + hy * hy)
+    TestHelper.assertTrue(math.abs(dist - R * THUMB_MAX) < 0.01,
+        "钳制后长度应为 r*0.62，实得 " .. tostring(dist))
+end
+
+function T.thumbMovesWithinSameQuadrant()
+    -- **核心**：同一象限内两处不同位置，拇指头必须不同
+    local x1, y1 = thumbOffset(20, -20, R)     -- 右上近中心
+    local x2, y2 = thumbOffset(60, -60, R)     -- 右上靠边
+    TestHelper.assertTrue(x1 ~= x2 or y1 ~= y2,
+        "同一象限内移动，拇指头位置必须变化（旧代码会冻住）")
+end
+
+function T.thumbZeroOffsetCentered()
+    local hx, hy = thumbOffset(0, 0, R)
+    TestHelper.assertTrue(hx == 0 and hy == 0, "偏移为 0 时拇指头在圆心")
+end
+
+function T.thumbMaxPushIsReasonable()
+    -- maxPush 应该在 (0.4, 0.8)r —— 太小拇指头不动，太大会顶到边框外
+    TestHelper.assertTrue(THUMB_MAX > 0.4 and THUMB_MAX < 0.8,
+        "maxPush 比例应在 (0.4, 0.8)，实得 " .. tostring(THUMB_MAX))
+end
+
 -- ---------------------------------------------------------------------------
 function T.runAll()
     print(string.rep("=", 60))
@@ -249,6 +315,12 @@ function T.runAll()
     T.dragReturnToCenterStaysSilent()
     T.dragUpAfterCenterNotStuck()
     T.dragSameDirectionNoRepeat()
+    T.thumbFollowsExactlyInsideRadius()
+    T.thumbClampedAtEdge()
+    T.thumbClampKeepsDirection()
+    T.thumbMovesWithinSameQuadrant()
+    T.thumbZeroOffsetCentered()
+    T.thumbMaxPushIsReasonable()
 
     return TestHelper.getStats().failed == 0
 end
