@@ -270,6 +270,12 @@ function M.on_input(event)
 
     elseif cls == "InputEventScreenTouch" then
         pcall(EA.input._injectTouch, event.index, event.position, event.pressed)
+
+    elseif cls == "InputEventScreenDrag" then
+        -- **按住拖动**（2026-12-10）：Godot 的触摸按下/抬起走 ScreenTouch，
+        -- 按住后的移动走 ScreenDrag。原来只转发 ScreenTouch ⇒
+        -- `shared.touches` 的坐标永远停在按下那一刻 ⇒ 虚拟摇杆高亮点不跟手。
+        pcall(EA.input._injectTouchDrag, event.index, event.position)
     end
 end
 

@@ -557,6 +557,7 @@ func _process(delta: float) -> void:
 		return
 	_frame += 1
 	_lua_call_with("update", delta)
+
 	queue_redraw()
 
 func _draw() -> void:

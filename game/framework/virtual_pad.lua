@@ -162,6 +162,7 @@ function VirtualPad.getLayout()
         out[#out + 1] = {
             id = b.id, action = b.action, anchor = b.anchor,
             ox = b.ox, oy = b.oy, r = b.r, label = b.label,
+            kind = b.kind,          -- 绘制/排障需要区分摇杆与动作键
             pressed = b.pressed,
         }
     end

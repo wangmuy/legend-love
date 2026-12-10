@@ -399,6 +399,30 @@ local function build(Bridge, shared)
         return true
     end
 
+    --- **注入触摸拖动**（2026-12-10，虚拟摇杆"不跟手"的根因之二）
+    --
+    -- Godot 的 `InputEventScreenTouch` 只在按下/抬起时到达；按住移动发的是
+    -- `InputEventScreenDrag`。原来这条链路**两端都没处理**：
+    --   · `host.gd` 的 `_input` 没有 Drag 分支 ⇒ `_touches` 不更新
+    --   · `boot_godot.on_input` 只转发 ScreenTouch ⇒ 本函数从未被调到
+    -- 结果 `shared.touches[id]` 永远停在按下那一刻的坐标 ⇒
+    -- `VirtualPad.update` 每帧读到同一个位置 ⇒ 高亮点只在按下时跳一下。
+    --
+    -- **只更新「状态」通道，不写 `touchFresh`**：拖动不是一次新的点击事件，
+    -- 写进去会让虚拟手柄误判为「又按了一下」。
+    --
+    -- @param index number 触摸 id
+    -- @param pos userdata|table Godot Vector2 或 {x,y}
+    -- @return boolean 是否更新成功（手指不在 touches 里就忽略）
+    function M._injectTouchDrag(index, pos)
+        local i = math.floor(tonumber(index) or -1)
+        if i < 0 or shared.touches[i] == nil then return false end
+        local x, y = vecXY(pos)
+        if not (x and y) then return false end
+        shared.touches[i] = { id = i, x = x, y = y }
+        return true
+    end
+
     ------------------------------------------------------------------------
     -- 八、11 条契约
     ------------------------------------------------------------------------
@@ -775,9 +799,21 @@ local function build(Bridge, shared)
         --
         -- 语义上 ② 属于「事件」通道（读过即清），而 ① 是「状态」通道，
         -- 与 input.getKey 的队列语义一致（一次点击只被消费一次）。
+        -- **touchFresh 只用来"补一次已离开的点击"，不能覆盖还按着的点的最新坐标**
+        -- （2026-12-11 用户实测：虚拟摇杆"不跟手"的最终根因）
+        --
+        -- `touchFresh` 是按下那一刻的快照。原来这里无条件把它写进 out 并置
+        -- `seen[idx]=true` ⇒ 下面遍历 `shared.touches`（**持续更新**的真实位置）
+        -- 时 `not seen[idx]` 把它跳过 ⇒ `getTouches` 永远返回**按下时的坐标** ⇒
+        -- 虚拟摇杆的高亮点只在按下时跳一下，之后怎么拖都不动。
+        --
+        -- 正确语义：
+        --   · 点**还在** `shared.touches` 里 ⇒ 用它（最新坐标），忽略 fresh
+        --   · 点**已不在** touches 里（同帧按下+抬起）⇒ 用 fresh 补一次
         for idx, t in pairs(shared.touchFresh or {}) do
             if type(t) == "table"
-                and type(t.x) == "number" and type(t.y) == "number" then
+                and type(t.x) == "number" and type(t.y) == "number"
+                and shared.touches[idx] == nil then
                 out[#out + 1] = { id = t.id or idx, x = t.x, y = t.y }
                 seen[idx] = true
             end
