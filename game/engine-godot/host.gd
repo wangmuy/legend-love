@@ -626,6 +626,17 @@ func _input(event: InputEvent) -> void:
 			_touches[event.index] = event.position
 		else:
 			_touches.erase(event.index)
+	elif event is InputEventScreenDrag:
+		# **手指拖动必须更新坐标**（2026-12-10 用户实测：虚拟摇杆"不跟手"）
+		#
+		# `InputEventScreenTouch` 只在按下/抬起时到达；手指按住后移动发出的是
+		# `InputEventScreenDrag`。原来**完全没处理** Drag ⇒ `_touches[id]` 永远
+		# 停在按下时的坐标 ⇒ 虚拟摇杆每帧读到同一个位置 ⇒
+		# 高亮点只在按下那一刻跳到初始位置，之后怎么拖都不动。
+		#
+		# 同时要标记 `touchFresh`：`EngineAPI.input.getTouches` 的「状态」通道
+		# 和「事件」通道机制见 impl/input.lua 的说明，拖动只改状态即可。
+		_touches[event.index] = event.position
 
 	if not _started:
 		return
