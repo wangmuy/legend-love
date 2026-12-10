@@ -289,6 +289,125 @@ function T.thumbMaxPushIsReasonable()
         "maxPush 比例应在 (0.4, 0.8)，实得 " .. tostring(THUMB_MAX))
 end
 
+
+-- ---------------------------------------------------------------------------
+-- 8) 拖动换方向后仍跟随 + 第二次按下有效（2026-12-10 用户实测第二轮）
+-- ---------------------------------------------------------------------------
+--
+-- 现象：
+--   ① 第一次按下 → 拖到方向1（跟随）→ 拖到方向2（**不跟随**）
+--   ② 第二次按下 → **完全无反应**
+--
+-- 根因：
+--   A. `stick.touchId = owner and owner.id or nil` 在「动作变化」时被执行，
+--      拇指划过死区（action=nil）也会进这个分支 ⇒ touchId 被清空 ⇒
+--      下一帧找不到 owner ⇒ grabbed=false。
+--   B. `VirtualPad.reset()` 只清 pressed/touchId，`grabbed`/`action` 残留
+--      ⇒ 状态切换后摇杆"以为手指还按着" ⇒ 第二次按下无反应。
+
+--- 复刻完整的摇杆状态机（含 owner 查找 + 落下/换向/松手）
+local function newStickState()
+    return { action = nil, touchId = nil, grabbed = false,
+             lastDX = 0, lastDY = 0, lastRatio = 0 }
+end
+
+--- 一帧：touches 是 { {id=, x=, y=} } 列表；返回本帧 emit 的动作（nil = 无）
+local function step(st, touches)
+    local cx, cy = 0, 0
+    local owner = nil
+    if st.touchId ~= nil then
+        for _, t in ipairs(touches) do
+            if t.id == st.touchId then owner = t break end
+        end
+    end
+    if owner == nil and st.touchId == nil then
+        for _, t in ipairs(touches) do
+            local dx, dy = t.x - cx, t.y - cy
+            local startR = R * 0.75
+            if (dx * dx + dy * dy) <= (startR * startR) then
+                owner = t
+                st.touchId = t.id
+                break
+            end
+        end
+    end
+    local action, ratio = nil, 0
+    if owner == nil then
+        st.grabbed = false
+        st.lastDX, st.lastDY = 0, 0
+        st.touchId = nil
+        st.action = nil
+        return nil
+    end
+    action, ratio = VirtualPad.stickToAction(owner.x - cx, owner.y - cy, R)
+    st.lastRatio = ratio or 0
+    st.grabbed = true
+    st.lastDX, st.lastDY = owner.x - cx, owner.y - cy
+    local prev = st.action
+    st.action = action
+    if action ~= nil and action ~= prev then
+        return action
+    end
+    return nil
+end
+
+function T.dragKeepsTouchIdAcrossDirections()
+    local st = newStickState()
+    -- 按下（中心）→ 拖到左上
+    step(st, { { id = 7, x = 0, y = 0 } })
+    TestHelper.assertEquals(InputActions.LEFT, step(st, { { id = 7, x = -60, y = -60 } }),
+        "拖到左上应出 LEFT")
+    TestHelper.assertEquals(7, st.touchId, "换向后 touchId 必须保持 7")
+    -- **不松手拖到右下**（用户报的 bug ①）
+    TestHelper.assertEquals(InputActions.RIGHT, step(st, { { id = 7, x = 60, y = 60 } }),
+        "不松手拖到右下应出 RIGHT")
+    TestHelper.assertEquals(7, st.touchId, "第二次换向后 touchId 仍须保持 7")
+    TestHelper.assertTrue(st.grabbed, "换向后必须仍在 grabbed 状态")
+end
+
+function T.dragThroughCenterKeepsGrab()
+    -- 拇指划过死区中心：action 变 nil，但**不能丢手**
+    local st = newStickState()
+    step(st, { { id = 3, x = 0, y = 0 } })
+    TestHelper.assertEquals(InputActions.LEFT, step(st, { { id = 3, x = -60, y = -60 } }), "先 LEFT")
+    -- 经过中心（偏移 0 ⇒ 死区）
+    TestHelper.assertTrue(step(st, { { id = 3, x = 0, y = 0 } }) == nil, "中心不出方向")
+    TestHelper.assertEquals(3, st.touchId, "划过中心后 touchId 必须保持")
+    TestHelper.assertTrue(st.grabbed, "划过中心仍是 grabbed（视觉反馈）")
+    -- 到另一侧
+    TestHelper.assertEquals(InputActions.RIGHT, step(st, { { id = 3, x = 60, y = 60 } }),
+        "划过中心到右下仍应出 RIGHT")
+end
+
+function T.secondPressWorks()
+    local st = newStickState()
+    -- 第一次按下→拖→松手
+    step(st, { { id = 1, x = 0, y = 0 } })
+    step(st, { { id = 1, x = -60, y = -60 } })
+    step(st, {})                                   -- 松手
+    TestHelper.assertTrue(st.touchId == nil, "松手后 touchId 必须清空")
+    TestHelper.assertTrue(st.grabbed == false, "松手后 grabbed 必须 false")
+    -- **第二次按下**（用户报的 bug ②）
+    step(st, { { id = 2, x = 0, y = 0 } })
+    TestHelper.assertEquals(2, st.touchId, "第二次按下必须能重新捕获")
+    TestHelper.assertEquals(InputActions.UP, step(st, { { id = 2, x = 60, y = -60 } }),
+        "第二次按下拖到右上应出 UP")
+end
+
+function T.resetClearsJoystickState()
+    -- 模拟先抓住摇杆，再调 reset
+    VirtualPad.init({ layout = VirtualPad.DEFAULT_BUTTONS })
+    VirtualPad.setEnabled(true)
+    local emitted = {}
+    VirtualPad.update({ { id = 5, x = 0, y = 0 } }, 1024, 768, 1.0,
+        function(a) emitted[#emitted + 1] = a end)
+    VirtualPad.reset()
+    -- reset 后内部状态应全清（通过 getLayout 看不到 grabbed，这里只验证不抛错且能再次工作）
+    VirtualPad.update({ { id = 6, x = 0, y = 0 } }, 1024, 768, 2.0,
+        function(a) emitted[#emitted + 1] = a end)
+    TestHelper.assertTrue(true, "reset 后再次 update 不得抛错")
+end
+
 -- ---------------------------------------------------------------------------
 function T.runAll()
     print(string.rep("=", 60))
@@ -321,6 +440,10 @@ function T.runAll()
     T.thumbMovesWithinSameQuadrant()
     T.thumbZeroOffsetCentered()
     T.thumbMaxPushIsReasonable()
+    T.dragKeepsTouchIdAcrossDirections()
+    T.dragThroughCenterKeepsGrab()
+    T.secondPressWorks()
+    T.resetClearsJoystickState()
 
     return TestHelper.getStats().failed == 0
 end

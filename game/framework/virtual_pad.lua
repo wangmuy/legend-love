@@ -273,8 +273,12 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
             end
             local action, ratio = nil, 0
             if owner == nil then
+                -- **真正的松手**（手指已从 touches 消失）：清全部状态
                 stick.grabbed = false
                 stick.lastDX, stick.lastDY = 0, 0
+                stick.touchId = nil
+                stick.action = nil
+                stick.pressed = false
             end
             if owner ~= nil then
                 local odx, ody = owner.x - cx, owner.y - cy
@@ -313,14 +317,19 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 local prev = stick.action
                 stick.pressed = (action ~= nil)
                 stick.action = action            -- **nil 就是 nil，不要顶替成 UP**
-                stick.touchId = owner and owner.id or nil
+                -- **手指归属不能让"动作变化"顺手清掉**（2026-12-10 用户实测：
+                -- 「第一次拖动换方向后就不跟手了」）。
+                --
+                -- 原来写 `stick.touchId = owner and owner.id or nil` ——
+                -- 但这个 if 的进入条件是 `action ~= stick.action`，拇指划过
+                -- 死区时 action=nil 也会进 => touchId 被清空 => 下一帧找不到
+                -- owner => grabbed=false => 高亮点冻住、按键也没响应。
+                --
+                -- 手指的归属只由"是否还在 touches 里"决定（上面那段 owner 查找），
+                -- 这里绝不能因为方向变化而改写它。
+                if owner ~= nil then stick.touchId = owner.id end
                 stick.lastRatio = ratio or 0
                 if action ~= nil and action ~= prev then
-                    -- 清队列：只留新方向这一条，避免旧方向的连发积压
-                    local IM = rawget(_G, "InputManager")
-                    if IM and IM.clearActionQueue then
-                        pcall(IM.clearActionQueue)
-                    end
                     emit(action, stick.touchId, false, ratio)
                     fired = fired + 1
                 end
@@ -394,6 +403,16 @@ function VirtualPad.reset()
         InputBindings.tickRepeat("virtualPad:" .. tostring(b.id), false, 0)
         b.pressed = false
         b.touchId = nil
+        -- **摇杆的附加状态必须一起清**（2026-12-10）：
+        -- 原来只清 pressed/touchId，`grabbed`/`action`/`lastDX`/`lastDY`
+        -- 残留 ⇒ 状态切换后摇杆可能"以为手指还按着"，
+        -- 表现为「第二次按下没反应、高亮点不跟手」。
+        if b.kind == "joystick" then
+            b.grabbed = false
+            b.action = nil
+            b.lastDX, b.lastDY = 0, 0
+            b.lastRatio, b.lastAngle = 0, nil
+        end
     end
 end
 
