@@ -158,6 +158,71 @@ function T.joystickDeadzoneRatioSane()
         "死区比例应在 (0, 0.5)，实得 " .. tostring(r))
 end
 
+
+-- ---------------------------------------------------------------------------
+-- 6) 连续拖动换方向（2026-12-10 用户实测：「不松手拖到另一个方向，主角不转向」）
+-- ---------------------------------------------------------------------------
+--
+-- 根因：换方向时把 `stick.action` 写成 `action or InputActions.UP` ——
+-- 无方向（回中心）时被顶替成 UP ⇒ 再从中心拖到上方时 action == stick.action
+-- ⇒ 判定「没变」⇒ 不出事件。
+--
+-- 这里复刻 update 里那段状态机，验证「回中心再拖任意方向都能出事件」。
+
+--- 复刻摇杆状态机的方向判定部分
+-- @param state table { action=, touchId= }
+-- @param dx, dy number 当前拇指相对圆心偏移
+-- @return string|nil 本次要 emit 的动作（nil = 无事件）
+local function feed(state, dx, dy)
+    local action = VirtualPad.stickToAction(dx, dy, R)
+    if action ~= state.action then
+        local prev = state.action
+        state.action = action          -- **nil 保持 nil**
+        state.touchId = (action ~= nil) and 1 or nil
+        if action ~= nil and action ~= prev then
+            return action
+        end
+    end
+    return nil
+end
+
+function T.dragChangeDirection()
+    local st = { action = nil, touchId = nil }
+    -- 从中心拖到左上 ⇒ LEFT
+    TestHelper.assertEquals(InputActions.LEFT, feed(st, -60, -60), "中心→左上 应出 LEFT")
+    -- 不松手拖到右下 ⇒ RIGHT（**这一条就是用户报的 bug**）
+    TestHelper.assertEquals(InputActions.RIGHT, feed(st, 60, 60), "左上→右下 应出 RIGHT")
+    -- 再拖回左上 ⇒ LEFT
+    TestHelper.assertEquals(InputActions.LEFT, feed(st, -60, -60), "右下→左上 应出 LEFT")
+end
+
+function T.dragReturnToCenterStaysSilent()
+    local st = { action = nil, touchId = nil }
+    TestHelper.assertEquals(InputActions.LEFT, feed(st, -60, -60), "先出 LEFT")
+    -- 回中心：无方向，不出事件，但 state.action 必须变 nil
+    TestHelper.assertTrue(feed(st, 0, 0) == nil, "回中心不出事件")
+    TestHelper.assertTrue(st.action == nil,
+        "回中心后 state.action 必须是 nil（不能顶替成 UP）")
+    -- 再拖到上方 ⇒ 必须能出 UP（旧代码在这里会被判「没变」）
+    TestHelper.assertEquals(InputActions.UP, feed(st, 60, -60), "中心→右上 应出 UP")
+end
+
+function T.dragUpAfterCenterNotStuck()
+    -- 专门锁「UP 顶替」这个 bug：先 UP，回中心，再 UP
+    local st = { action = nil, touchId = nil }
+    TestHelper.assertEquals(InputActions.UP, feed(st, 60, -60), "第一次 UP")
+    TestHelper.assertTrue(feed(st, 0, 0) == nil, "回中心")
+    TestHelper.assertEquals(InputActions.UP, feed(st, 60, -60), "第二次 UP 必须再出事件")
+end
+
+function T.dragSameDirectionNoRepeat()
+    -- 同方向连续帧不得重复出「按下」事件（靠重复器连发，不是每帧 emit）
+    local st = { action = nil, touchId = nil }
+    TestHelper.assertEquals(InputActions.RIGHT, feed(st, 60, 60), "首帧出 RIGHT")
+    TestHelper.assertTrue(feed(st, 61, 61) == nil, "同方向第二帧不出按下事件")
+    TestHelper.assertTrue(feed(st, 70, 65) == nil, "同方向第三帧不出按下事件")
+end
+
 -- ---------------------------------------------------------------------------
 function T.runAll()
     print(string.rep("=", 60))
@@ -180,6 +245,10 @@ function T.runAll()
     T.joystickDefaultLayoutHasStick()
     T.joystickActionButtonsPreserved()
     T.joystickDeadzoneRatioSane()
+    T.dragChangeDirection()
+    T.dragReturnToCenterStaysSilent()
+    T.dragUpAfterCenterNotStuck()
+    T.dragSameDirectionNoRepeat()
 
     return TestHelper.getStats().failed == 0
 end

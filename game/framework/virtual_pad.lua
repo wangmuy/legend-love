@@ -284,13 +284,28 @@ function VirtualPad.update(touches, screenW, screenH, now, emit)
                 end
             end
             if action ~= stick.action then
-                -- 方向变了（或松手）：旧方向立即松开，新方向产一次按键事件。
-                -- 键盘语义下「松开」不需要事件；这里只更新 pressed 供绘制用。
+                -- **方向变了**（2026-12-10 修「连续拖动不换方向」）
+                --
+                -- 原来的两个问题：
+                --   ① 无方向时把 `stick.action` 写成 `InputActions.UP`
+                --      ⇒ 从中心拖到上方时 `action == stick.action`（都是 UP）
+                --      ⇒ 判定「没变」⇒ 不出事件
+                --   ② 换方向时旧方向的重复事件还积压在 actionQueue 里，
+                --      下游每帧只消费一条 ⇒ 新方向要等几十帧才生效
+                --
+                -- 修法：无方向时置 nil（而不是 UP）；换方向时清掉队列里
+                -- 遗留的摇杆事件，让新方向立刻生效。
+                local prev = stick.action
                 stick.pressed = (action ~= nil)
-                stick.action = action or InputActions.UP
+                stick.action = action            -- **nil 就是 nil，不要顶替成 UP**
                 stick.touchId = owner and owner.id or nil
                 stick.lastRatio = ratio or 0
-                if action ~= nil then
+                if action ~= nil and action ~= prev then
+                    -- 清队列：只留新方向这一条，避免旧方向的连发积压
+                    local IM = rawget(_G, "InputManager")
+                    if IM and IM.clearActionQueue then
+                        pcall(IM.clearActionQueue)
+                    end
                     emit(action, stick.touchId, false, ratio)
                     fired = fired + 1
                 end
@@ -394,18 +409,40 @@ function VirtualPad.draw(screenW, screenH)
     --
     -- 12 条是实测的性价比点：直径 220px 的摇杆盘，12 条时边缘锯齿在
     -- 手机上肉眼不可见，而每帧只多 12 次 fillRect（相对战斗 3000+ 次可忽略）。
+    -- **画一个平滑的圆**（2026-12-10 修「边缘不像光滑圆形」）
+    --
+    -- `EngineAPI.render` 只有 fillRect。用「水平带」拼圆时，带的**高度**就是
+    -- 锯齿的粒度：原来 `r/9`（r=150 时 16 条，每条 19px 高）⇒ 边缘是明显的
+    -- 台阶，尤其在大圆上肉眼可见。
+    --
+    -- 改进两点：
+    --   ① **带高 3px（不再随半径放大）**：原 `r/9` 在 r=150 时是 19px/带，
+    --      台阶肉眼可见；3px 足够平滑，且次数可控。
+    --      **不能更细**：`render.fillRect` 每次都 `flushBatchIfNeeded()`
+    --      （打断渲染批次），2px 带高在 r=150 时要 150 次/圆 × 4 个圆 = 600 次/帧，
+    --      会明显拖慢帧率；3px 是「平滑 vs 批次打断」的折中点（约 400 次/帧）。
+    --   ② **左右边界取整数像素 + 内缩半带**：相邻带的半宽差通常 <1px，
+    --      取整后台阶更规矩；用「带上沿/下沿较窄者」算半宽，圆边缘不溢出。
     local function fillCircle(cx, cy, r, color)
         if r <= 0 then return true end
-        -- 半径 150 的盘用 16 条带（更大的圆需要更多带才不显锯齿）
-        local bands = math.max(12, math.floor(r / 9))
-        local bandH = (2 * r) / bands
-        for i = 0, bands - 1 do
+        local bandH = 3
+        local count = math.max(2, math.floor((2 * r) / bandH))
+        bandH = (2 * r) / count
+        for i = 0, count - 1 do
             local y0 = cy - r + i * bandH
-            local yc = y0 + bandH / 2 - cy            -- 带中心的相对 y
-            local halfW = math.sqrt(math.max(0, r * r - yc * yc))
-            local ok = pcall(EngineAPI.render.fillRect,
-                cx - halfW, y0, cx + halfW, y0 + bandH, color)
-            if not ok then return false end
+            local yc = y0 + bandH / 2 - cy
+            if math.abs(yc) <= r then
+                -- 半宽取「该带上沿与下沿」中较窄的一个，圆边缘更收紧不溢出
+                local dyIn = math.max(0, math.abs(yc) - bandH / 2)
+                local halfW = math.sqrt(math.max(0, r * r - dyIn * dyIn))
+                local x0 = math.floor(cx - halfW + 0.5)
+                local x1 = math.floor(cx + halfW + 0.5)
+                if x1 > x0 then
+                    local ok = pcall(EngineAPI.render.fillRect,
+                        x0, y0, x1, y0 + bandH, color)
+                    if not ok then return false end
+                end
+            end
         end
         return true
     end
