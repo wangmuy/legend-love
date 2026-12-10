@@ -440,7 +440,12 @@ function VirtualPad.draw(screenW, screenH)
     --      取整后台阶更规矩；用「带上沿/下沿较窄者」算半宽，圆边缘不溢出。
     local function fillCircle(cx, cy, r, color)
         if r <= 0 then return true end
-        local bandH = 3
+        -- **带高 2px**（2026-12-10 用户截图实测：3px 在 1080p 下仍有台阶）
+        --
+        -- 代价：r=150 要 150 条带。每帧 4 个圆约 400~500 次 fillRect
+        -- （每次打断渲染批次）。只在触摸设备启用，可接受；
+        -- 若将来帧率吃紧，把这里改回 3 并接受轻微台阶。
+        local bandH = 2
         local count = math.max(2, math.floor((2 * r) / bandH))
         bandH = (2 * r) / count
         for i = 0, count - 1 do
@@ -477,13 +482,16 @@ function VirtualPad.draw(screenW, screenH)
             --
             -- 描边用「大圆减中圆」的两层填充实现：先画 r 的亮圈，
             -- 再用内盘色盖住 r*0.90 以内，露出的环就是边框。
+            -- **对比度**（2026-12-10 用户截图：整体发灰、看不出层次）
+            -- 亮边提到 0.92、内盘压到 0.55 —— 环与盘拉开明暗差，
+            -- 边缘在深色地图上也能看清。
             fillCircle(cx, cy, r,
-                { r = b.pressed and 0.85 or 0.55,
-                  g = b.pressed and 0.90 or 0.62,
-                  b = b.pressed and 1.00 or 0.70,
-                  a = b.pressed and 0.95 or 0.75 })   -- ① 亮边（高亮外圈）
-            fillCircle(cx, cy, r * 0.90,
-                { r = 0.10, g = 0.12, b = 0.16, a = 0.34 })   -- ② 半透明内盘
+                { r = b.pressed and 0.55 or 0.30,
+                  g = b.pressed and 0.85 or 0.62,
+                  b = b.pressed and 1.00 or 0.88,
+                  a = b.pressed and 0.98 or 0.92 })   -- ① 亮边（高亮外圈）
+            fillCircle(cx, cy, r * 0.88,
+                { r = 0.06, g = 0.08, b = 0.12, a = 0.55 })   -- ② 半透明内盘
             -- **拇指头位置：直接用记录的精确偏移**（2026-12-10）
             --
             -- 原来走 angle + cos/sin 还原，且只在方向变化时更新 ⇒ 拇指头冻住。
@@ -516,13 +524,14 @@ function VirtualPad.draw(screenW, screenH)
         else
             -- **动作键**（2026-12-10 重做）：同样用「亮边 + 半透明内盘」
             -- 表达按键范围（用户反馈：半透明后不明显，需要高亮外围）。
+            -- 同样加强对比：亮边 0.92、内盘 0.55
             fillCircle(cx, cy, r,
-                { r = b.pressed and 1.00 or 0.72,
+                { r = b.pressed and 1.00 or 0.92,
                   g = b.pressed and 0.95 or 0.78,
-                  b = b.pressed and 0.85 or 0.85,
-                  a = b.pressed and 0.98 or 0.80 })   -- 亮边
-            fillCircle(cx, cy, r * 0.86,
-                { r = 0.10, g = 0.12, b = 0.16, a = 0.38 })   -- 半透明内盘
+                  b = b.pressed and 0.80 or 0.60,
+                  a = b.pressed and 0.98 or 0.90 })   -- 亮边（偏暖，区分摇杆的冷色）
+            fillCircle(cx, cy, r * 0.82,
+                { r = 0.06, g = 0.08, b = 0.12, a = 0.55 })   -- 半透明内盘
         end
         -- **标签常显**（不只按下时）：不然半透明按钮看不出是什么键
         if b.label ~= "" and b.kind ~= "joystick" then
@@ -531,7 +540,10 @@ function VirtualPad.draw(screenW, screenH)
                 local tx = cx - (b.pressed and 7 or 7)
                 local ty = cy - 11
                 pcall(RF.text, tx, ty, b.label,
-                    { r = 1, g = 1, b = 1, a = b.pressed and 0.95 or 0.80 }, 22)
+                    { r = b.pressed and 0.10 or 1.00,
+                      g = b.pressed and 0.10 or 1.00,
+                      b = b.pressed and 0.10 or 1.00,
+                      a = 1.0 }, 22)
             end
         end
     end
