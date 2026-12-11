@@ -1182,6 +1182,71 @@ local function build(bridge, sh)
             --
             -- 这也顺带修掉「走路时人物消失」：旧实现在 capture 期间把绘制录进
             -- 清单、当帧不上屏，主角被"吞"进纹理里 —— 走一格闪一次。
+            -- **单格平移复用**（2026-12-12 round 11）
+            --
+            -- 走路 = 画面整体平移一个格步长（等距投影下恒为 XS*dy, ... 整数）。
+            -- 之前直接跳缓存走立即绘制（3884 次瓦片）—— 这是 146ms 的来源。
+            --
+            -- 正确做法：**旧缓存按偏移贴一遍**（1 次全屏 quad，GPU 几乎免费），
+            -- 然后在 clip 里**只重画新露出的 L 形边缘**（~200 次瓦片）。
+            --
+            -- 为什么这次不会闪黑（上次失败的原因）：没有再调 `capture()` ——
+            -- capture 会清空整块纹理。这里直接用**已存在的** texture 贴出，
+            -- 再补边到**新纹理**上，两步都不清屏。
+            --
+            -- 实现：
+            --   ① `MapCache:drawQuad(offX, offY)` 贴旧内容（Godot 自动裁掉屏外）
+            --   ② 只重画「露出」的条带（clip 限定），画在屏幕上层
+            --   ③ 标记 dirty，让停下那帧重建一次完整、干净的缓存
+            local slideOK = false
+            local sOffX, sOffY = 0, 0
+            if moved and not picChanged and not MapCache.dirty
+                    and MapCache.texture ~= nil and MapCache.lastX ~= nil
+                    and MapCache.w == w and MapCache.h == h then
+                local cfg2 = rawget(_G, "CONFIG") or {}
+                local XS2, YS2 = cfg2.XScale or 18, cfg2.YScale or 9
+                local ddx = playerX - MapCache.lastX
+                local ddy = playerY - MapCache.lastY
+                if math.abs(ddx) + math.abs(ddy) == 1 then
+                    sOffX = XS2 * (-ddx + ddy)
+                    sOffY = YS2 * (-ddx - ddy)
+                    slideOK = true
+                end
+            end
+            if slideOK then
+                -- ① 旧画面平移贴出（只画与屏幕相交的部分，Godot 自己裁）
+                MapCache:drawQuad(sOffX, sOffY)
+                MapCache.lastX, MapCache.lastY, MapCache.lastPic =
+                    playerX, playerY, playerPic
+                MapCache.dirty = true   -- 停下那帧重建干净缓存
+                -- ② 只补露出的条带：把 clip 设到那条带，再跑完整 drawMain
+                --    （drawMain 自己按 clip 算循环范围，正好只画那条带）
+                local strips = {}
+                if sOffX ~= 0 then
+                    if sOffX > 0 then
+                        strips[#strips + 1] = { 0, 0, sOffX, h }
+                    else
+                        strips[#strips + 1] = { w + sOffX, 0, w, h }
+                    end
+                end
+                if sOffY ~= 0 then
+                    if sOffY > 0 then
+                        strips[#strips + 1] = { 0, 0, w, sOffY }
+                    else
+                        strips[#strips + 1] = { 0, h + sOffY, w, h }
+                    end
+                end
+                for _, s in ipairs(strips) do
+                    if s[3] > s[1] and s[4] > s[2] then
+                        EngineAPI.render.setClip(s[1], s[2], s[3], s[4])
+                        MR.drawMain(playerX, playerY, playerPic)
+                    end
+                end
+                EngineAPI.render.setClip(0, 0, 0, 0)
+                M.drawClouds(playerX, playerY)
+                return
+            end
+
             local skipCacheThisFrame = moved and MapCache.texture ~= nil
             if skipCacheThisFrame then
                 -- 标记脏，让停下那帧重建一次干净的缓存。
