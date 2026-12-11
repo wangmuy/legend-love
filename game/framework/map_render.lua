@@ -129,10 +129,24 @@ function MapRender.buildingSort(x, y, mypic)
     local bakx=getMainTile(x,y,3)
     local baky=getMainTile(x,y,4)
 
-    local xmin=limitX(x-range,1,CC.MWidth-1)
-    local xmax=limitX(x+range,1,CC.MWidth-1)
-    local ymin=limitX(y-range,1,CC.MHeight-1)
-    local ymax=limitX(y+range,1,CC.MHeight-1)
+    -- **范围必须覆盖主角格**（2026-12-12 round 43，用户报「人物有时消失」）
+    --
+    -- 原来 `limitX(x-range, 1, MWidth-1)` 把范围夹到 [1, MWidth-1] ——
+    -- 主角走到 **x=0**（或 x=MWidth、y=0、y=MHeight）时不在范围内 ⇒
+    -- 主角格不进 buildList ⇒ 画不出来 ⇒ **人物消失**；
+    -- 再走一步回到 1..MWidth-1 又出现 —— 完全对应「有时消失、继续走又出现」。
+    --
+    -- 修法：范围下界放到 0、上界放到 MWidth-1（两者都与地图数据同尺寸），
+    -- 并**显式把主角格并入范围**（哪怕它因为别的边界逻辑落在外面）。
+    local function coverRange(v, r, maxv)
+        local lo = limitX(v - r, 0, maxv)
+        local hi = limitX(v + r, 0, maxv)
+        if v < lo then lo = v end
+        if v > hi then hi = v end
+        return lo, hi
+    end
+    local xmin, xmax = coverRange(x, range, CC.MWidth - 1)
+    local ymin, ymax = coverRange(y, range, CC.MHeight - 1)
 
     -- 主角/船临时写进建筑层参与深度排序（两条路径共用）
     EngineAPI.map.setTile(x,y,2, Bit.band(mypic * 2, 0xFFFF))
