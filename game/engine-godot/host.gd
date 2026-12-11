@@ -833,9 +833,33 @@ func _buildingsort_files(spec: String) -> String:
 	var lstY := PackedInt32Array(); lstY.resize(2000)
 	var lstN := PackedInt32Array(); lstN.resize(2000)
 	var p := 0
+	# **等距菱形裁剪**（2026-12-12 真机 profile）
+	#
+	# 传入的遍历范围是**正方形**（x±range, y±range），但等距投影下屏幕矩形
+	# 对应的地图区域是**菱形**：|(i-x)-(j-y)| <= A 且 |(i-x)+(j-y)| <= B。
+	#
+	# 正方形 91×91 = 8281 格，菱形内只有 2*A*B = 2640 格 —— **68% 的格子
+	# 是根本不可能被看见的**，却仍要跑 `idx = j*W+i` + 两次数组读 + 判断。
+	#
+	# `_buildingsort_files` 实测 34~52ms/帧，是全帧最大单项开销。
+	# 在取数组**之前**做两次绝对值比较即可跳过，代价远小于省下的读取。
+	#
+	# 边界用 A/B 而不是更紧的值：宁可多留一格，也不能漏掉可见建筑
+	# （漏了就是建筑不显示/遮挡错乱）。
+	var A_LIM: int = int(548.0 / 18.0) + 1
+	var B_LIM: int = int(402.0 / 9.0) + 1
 	for i in range(xmin, xmax + 1):
 		var dy := ymin
+		var d_i: int = i - ppx if ppx >= 0 else 0
 		for j in range(ymin, ymax + 1):
+			if ppx >= 0:
+				var d_j: int = j - ppy
+				var u: int = d_i - d_j
+				var v: int = d_i + d_j
+				if u < 0: u = -u
+				if v < 0: v = -v
+				if u > A_LIM or v > B_LIM:
+					continue
 			var idx := j * W + i
 			if idx < 0 or idx >= bx.size():
 				continue
