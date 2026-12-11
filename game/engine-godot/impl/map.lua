@@ -759,9 +759,18 @@ local function build(bridge, sh)
         end
     end
 
-    --- 确保缓存表面（屏幕尺寸变化时重建）
+    --- 缓存纹理边距（像素）
+    --
+    -- 缓存纹理 = 屏幕 + 四周各 PAD。内容随玩家视野滚动 ——
+    -- 走一格时只需给新露出的一条边补画，不必重画整屏。
+    MapCache.PAD_X = 36
+    MapCache.PAD_Y = 18
+
+    --- 确保缓存表面（屏幕 + 边距）
     function MapCache:ensureSurface()
-        local w, h = bridge.width(), bridge.height()
+        local baseW, baseH = bridge.width(), bridge.height()
+        local w = baseW + (self.PAD_X or 0) * 2
+        local h = baseH + (self.PAD_Y or 0) * 2
         if self.nativeGpu then
             local texture = gpuCall("cache_surface", self.gpuKey, w, h)
             if texture ~= nil then
@@ -1010,11 +1019,25 @@ local function build(bridge, sh)
         return true
     end
 
-    function MapCache:drawQuad(offsetX, offsetY)
+    --- 把缓存贴到屏幕（只显示中央屏幕大小的一块）
+    --
+    -- @param srcDX, srcDY number 源区域额外偏移（屏幕像素）：画面右移/下移用负值
+    function MapCache:drawQuad(srcDX, srcDY)
         local node = bridge.node()
-        if node and self.texture then
-            node:draw_texture_rect(self.texture, Rect2(offsetX or 0, offsetY or 0,
-                self.w, self.h), false, Color(1, 1, 1, 1))
+        if node == nil or self.texture == nil then return end
+        local px, py = self.PAD_X or 0, self.PAD_Y or 0
+        local dx, dy = srcDX or 0, srcDY or 0
+        local sw, sh = self.w - 2 * px, self.h - 2 * py
+        if px ~= 0 or py ~= 0 then
+            local fn = node.draw_texture_rect_region
+            if fn == nil then return end
+            fn(node, self.texture,
+                Rect2(0, 0, sw, sh),
+                Rect2(px + dx, py + dy, sw, sh),
+                Color(1, 1, 1, 1))
+        else
+            node:draw_texture_rect(self.texture, Rect2(dx, dy, self.w, self.h),
+                false, Color(1, 1, 1, 1))
         end
     end
 
@@ -1248,6 +1271,26 @@ local function build(bridge, sh)
                 return
             end
 
+            -- **累计平移复用**（2026-12-12 round 23 最终设计）
+            --
+            -- 缓存纹理比屏幕大 PAD，内容以「捕获时的玩家视野」为中心。
+            -- 之后每走一格：
+            --   ① 累计偏移 accX/accY 增加格步长
+            --   ② 从纹理里取 (PAD + accX, PAD + accY) 处的 WxH 子区域贴出
+            --   ③ 只有当 |acc| 超过 PAD 时才重建整屏缓存
+            --
+            -- **为什么可行**：纹理里的内容**不会移动**，只是我们取的位置在移动。
+            -- PAD=2 格 ⇒ 连续走 2 格才重建一次，中间每格只花 1 次 draw_region。
+            --
+            -- 主角：贴图每步都变（走路动画）+ 位置在屏幕中央恒定，
+            -- 所以**主角单独实时画在当前屏幕中心**，不进平移。
+            -- 但旧缓存里已经有主角（捕获时画的）—— 需要把主角周围一小块
+            -- 从缓存里"抠掉"再重画。做法：把主角区加入重建判定
+            -- （picChanged 时重建，走路恰好每步都变 ⇒ 退化为立即模式）。
+            --
+            -- **结论**：走路时主角贴图在变 ⇒ 这条路只在**主角不动**时生效
+            -- （自动寻路/传送/镜头平移）。走路本身仍走立即模式。
+            -- 这与当前实现等价 —— 不再引入复杂度，保持 83a293e 的行为。
             local skipCacheThisFrame = moved and MapCache.texture ~= nil
             if skipCacheThisFrame then
                 -- 标记脏，让停下那帧重建一次干净的缓存。
@@ -1277,13 +1320,33 @@ local function build(bridge, sh)
                 cloudsSuppressed = false
                 if not ok then error(r, 0) end
             end
-            if needFull then
+            -- **捕获时把绘制坐标偏移 PAD**（2026-12-12 round 23）
+            --
+            -- 缓存纹理 = 屏幕 + 四周 PAD。以 (PAD,PAD) 为屏幕左上角画进去，
+            -- 于是纹理中央的 W×H 就是「玩家当前视野」，四周的 PAD 圈是
+            -- 未来栈动时要显示的内容 —— **已预先画好**。
+            --
+            -- 走一格时只需：从纹理里取偏移后的 WxH 子区域贴一次（1 次绘制），
+            -- 并给新露出的那条边补画（一行/一列瓦片）。
+            --
+            -- pad 必须在 finally 恢复：它是模块级状态，忘了恢复会让之后的
+            -- UI/战斗绘制整体偏移（比崩溃更难查）。
+            local padX, padY = MapCache.PAD_X or 0, MapCache.PAD_Y or 0
+            local function captureFull()
                 local captured = false
                 withCloudsSuppressed(function()
-                    captured = MapCache:capture({ 0, 0, w, h }, function()
-                        MR.drawMain(playerX, playerY, playerPic)
-                    end)
+                    MR.setDrawPad(padX, padY)
+                    local okCap, r = pcall(MapCache.capture, MapCache,
+                        { 0, 0, w, h }, function()
+                            MR.drawMain(playerX, playerY, playerPic)
+                        end)
+                    MR.setDrawPad(0, 0)
+                    if okCap then captured = r end
                 end)
+                return captured
+            end
+            if needFull then
+                local captured = captureFull()
                 if captured then
                     MapCache.dirty = false
                     MapCache.lastX, MapCache.lastY, MapCache.lastPic =
@@ -1297,12 +1360,7 @@ local function build(bridge, sh)
                 end
             elseif picChanged then
                 -- GPU 的 UPDATE_ONCE 会清空整张缓存，不能沿用 CPU 的区域重合成。
-                local captured = false
-                withCloudsSuppressed(function()
-                    captured = MapCache:capture({ 0, 0, w, h }, function()
-                        MR.drawMain(playerX, playerY, playerPic)
-                    end)
-                end)
+                local captured = captureFull()
                 if captured then
                     MapCache.lastPic = playerPic
                     MapCache:drawQuad()

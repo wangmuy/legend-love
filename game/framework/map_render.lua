@@ -340,9 +340,37 @@ end
     return _SA or nil
 end
 
+-- **绘制坐标偏移**（2026-12-12 round 21-22）
+--
+-- 用途：带边距的缓存纹理。缓存比屏幕大 (PAD_X, PAD_Y)，里面的内容必须整体
+-- 偏移 (PAD_X, PAD_Y) 才能让「屏幕中央那一块」对应到正确的世界位置。
+--
+-- 默认 0 ⇒ 现有行为逐字节不变（所有既有调用方不受影响）。
+--
+-- **为什么放在 drawTile 里统一加**：主地图所有精灵（地面/地表/建筑/空中/
+-- 事件/主角）都经过这一个入口，改一处即可，不会漏。
+local drawPadX, drawPadY = 0, 0
+
+-- **跳过主角绘制**（2026-12-12 round 23）：平移复用时要先重画「无主角的背景」
+-- 覆盖旧缓存里那道残影，再单独把主角画到新位置。
+local skipPlayer = false
+
+--- 设置绘制偏移（仅供带边距缓存捕获期间使用）
+-- @param px, py number 像素偏移，nil/false 恢复 0
+function MapRender.setDrawPad(px, py)
+    drawPadX, drawPadY = px or 0, py or 0
+end
+
+--- 跳过/恢复主角绘制（仅平移复用的背景修补用）
+function MapRender.setSkipPlayer(flag)
+    skipPlayer = flag == true
+end
+
 local function drawTile(picnum, x, y, flags, alpha)
     local SA = spriteAtlas()
     if not SA then return false end
+    if drawPadX ~= 0 then x = x + drawPadX end
+    if drawPadY ~= 0 then y = y + drawPadY end
     return SA.draw(0, picnum, x, y, flags or 0, alpha)
 end
 
@@ -618,7 +646,9 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
                 end
 
                 if (i1 == -xoff) and (j1 == -yoff) then     -- 主角
-                    drawTile(mypic * 2, x1, y1 - d4)
+                    if not skipPlayer then
+                        drawTile(mypic * 2, x1, y1 - d4)
+                    end
                 end
             end
         end
