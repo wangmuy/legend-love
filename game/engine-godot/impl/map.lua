@@ -1319,6 +1319,57 @@ local function build(bridge, sh)
                 if walking then __wk.w = (__wk.w or 0) + 1 end
                 if moved then __wk.m = (__wk.m or 0) + 1 end
             end
+            if walking and moved and MapCache.walkAccX ~= nil then
+                -- **走动时平移缓存纹理**（2026-12-12 round 40）
+                --
+                -- 缓存纹理由 SubViewport 保存，**内容固定不动**（这是它与主节点
+                -- 的本质区别：主节点 `_draw()` 每帧清空命令，SubViewport 不会）。
+                -- 所以走一格只需改变「从纹理里取哪一块」：
+                --   accX/accY 累加格步长；drawQuad 取 (PAD - accX) 处的 WxH。
+                -- 只有当 |acc| 超过 PAD 才重建一次（PAD=2 格 ⇒ 走 2 格重建 1 次）。
+                --
+                -- **主角**：缓存里画的是捕获时的主角。平移后它会漂移，
+                -- 所以额外把屏幕中央一小块重画（含新旧主角位置）——
+                -- 这块只有 ~192x192 像素，代价远小于整屏。
+                local cfg4 = rawget(_G, "CONFIG") or {}
+                local XS4, YS4 = cfg4.XScale or 18, cfg4.YScale or 9
+                local ddx = playerX - MapCache.lastX
+                local ddy = playerY - MapCache.lastY
+                local offX = XS4 * (-ddx + ddy)
+                local offY = YS4 * (-ddx - ddy)
+                local nAccX = (MapCache.walkAccX or 0) + offX
+                local nAccY = (MapCache.walkAccY or 0) + offY
+                local padX2, padY2 = MapCache.PAD_X or 0, MapCache.PAD_Y or 0
+                if math.abs(nAccX) <= padX2 and math.abs(nAccY) <= padY2 then
+                    MapCache.walkAccX, MapCache.walkAccY = nAccX, nAccY
+                    MapCache:drawQuad(-nAccX, -nAccY)
+                    -- 主角区：重画屏幕中央（含主角）
+                    local sw2, sh2 = w - 2 * padX2, h - 2 * padY2
+                    local cx2, cy2 = math.floor(sw2 / 2), math.floor(sh2 / 2)
+                    local node2 = bridge.node()
+                    if node2 and MapCache.texture and node2.draw_texture_rect_region then
+                        local rx1, ry1 = cx2 - 110, cy2 - 130
+                        local rx2, ry2 = cx2 + 110, cy2 + 70
+                        if rx1 < 0 then rx1 = 0 end
+                        if ry1 < 0 then ry1 = 0 end
+                        if rx2 > sw2 then rx2 = sw2 end
+                        if ry2 > sh2 then ry2 = sh2 end
+                        if rx2 > rx1 and ry2 > ry1 then
+                            node2:draw_texture_rect_region(MapCache.texture,
+                                Rect2(rx1, ry1, rx2 - rx1, ry2 - ry1),
+                                Rect2(rx1 + padX2 + nAccX, ry1 + padY2 + nAccY,
+                                    rx2 - rx1, ry2 - ry1),
+                                Color(1, 1, 1, 1))
+                        end
+                    end
+                    MapCache.lastX, MapCache.lastY, MapCache.lastPic =
+                        playerX, playerY, playerPic
+                    M.drawClouds(playerX, playerY)
+                    return
+                end
+                -- 超界：重建成新中心
+                MapCache.walkAccX, MapCache.walkAccY = 0, 0
+            end
             if walking then
                 -- 走动中（或刚停下不久）：立即模式画一帧，**不动缓存**
                 MapCache.lastX, MapCache.lastY, MapCache.lastPic =
@@ -1368,6 +1419,7 @@ local function build(bridge, sh)
             if needFull then
                 local captured = captureFull()
                 if captured then
+                    MapCache.walkAccX, MapCache.walkAccY = 0, 0
                     MapCache.dirty = false
                     MapCache.lastX, MapCache.lastY, MapCache.lastPic =
                         playerX, playerY, playerPic
