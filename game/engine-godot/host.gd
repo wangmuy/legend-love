@@ -292,6 +292,7 @@ func _run_game() -> void:
 			g["cache_blend"] = _cache_blend
 			g["cache_surface"] = _cache_surface
 			g["cache_render"] = _cache_render
+			g["fill_circle"] = _draw_fill_circle
 			g["buildingsort_files"] = _buildingsort_files
 			g["decode_rle_frame"] = _decode_rle_frame
 			g["prewarm_picnums"] = _prewarm_picnums
@@ -593,6 +594,25 @@ func debug_dump_battle(tag: String = "manual") -> void:
 		img.save_png("%s_%s.png" % [base, key])
 		var info := debug_cache_canvas_info(key)
 		print("[dbg] %s 非黑 %.1f%% canvas=%s" % [key, _img_ink(img), str(info)])
+
+
+## 画实心圆（虚拟手柄用）—— Godot 原生 draw_circle
+##
+## **为什么不走 fillRect 拼带**（2026-12-11 用户实测：大地图用摇杆移动很卡）：
+## `render.fillRect` 每次都调 `flushBatchIfNeeded()` 打断渲染批次。
+## 摇杆盘 + 动作键用 2px 水平带拼圆，一帧 **711 次 fillRect**
+## ⇒ 主地图本来的 3000+ 次批处理被切成 711 段，批次收益全部损失。
+##
+## `draw_circle` 是 CanvasItem 的原生圆，一次调用画完，且**不打断 sprite 批次**
+## （它在单独的绘制通道上）。代价：圆无法做"亮边 + 内盘"两层 —— 需要描边时
+## 调两次（外圆亮色 + 内圆深色），仍然是 2 次调用而非 150 次。
+func _draw_fill_circle(cx: float, cy: float, r: float, color: Color) -> bool:
+	if r <= 0:
+		return false
+	# 与 `draw_rect` 同一约束：**必须在 `_draw()` 调用栈里**。
+	# Lua 侧的 `render.fillCircle` 已经用 shared.drawLoop 守过。
+	draw_circle(Vector2(cx, cy), r, color)
+	return true
 
 
 func _img_ink(img: Image) -> float:

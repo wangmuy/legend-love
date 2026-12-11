@@ -444,42 +444,35 @@ function VirtualPad.draw(screenW, screenH)
     --
     -- 12 条是实测的性价比点：直径 220px 的摇杆盘，12 条时边缘锯齿在
     -- 手机上肉眼不可见，而每帧只多 12 次 fillRect（相对战斗 3000+ 次可忽略）。
-    -- **画一个平滑的圆**（2026-12-10 修「边缘不像光滑圆形」）
+    -- **画一个圆：优先用引擎原生的 render.fillCircle**（2026-12-11）
     --
-    -- `EngineAPI.render` 只有 fillRect。用「水平带」拼圆时，带的**高度**就是
-    -- 锯齿的粒度：原来 `r/9`（r=150 时 16 条，每条 19px 高）⇒ 边缘是明显的
-    -- 台阶，尤其在大圆上肉眼可见。
+    -- 原来用「2px 水平带」拼圆 —— 摇杆盘 + 动作键一帧 **711 次 fillRect**，
+    -- 而 `render.fillRect` 每次都 `flushBatchIfNeeded()` **打断渲染批次**
+    -- ⇒ 主地图本来的 3000+ 次批处理被切碎 ⇒ 用户实测「用摇杆移动很卡」。
     --
-    -- 改进两点：
-    --   ① **带高 3px（不再随半径放大）**：原 `r/9` 在 r=150 时是 19px/带，
-    --      台阶肉眼可见；3px 足够平滑，且次数可控。
-    --      **不能更细**：`render.fillRect` 每次都 `flushBatchIfNeeded()`
-    --      （打断渲染批次），2px 带高在 r=150 时要 150 次/圆 × 4 个圆 = 600 次/帧，
-    --      会明显拖慢帧率；3px 是「平滑 vs 批次打断」的折中点（约 400 次/帧）。
-    --   ② **左右边界取整数像素 + 内缩半带**：相邻带的半宽差通常 <1px，
-    --      取整后台阶更规矩；用「带上沿/下沿较窄者」算半宽，圆边缘不溢出。
+    -- 现在走 Godot 的 `draw_circle`：一次调用画完，且不打断 sprite 批次。
+    -- 引擎不提供时（LÖVE / 测试桩）退回水平带，功能不丢、只是慢。
+    local nativeCircle = EngineAPI.render.fillCircle
     local function fillCircle(cx, cy, r, color)
         if r <= 0 then return true end
-        -- **带高 2px**（2026-12-10 用户截图实测：3px 在 1080p 下仍有台阶）
-        --
-        -- 代价：r=150 要 150 条带。每帧 4 个圆约 400~500 次 fillRect
-        -- （每次打断渲染批次）。只在触摸设备启用，可接受；
-        -- 若将来帧率吃紧，把这里改回 3 并接受轻微台阶。
-        local bandH = 2
+        if type(nativeCircle) == "function" then
+            local ok, drawn = pcall(nativeCircle, cx, cy, r, color)
+            if ok and drawn then return true end
+        end
+        -- 降级：水平带拼圆（带高 3px，兼顾平滑与调用次数）
+        local bandH = 3
         local count = math.max(2, math.floor((2 * r) / bandH))
         bandH = (2 * r) / count
         for i = 0, count - 1 do
             local y0 = cy - r + i * bandH
             local yc = y0 + bandH / 2 - cy
             if math.abs(yc) <= r then
-                -- 半宽取「该带上沿与下沿」中较窄的一个，圆边缘更收紧不溢出
                 local dyIn = math.max(0, math.abs(yc) - bandH / 2)
                 local halfW = math.sqrt(math.max(0, r * r - dyIn * dyIn))
                 local x0 = math.floor(cx - halfW + 0.5)
                 local x1 = math.floor(cx + halfW + 0.5)
                 if x1 > x0 then
-                    local ok = pcall(EngineAPI.render.fillRect,
-                        x0, y0, x1, y0 + bandH, color)
+                    local ok = pcall(EngineAPI.render.fillRect, x0, y0, x1, y0 + bandH, color)
                     if not ok then return false end
                 end
             end
@@ -509,9 +502,9 @@ function VirtualPad.draw(screenW, screenH)
                 { r = b.pressed and 0.55 or 0.30,
                   g = b.pressed and 0.85 or 0.62,
                   b = b.pressed and 1.00 or 0.88,
-                  a = b.pressed and 0.98 or 0.92 })   -- ① 亮边（高亮外圈）
+                  a = b.pressed and 0.75 or 0.50 })   -- ① 亮边
             fillCircle(cx, cy, r * 0.88,
-                { r = 0.06, g = 0.08, b = 0.12, a = 0.55 })   -- ② 半透明内盘
+                { r = 0.06, g = 0.08, b = 0.12, a = 0.26 })   -- ② 半透明内盘
             -- **拇指头位置：直接用记录的精确偏移**（2026-12-10）
             --
             -- 原来走 angle + cos/sin 还原，且只在方向变化时更新 ⇒ 拇指头冻住。
@@ -534,7 +527,7 @@ function VirtualPad.draw(screenW, screenH)
             local hr = b.grabbed and (r * 0.30) or (r * 0.22)
             fillCircle(hx, hy, hr,
                 { r = 1, g = 1, b = 1,
-                  a = b.grabbed and 0.95 or 0.55 })    -- ③ 拇指头 / 待命点
+                  a = b.grabbed and 0.85 or 0.45 })    -- ③ 拇指头 / 待命点
             -- 中心十字：即使拇指移开也能看到圆心在哪（对准更容易）
             local arm = r * 0.10
             local t = math.max(2, r * 0.025)
@@ -544,14 +537,14 @@ function VirtualPad.draw(screenW, screenH)
         else
             -- **动作键**（2026-12-10 重做）：同样用「亮边 + 半透明内盘」
             -- 表达按键范围（用户反馈：半透明后不明显，需要高亮外围）。
-            -- 同样加强对比：亮边 0.92、内盘 0.55
+            -- 半透明：亮边 0.52、内盘 0.24
             fillCircle(cx, cy, r,
                 { r = b.pressed and 1.00 or 0.92,
                   g = b.pressed and 0.95 or 0.78,
                   b = b.pressed and 0.80 or 0.60,
-                  a = b.pressed and 0.98 or 0.90 })   -- 亮边（偏暖，区分摇杆的冷色）
+                  a = b.pressed and 0.78 or 0.52 })   -- 亮边（偏暖）
             fillCircle(cx, cy, r * 0.82,
-                { r = 0.06, g = 0.08, b = 0.12, a = 0.55 })   -- 半透明内盘
+                { r = 0.06, g = 0.08, b = 0.12, a = 0.24 })   -- 半透明内盘
         end
         -- **标签常显**（不只按下时）：不然半透明按钮看不出是什么键
         if b.label ~= "" and b.kind ~= "joystick" then

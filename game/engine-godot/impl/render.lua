@@ -485,6 +485,30 @@ local function build(Bridge, shared)
         node:draw_rect(rect, Bridge.color(color), true)
     end
 
+    --- **实心圆**
+    --
+    -- 用途：虚拟手柄的圆盘与动作键。**不要用 fillRect 拼带画圆** ——
+    -- 每次 fillRect 都 `flushBatchIfNeeded()` 打断渲染批次，
+    -- 一帧 711 次会把主地图的 3000+ 次批处理切碎（2026-12-11 实测：地图移动卡）。
+    --
+    -- Godot 走原生 `draw_circle`（一次调用，不打断 sprite 批次）；
+    -- 引擎不提供时（LÖVE / 测试桩）静默返回 false，调用方自行降级。
+    --
+    -- @param cx, cy number 圆心
+    -- @param r number 半径
+    -- @param color number|table 同 fillRect
+    -- @return boolean 是否画了
+    function M.fillCircle(cx, cy, r, color)
+        if warnOutsideDraw("fillCircle") then return false end
+        local g = rawget(_G, "GODOT")
+        local fn = g and g["fill_circle"]
+        if type(fn) ~= "function" and type(fn) ~= "userdata" then return false end
+        r = numOr(r, 0)
+        if r <= 0 then return false end
+        local ok = pcall(fn, numOr(cx, 0), numOr(cy, 0), r, Bridge.color(color))
+        return ok
+    end
+
     --- 矩形边框
     --
     -- 契约语义（lib_love.DrawRect，lib_love.lua:197-204）：
