@@ -363,7 +363,8 @@ local function build(bridge, sh)
                 stableFrames = c.stableFrames,
             }
         end
-        return { battle = snap(BattleCache), ground = snap(BattleGroundCache),
+        return { map = snap(MapCache),
+                 battle = snap(BattleCache), ground = snap(BattleGroundCache),
                  anim = snap(BattleAnimCache),
                  -- **拦截计数**：这两个数 > 0 就说明用户遇到的正是这两类窗口
                  blockedPending = shared.cacheBlockedPending or 0,
