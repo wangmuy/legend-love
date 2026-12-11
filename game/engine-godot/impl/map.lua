@@ -1291,16 +1291,36 @@ local function build(bridge, sh)
             -- **结论**：走路时主角贴图在变 ⇒ 这条路只在**主角不动**时生效
             -- （自动寻路/传送/镜头平移）。走路本身仍走立即模式。
             -- 这与当前实现等价 —— 不再引入复杂度，保持 83a293e 的行为。
-            local skipCacheThisFrame = moved and MapCache.texture ~= nil
-            if skipCacheThisFrame then
-                -- 标记脏，让停下那帧重建一次干净的缓存。
-                --
-                -- **必须同时更新 lastX/lastY/lastPic**：否则下一帧算 `moved`
-                -- 时仍会拿旧的 lastX 比较 ⇒ 永远 moved=true ⇒ 永远走立即模式
-                -- ⇒ 停下后静态帧也变成 152ms（实测：停后 p50 从 0.23ms
-                -- 退化到 127ms）。更新之后，停下那一帧 moved=false、
-                -- dirty=true ⇒ 走一次 capture ⇒ 之后全部命中。
-                MapCache.dirty = true
+            -- **走动期间不重建缓存；停下 N 帧后才重建**（2026-12-12 round 34）
+            --
+            -- 真机实测（首次采到大地图行走数据）：
+            --   走动帧(56) 平均 125ms   ← 立即模式全量绘制
+            --   非走动帧(144) 平均 165ms, **p50 = 245ms** ← 缓存全量重建
+            --
+            -- ⇒ **走一步 = 1 个 125ms 帧 + 2~3 个 245ms 帧**。
+            -- 玩家按住方向键时 `moved` 只在「真的走了新格」时为真（约每 3.6 帧），
+            -- 其余帧 `moved=false` 但上一格设了 `dirty=true` ⇒ 每格都触发一次
+            -- 245ms 全量重建 —— **重建比走动帧还慢一倍**，这就是「每格一卡」。
+            --
+            -- 修法：走动帧只画立即模式、**不标脏**；累计 idleFrames，
+            -- 连续 N 帧没动（真的停下了）才做一次重建。
+            -- 停下来那一刻重建 245ms 是**一次性**的，之后全部命中 0.2ms。
+            local IDLE_FRAMES_BEFORE_CAPTURE = 30
+            if moved then
+                MapCache.idleFrames = 0
+            else
+                MapCache.idleFrames = (MapCache.idleFrames or 0) + 1
+            end
+            local walking = MapCache.texture ~= nil
+                and MapCache.idleFrames <= IDLE_FRAMES_BEFORE_CAPTURE
+            local __wk = rawget(_G, '__WK')
+            if __wk then
+                __wk.n = (__wk.n or 0) + 1
+                if walking then __wk.w = (__wk.w or 0) + 1 end
+                if moved then __wk.m = (__wk.m or 0) + 1 end
+            end
+            if walking then
+                -- 走动中（或刚停下不久）：立即模式画一帧，**不动缓存**
                 MapCache.lastX, MapCache.lastY, MapCache.lastPic =
                     playerX, playerY, playerPic
                 MR.drawMain(playerX, playerY, playerPic)
