@@ -1169,6 +1169,35 @@ local function build(bridge, sh)
             local moved = (playerX ~= MapCache.lastX) or (playerY ~= MapCache.lastY)
             local picChanged = (playerPic ~= MapCache.lastPic)
             local w, h = bridge.width(), bridge.height()
+            -- **走动时直接走立即模式，跳过 capture**（2026-12-11 真机实测）
+            --
+            -- 实测数据（MI MAX 2，走 56 步）：
+            --   缓存路线：521ms/步（其中 capture 174ms，其余 347ms）
+            --   立即路线：152ms/步
+            -- **立即模式快 3.4 倍** —— 因为走路时画面几乎全变（整屏平移），
+            -- 缓存每格都要完整重建，反而多重了「清屏 + 合成 + 上传纹理」的开销。
+            --
+            -- 所以：镜头移动的帧**不建缓存**，直接把当前画面画出来（立即模式）；
+            -- 停下后（下一帧 moved=false）再建一次缓存，之后的静帧全部命中。
+            --
+            -- 这也顺带修掉「走路时人物消失」：旧实现在 capture 期间把绘制录进
+            -- 清单、当帧不上屏，主角被"吞"进纹理里 —— 走一格闪一次。
+            local skipCacheThisFrame = moved and MapCache.texture ~= nil
+            if skipCacheThisFrame then
+                -- 标记脏，让停下那帧重建一次干净的缓存。
+                --
+                -- **必须同时更新 lastX/lastY/lastPic**：否则下一帧算 `moved`
+                -- 时仍会拿旧的 lastX 比较 ⇒ 永远 moved=true ⇒ 永远走立即模式
+                -- ⇒ 停下后静态帧也变成 152ms（实测：停后 p50 从 0.23ms
+                -- 退化到 127ms）。更新之后，停下那一帧 moved=false、
+                -- dirty=true ⇒ 走一次 capture ⇒ 之后全部命中。
+                MapCache.dirty = true
+                MapCache.lastX, MapCache.lastY, MapCache.lastPic =
+                    playerX, playerY, playerPic
+                MR.drawMain(playerX, playerY, playerPic)
+                M.drawClouds(playerX, playerY)
+                return
+            end
             local needFull = moved or MapCache.dirty or not MapCache.texture
             -- **云不进缓存**（2026-11-28 实测 MMAP 缓存diff diff=3957px）：
             -- 云帧有大量**半透明**像素（软边），capture 的 CPU 合成走
