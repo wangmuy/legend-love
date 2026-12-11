@@ -557,7 +557,25 @@ func _process(delta: float) -> void:
 	if not _started:
 		return
 	_frame += 1
+	var __u0 := Time.get_ticks_usec()
 	_lua_call_with("update", delta)
+	var __u1 := Time.get_ticks_usec()
+	# **性能采样**（2026-12-12 round 25）：每 5 秒打一次帧时间分布，
+	# 让用户在真机上正常游玩即可，不需要任何探针场景。
+	# 只统计不改变行为 —— 关掉 CONFIG.PerfSample 即完全消失。
+	_ps_upd += float(__u1 - __u0) / 1000.0
+	_ps_n += 1
+	var __now := Time.get_ticks_usec()
+	if _ps_t0 == 0:
+		_ps_t0 = __now
+	elif __now - _ps_t0 >= 5000000:
+		var avg := float(__now - _ps_t0) / 1000.0 / float(maxi(1, _ps_n))
+		var __st = lua.do_string("return tostring(JY and JY.Status)..','..tostring(JY and JY.Base and JY.Base['人X'])..','..tostring(JY and JY.Base and JY.Base['人Y'])")
+		print("[PERF] %.1fs内 %d 帧 平均%.1fms update平均%.1fms state=%s" % [
+			float(__now - _ps_t0) / 1000000.0, _ps_n, avg, _ps_upd / float(maxi(1, _ps_n)), str(__st)])
+		_ps_t0 = __now
+		_ps_n = 0
+		_ps_upd = 0.0
 
 	queue_redraw()
 
@@ -699,6 +717,10 @@ var _released := false
 ## （场景树仍在跑）。这里提供「Boot.quit 之后、事件循环空闲时」的 free 时机
 ## 验证是否能干净退出。
 var _pendingFree := false
+# **性能采样状态**（2026-12-12 round 25）：每 5 秒打一次帧时间分布
+var _ps_t0: int = 0
+var _ps_n: int = 0
+var _ps_upd: float = 0.0
 
 ## 请求释放 LuaState：**立即停帧循环、延迟到下一帧实际清理**。
 ##
