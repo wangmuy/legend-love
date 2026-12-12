@@ -931,6 +931,20 @@ func _buildingsort_files(spec: String) -> String:
 						dy = j + 1
 						break
 				if not seenbefore:
+					# **容量保护**（2026-12-12 round 52）
+					#
+					# 三个数组初始 2000 条，原实现直接 `lstX[p] = ...` 后 `p += 1`，
+					# **没有越界检查**。`PackedInt32Array` 越界写会失败（静默或报错），
+					# 结果就是 buildList 被截断 —— 后面的建筑（含主角）不再绘制。
+					#
+					# 虽然实测视口内通常只有 131~528 个建筑格，但 `isPlayer`
+					# 无条件纳入后（round 45 的修复），极端密集地图上仍有溢出风险。
+					# 按倍扩容，`resize` 保留已有内容。
+					if p >= lstX.size():
+						var newCap := lstX.size() * 2
+						lstX.resize(newCap)
+						lstY.resize(newCap)
+						lstN.resize(newCap)
 					lstX[p] = ij3
 					lstY[p] = ij4
 					if isPlayer:
