@@ -216,7 +216,11 @@ function MapRender.buildingSort(x, y, mypic)
             for j=ymin,ymax do
             local ij3 = getMainTile(i,j,3)
             local ij4 = getMainTile(i,j,4)
-            if ij3~=0 and ij4~=0 then
+            -- **主角格无条件纳入**（2026-12-12 round 45）：bx/by 用 0 表示
+            -- 「此格无建筑」，而主角站在第 0 列/第 0 行时写入的 x/y 就是 0 ——
+            -- 原来会被 `ij3~=0 and ij4~=0` 跳过 ⇒ 主角消失。
+            local isPlayerCell = (i == x and j == y)
+            if isPlayerCell or (ij3~=0 and ij4~=0) then
                 seenbefore = false
                 for k=0,p-1 do
                     local idxk = k+1 -- lua starts with 1

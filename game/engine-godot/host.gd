@@ -890,10 +890,19 @@ func _buildingsort_files(spec: String) -> String:
 			# **主角格覆盖**：与 Lua 侧 setTile(x,y,3,x)/setTile(x,y,4,y) 同语义。
 			# 不覆盖的话主角不在 buildList 里 → 大地图上「隐身」（2026-12-09 用户实测）。
 			var isPlayer := (ppx >= 0 and i == ppx and j == ppy)
+			# **主角格必须无条件纳入**（2026-12-12 round 45）
+			#
+			# 原实现把主角格改写成 ij3=ppx / ij4=ppy 之后**仍然走
+			# `if ij3 != 0 and ij4 != 0` 这层判断** —— 而 bx/by 用 0
+			# 表示「此格没有建筑」。主角站在地图第 0 列/第 0 行时
+			# ppx 或 ppy 就是 0 ⇒ 条件不成立 ⇒ **主角被整格跳过 ⇒ 人物消失**；
+			# 走开一步 ppx/ppy 变非零 ⇒ 又出现。
+			#
+			# 修法：主角格跳过这层判断，直接进入插入流程。
 			if isPlayer:
 				ij3 = ppx
 				ij4 = ppy
-			if ij3 != 0 and ij4 != 0:
+			if isPlayer or (ij3 != 0 and ij4 != 0):
 				var seenbefore := false
 				for k in range(0, p):
 					if lstX[k] == ij3 and lstY[k] == ij4:
