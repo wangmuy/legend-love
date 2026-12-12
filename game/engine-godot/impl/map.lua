@@ -1220,7 +1220,15 @@ local function build(bridge, sh)
             -- 修法：走动帧只画立即模式、**不标脏**；累计 idleFrames，
             -- 连续 N 帧没动（真的停下了）才做一次重建。
             -- 停下来那一刻重建 245ms 是**一次性**的，之后全部命中 0.2ms。
-            local IDLE_FRAMES_BEFORE_CAPTURE = 30
+            -- **阈值从 30 降到 8**（2026-12-12 round 80）
+            --
+            -- 连续走路时 `moved` 每约 3.6 帧才为真一次，中间帧 `idleFrames`
+            -- 最多累积到 3~4 ⇒ 阈值取 8 有足够余量，不会在走路途中触发 capture
+            -- （那会每帧 245ms 的重建风暴）。
+            --
+            -- 而停下后：阈值 30 意味着要先画 30 个立即模式帧（每帧约 120ms，
+            -- 合计 3.6 秒）才重建缓存 —— 手感极差。8 帧约 1 秒，明显更好。
+            local IDLE_FRAMES_BEFORE_CAPTURE = 8
             if moved then
                 MapCache.idleFrames = 0
             else
@@ -1232,6 +1240,20 @@ local function build(bridge, sh)
                 -- 走动中（或刚停下不久）：立即模式画一帧，**不动缓存**
                 MapCache.lastX, MapCache.lastY, MapCache.lastPic =
                     playerX, playerY, playerPic
+                -- **走出窗口前必须标脏**（2026-12-12 round 80，用户报
+                -- 「大地图走动停下后总是跳回家门口、主角上半身透明」）
+                --
+                -- 走动期间 `last*` 一直被更新到最新位置，但缓存从不重建。
+                -- 若不在这里标脏，`idleFrames` 超过阈值后：`moved=false`
+                -- （刚被更新）、`dirty=false`、纹理仍在 ⇒ `needFull=false`
+                -- ⇒ 落到 `MapCache:drawQuad()` **贴出最开始那次 capture 的旧画面**
+                -- （也就是「主角家门口」），主角也还是旧位置/旧姿势。
+                --
+                -- 在窗口的最后一帧标脏，下一帧就会真正重建一次，
+                -- 之后静止帧全部命中新缓存。
+                if MapCache.idleFrames >= IDLE_FRAMES_BEFORE_CAPTURE then
+                    MapCache.dirty = true
+                end
                 MR.drawMain(playerX, playerY, playerPic)
                 M.drawClouds(playerX, playerY)
                 return
