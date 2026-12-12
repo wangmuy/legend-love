@@ -1341,7 +1341,22 @@ local function build(bridge, sh)
                 local signature = table.concat({ x, y, offX, offY, playerPic }, ":")
                 if dynamicOnly and MapCache.dynamicSignature ~= signature then
                     MapCache.dynamicSignature = signature
+                    -- **必须同步更新 last\***（2026-12-12 round 70，用户报「暂停后画面移位」）
+                    --
+                    -- 这条分支直接 `MR.drawScene` 上屏、**不写缓存**。若不更新
+                    -- `last*`，下一帧 `changed` 仍为 true，而 `dynamicSignature`
+                    -- 恰好等于当前 signature（不会再次走这里）⇒ **落到下面的
+                    -- `capture()` 分支**。capture 会 `fillRect` 清屏 + 重新合成
+                    -- ⇒ 屏幕上出现一次**整屏跳变**（实测 77120 像素变化，
+                    -- 覆盖全屏 39% 采样点），表现为「人物走停后画面移位一次」。
+                    --
+                    -- 修法：直绘之后把 `last*` 更新到当前参数，与 capture 分支
+                    -- 保持一致 ⇒ 下一帧 `changed=false` ⇒ 走缓存命中，画面不动。
                     MR.drawScene(sceneId, x, y, offX, offY, playerPic)
+                    MapCache.lastScene = sceneId
+                    MapCache.lastX, MapCache.lastY = x, y
+                    MapCache.lastOffX, MapCache.lastOffY = offX, offY
+                    MapCache.lastPic = playerPic
                     return
                 end
                 MapCache.dynamicSignature = nil
