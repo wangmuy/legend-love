@@ -986,6 +986,16 @@ handlers["GAME_SMAP"] = {
     draw = function()
         -- 在 Love2D 中，每一帧都需要重新绘制
         -- 禁用 FastShowScreen 优化以避免黑屏
+        --
+        -- **必须显式设全屏 clip**（2026-12-12 round 57）：
+        -- `DrawSMap` → `drawScene` 用 `getClip()` 推**遍历范围的边界**
+        -- （istart/iend/jstart/jend）。不设的话读到的是**上一次调用残留的
+        -- clip** —— 对话时若别的子系统（菜单、状态页、上一个大场景的脏矩形
+        -- 裁剪）改过 clip，这一帧的遍历范围就会跳一格，
+        -- 视觉上正好是「视图闪到 off-by-1 的位置」。
+        --
+        -- 设为整屏后 getClip() 恒为全屏 ⇒ 边界稳定、结果可复现。
+        EngineAPI.render.setClip(0, 0, CC.ScreenW, CC.ScreenH)
         DrawSMap(0)
         
         -- 场景名提示由 EventBridge:draw() 里的 SceneNameAsync.draw() 负责：
