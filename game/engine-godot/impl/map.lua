@@ -759,18 +759,18 @@ local function build(bridge, sh)
         end
     end
 
-    --- 缓存纹理边距（像素）
+    --- 确保缓存表面（屏幕尺寸）
     --
-    -- 缓存纹理 = 屏幕 + 四周各 PAD。内容随玩家视野滚动 ——
-    -- 走一格时只需给新露出的一条边补画，不必重画整屏。
-    MapCache.PAD_X = 36
-    MapCache.PAD_Y = 18
-
-    --- 确保缓存表面（屏幕 + 边距）
+    -- **曾经这里是「屏幕 + 四周 PAD」**（2026-12-12 round 23 为「走动平移复用」
+    -- 而加）。但那个特性在 350f7cb 被回退（它会在地图边缘露出未绘制的地形）。
+    -- PAD 留下后**只剩副作用**：纹理比屏幕大一圈，`drawQuad` 要取中央子区域、
+    -- capture 要先把内容按 PAD 偏移画进去 —— 两处任何一处漏了补偿，画面就会
+    -- 整体偏 (36,18) = 恰好一个等距格步长，表现为「走停后画面向右下移位一格」。
+    -- 已在 SMAP 和 MMAP 各踩一次。
+    --
+    -- 现在纹理尺寸 == 屏幕尺寸，capture/drawQuad 都不需要任何偏移补偿。
     function MapCache:ensureSurface()
-        local baseW, baseH = bridge.width(), bridge.height()
-        local w = baseW + (self.PAD_X or 0) * 2
-        local h = baseH + (self.PAD_Y or 0) * 2
+        local w, h = bridge.width(), bridge.height()
         if self.nativeGpu then
             local texture = gpuCall("cache_surface", self.gpuKey, w, h)
             if texture ~= nil then
@@ -1019,26 +1019,12 @@ local function build(bridge, sh)
         return true
     end
 
-    --- 把缓存贴到屏幕（只显示中央屏幕大小的一块）
-    --
-    -- @param srcDX, srcDY number 源区域额外偏移（屏幕像素）：画面右移/下移用负值
-    function MapCache:drawQuad(srcDX, srcDY)
+    --- 把缓存整张贴到屏幕（纹理尺寸 == 屏幕尺寸，无需任何偏移补偿）
+    function MapCache:drawQuad()
         local node = bridge.node()
         if node == nil or self.texture == nil then return end
-        local px, py = self.PAD_X or 0, self.PAD_Y or 0
-        local dx, dy = srcDX or 0, srcDY or 0
-        local sw, sh = self.w - 2 * px, self.h - 2 * py
-        if px ~= 0 or py ~= 0 then
-            local fn = node.draw_texture_rect_region
-            if fn == nil then return end
-            fn(node, self.texture,
-                Rect2(0, 0, sw, sh),
-                Rect2(px + dx, py + dy, sw, sh),
-                Color(1, 1, 1, 1))
-        else
-            node:draw_texture_rect(self.texture, Rect2(dx, dy, self.w, self.h),
-                false, Color(1, 1, 1, 1))
-        end
+        node:draw_texture_rect(self.texture, Rect2(0, 0, self.w, self.h),
+            false, Color(1, 1, 1, 1))
     end
 
     BattleGroundCache = setmetatable({
@@ -1271,27 +1257,14 @@ local function build(bridge, sh)
                 cloudsSuppressed = false
                 if not ok then error(r, 0) end
             end
-            -- **捕获时把绘制坐标偏移 PAD**（2026-12-12 round 23）
-            --
-            -- 缓存纹理 = 屏幕 + 四周 PAD。以 (PAD,PAD) 为屏幕左上角画进去，
-            -- 于是纹理中央的 W×H 就是「玩家当前视野」，四周的 PAD 圈是
-            -- 未来栈动时要显示的内容 —— **已预先画好**。
-            --
-            -- 走一格时只需：从纹理里取偏移后的 WxH 子区域贴一次（1 次绘制），
-            -- 并给新露出的那条边补画（一行/一列瓦片）。
-            --
-            -- pad 必须在 finally 恢复：它是模块级状态，忘了恢复会让之后的
-            -- UI/战斗绘制整体偏移（比崩溃更难查）。
-            local padX, padY = MapCache.PAD_X or 0, MapCache.PAD_Y or 0
+            -- 缓存纹理尺寸 == 屏幕尺寸 ⇒ capture 的 clip 与绘制坐标都无需偏移。
             local function captureFull()
                 local captured = false
                 withCloudsSuppressed(function()
-                    MR.setDrawPad(padX, padY)
                     local okCap, r = pcall(MapCache.capture, MapCache,
                         { 0, 0, w, h }, function()
                             MR.drawMain(playerX, playerY, playerPic)
                         end)
-                    MR.setDrawPad(0, 0)
                     if okCap then captured = r end
                 end)
                 return captured
@@ -1375,37 +1348,14 @@ local function build(bridge, sh)
                     -- 修法：直绘之后把 `last*` 更新到当前参数，与 capture 分支
                     -- 保持一致 ⇒ 下一帧 `changed=false` ⇒ 走缓存命中，画面不动。
                     -- 直绘上屏（pad 必须为 0：屏幕坐标就是最终坐标）
-                    MR.setDrawPad(0, 0)
                     MR.drawScene(sceneId, x, y, offX, offY, playerPic)
                     return
                 end
                 MapCache.dynamicSignature = nil
-                -- **场景 capture 必须带 pad**（2026-12-12 round 76，用户报
-                -- 「小场景走停后画面向左上/右下移位一格」）
-                --
-                -- `MapCache` 的纹理是 (W+2*PAD)×(H+2*PAD)（为主地图平移复用而加），
-                -- `drawQuad` 从 (PAD,PAD) 处取 W×H 贴到屏幕。主地图 capture 时用
-                -- `setDrawPad(PAD)` 把内容画到纹理中央；**场景的 capture 漏了这一步**，
-                -- 内容被画在纹理左上角 ⇒ 贴出来比直绘偏 (36,18) = 一个等距格步长。
-                --
-                -- 直绘（dynamicOnly）与贴缓存（capture）交替时，两者相差正好一格，
-                -- 表现为「走动停下后画面移位一次」。pad 在 finally 恢复（模块级状态）。
-                local spx, spy = MapCache.PAD_X or 0, MapCache.PAD_Y or 0
-                -- pcall 保证 pad 一定被恢复（capture 内部抛错也不能把模块级偏移漏出去）
-                local okCap = false
-                local okRun, runErr = pcall(function()
-                    MR.setDrawPad(spx, spy)
-                    -- clip 要覆盖**整张带 PAD 的纹理**（不是屏幕大小）：
-                    -- 内容被 pad 推到 (PAD,PAD) 起，若 clip 只到屏幕右下角，
-                    -- 纹理最右/最下的 PAD 条带就画不到 ⇒ 贴出来右下缺一块
-                    -- （实测 x[610..1020] y[656..766] 共 11500px 的差异）。
-                    local tw, th = MapCache.w or w, MapCache.h or h
-                    okCap = MapCache:capture({ 0, 0, tw, th }, function()
-                        MR.drawScene(sceneId, x, y, offX, offY, playerPic)
-                    end)
+                -- 缓存纹理尺寸 == 屏幕尺寸 ⇒ 无需 pad、无需加宽 clip。
+                local okCap = MapCache:capture({ 0, 0, w, h }, function()
+                    MR.drawScene(sceneId, x, y, offX, offY, playerPic)
                 end)
-                MR.setDrawPad(0, 0)
-                if not okRun then error(runErr, 0) end
                 if okCap then
                     MapCache.dirty = false
                     MapCache.lastScene = sceneId

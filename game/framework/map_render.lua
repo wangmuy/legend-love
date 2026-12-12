@@ -358,37 +358,19 @@ end
     return _SA or nil
 end
 
--- **绘制坐标偏移**（2026-12-12 round 21-22）
+-- **不要在 drawTile 里加任何全局状态偏移**（2026-12-12 round 82）
 --
--- 用途：带边距的缓存纹理。缓存比屏幕大 (PAD_X, PAD_Y)，里面的内容必须整体
--- 偏移 (PAD_X, PAD_Y) 才能让「屏幕中央那一块」对应到正确的世界位置。
+-- 曾经这里有 `drawPadX/drawPadY` + `MapRender.setDrawPad()`，是为「走动平移
+-- 复用」而加的：缓存纹理比屏幕大一圈，capture 时把内容整体偏移 PAD 画进去。
+-- 但那个特性在 350f7cb 已回退（会在边缘露出未绘制地形），PAD 随后只剩副作用：
+-- capture 与 drawQuad 任何一处漏了补偿，画面就整体偏 (36,18) = 一个等距格步长，
+-- 表现为「走停后画面向右下移位一格」。SMAP / MMAP 各踩过一次。
 --
--- 默认 0 ⇒ 现有行为逐字节不变（所有既有调用方不受影响）。
---
--- **为什么放在 drawTile 里统一加**：主地图所有精灵（地面/地表/建筑/空中/
--- 事件/主角）都经过这一个入口，改一处即可，不会漏。
-local drawPadX, drawPadY = 0, 0
-
--- **跳过主角绘制**（2026-12-12 round 23）：平移复用时要先重画「无主角的背景」
--- 覆盖旧缓存里那道残影，再单独把主角画到新位置。
-local skipPlayer = false
-
---- 设置绘制偏移（仅供带边距缓存捕获期间使用）
--- @param px, py number 像素偏移，nil/false 恢复 0
-function MapRender.setDrawPad(px, py)
-    drawPadX, drawPadY = px or 0, py or 0
-end
-
---- 跳过/恢复主角绘制（仅平移复用的背景修补用）
-function MapRender.setSkipPlayer(flag)
-    skipPlayer = flag == true
-end
-
+-- 现在缓存纹理尺寸 == 屏幕尺寸，绘制坐标就是屏幕坐标，不需要任何偏移。
+-- 同理删除了 `setSkipPlayer()`（同一个已回退特性的残留）。
 local function drawTile(picnum, x, y, flags, alpha)
     local SA = spriteAtlas()
     if not SA then return false end
-    if drawPadX ~= 0 then x = x + drawPadX end
-    if drawPadY ~= 0 then y = y + drawPadY end
     return SA.draw(0, picnum, x, y, flags or 0, alpha)
 end
 
@@ -690,9 +672,7 @@ function MapRender.drawScene(sceneid, x, y, xoff, yoff, mypic)
                 end
 
                 if (i1 == -xoff) and (j1 == -yoff) then     -- 主角
-                    if not skipPlayer then
-                        drawTile(mypic * 2, x1, y1 - d4)
-                    end
+                    drawTile(mypic * 2, x1, y1 - d4)
                 end
             end
         end
