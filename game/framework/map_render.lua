@@ -488,17 +488,41 @@ function MapRender.drawMain(x, y, mypic)
     local MW, MH = CC.MWidth, CC.MHeight
     local SA = spriteAtlas()
     local jmax = 2 * jend - 2 * jstart + CONFIG.MMapAddY
+    -- **屏幕裁剪边界**（2026-12-12 round 50，真机 profile）
+    --
+    -- 遍历范围是按 **i/j 网格**算的矩形（39×93 = 3627 格），但等距投影下
+    -- 屏幕矩形对应的是**菱形** —— 实测只有 2567 格真正可见，
+    -- **29% 的格子是白白查表 + 判断**（每格两次 getMainTile）。
+    --
+    -- 屏幕坐标：x1 = XS*(2i - j%2) + W/2，y1 = YS*(2*floor(j/2) + j%2 + 2*jstart) + H/2
+    --   ⇒ y1 **只依赖 j**（整行同高），x1 **只依赖 i 与本行奇偶**。
+    -- 所以可以：
+    --   ① 整行不可见 ⇒ 直接跳过这一行的内层循环（省掉整行 39 次）
+    --   ② 行内按 x1 跳过首尾不可见的格子（每行最多跳 2×(XS/2) 列）
+    --
+    -- 瓦片是 36×18，判定留一格余量（跨边界的不裁）。
+    -- **余量必须够大**：瓦片以 (x1,y1) 为锚点，真实绘制范围还要再减
+    -- xoff/yoff（主角帧可达 44）⇒ 余量取 2 格 + 64，覆盖所有锚点偏移。
+    -- 实测余量取 2*XS(36) 时中心区出现 4% 缺块 —— 就是这里不够。
+    local MARGIN = 64
+    local clipX1 = rect.x - 2 * XS - MARGIN
+    local clipX2 = rect.x + rect.w + 2 * XS + MARGIN
+    local clipY1 = rect.y - 2 * YS - MARGIN
+    local clipY2 = rect.y + rect.h + 2 * YS + MARGIN
     RenderBatch.wrap("tile", function()
         for j = 0, jmax do
             local jh = math.floor(j / 2)
             local jpar = j % 2
             local base = jh + jstart
+            -- 整行 y1 固定：不可见就整行跳过
+            local rowY = YS * (2 * jh + jpar + 2 * jstart) + halfH
+            if rowY >= clipY1 and rowY < clipY2 then
             for i = istart, iend do
+                local x1 = XS * (2 * i - jpar) + halfW
+                if x1 >= clipX1 and x1 < clipX2 then
                 local i1 = i + base
                 local j1 = -i + base + jpar
-
-                local x1 = XS * (i1 - j1) + halfW
-                local y1 = YS * (i1 + j1) + halfH
+                local y1 = rowY
                 local gx, gy = x + i1, y + j1
                 if gx >= 0 and gx < MW and gy >= 0 and gy < MH then
                     local picnum = getMainTile(gx, gy, 0)
@@ -510,6 +534,8 @@ function MapRender.drawMain(x, y, mypic)
                         SA.draw(0, picnum, x1, y1, 0)
                     end
                 end
+                end
+            end
             end
         end
 
