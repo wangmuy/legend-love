@@ -1228,12 +1228,6 @@ local function build(bridge, sh)
             end
             local walking = MapCache.texture ~= nil
                 and MapCache.idleFrames <= IDLE_FRAMES_BEFORE_CAPTURE
-            local __wk = rawget(_G, '__WK')
-            if __wk then
-                __wk.n = (__wk.n or 0) + 1
-                if walking then __wk.w = (__wk.w or 0) + 1 end
-                if moved then __wk.m = (__wk.m or 0) + 1 end
-            end
             if walking then
                 -- 走动中（或刚停下不久）：立即模式画一帧，**不动缓存**
                 MapCache.lastX, MapCache.lastY, MapCache.lastPic =
