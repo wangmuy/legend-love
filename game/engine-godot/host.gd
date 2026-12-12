@@ -903,6 +903,38 @@ func _buildingsort_files(spec: String) -> String:
 				ij3 = ppx
 				ij4 = ppy
 			if isPlayer or (ij3 != 0 and ij4 != 0):
+				# **先把「当前项」放进 p 槽，再做旋转**（2026-12-12 round 63 修复）
+				#
+				# 原版 C（mainmap.c:BuildingSort）：
+				#     tmpBuild = Build[p-1];                      // 当前项
+				#     memmove(&Build[k+1], &Build[k], ...);
+				#     Build[k] = tmpBuild;
+				# 即「把当前项旋转到 k 位置，k..p-2 整体右移」，**p 不变**。
+				#
+				# 这里原实现（本文件早期版本）把旋转写在「写入 p 槽之前」，
+				# 取到的 `lstX[p]` 是**还没用过的空槽（恒为 0）** ——
+				# 旋转后往 `k` 位置写进了 `(0,0,0)` 的脏项，同时当前项被丢弃。
+				# 真机后果（第 62 轮 dump）：
+				#     buildList 里出现 [8:0,0,n=0] [11:0,0,n=0]，
+				#     而主角 (413,250,n=5030) **完全不在列表里** ⇒ 人物消失。
+				#
+				# 修法：**先写 p 槽，再旋转**。这样 `lstX[p]` 就是当前项，
+				# 与 C 的 `Build[p-1]` 语义一致；`p` 无论如何都 +1。
+				if p >= lstX.size():
+					var newCap := lstX.size() * 2
+					lstX.resize(newCap)
+					lstY.resize(newCap)
+					lstN.resize(newCap)
+				lstX[p] = ij3
+				lstY[p] = ij4
+				if isPlayer:
+					lstN[p] = ppic * 2
+				else:
+					var bi := ij4 * W + ij3
+					if bi >= 0 and bi < bld.size():
+						lstN[p] = bld[bi]
+					else:
+						lstN[p] = 0
 				var seenbefore := false
 				for k in range(0, p):
 					if lstX[k] == ij3 and lstY[k] == ij4:
@@ -918,6 +950,7 @@ func _buildingsort_files(spec: String) -> String:
 							if im3 != 0 and im4 != 0:
 								if im3 != ij3 or im4 != ij4:
 									if im3 != lstX[k] or im4 != lstY[k]:
+										# 当前项在 p 槽，旋转 [k, p]
 										var tX := lstX[p]
 										var tY := lstY[p]
 										var tN := lstN[p]
@@ -930,32 +963,7 @@ func _buildingsort_files(spec: String) -> String:
 										lstN[k] = tN
 						dy = j + 1
 						break
-				if not seenbefore:
-					# **容量保护**（2026-12-12 round 52）
-					#
-					# 三个数组初始 2000 条，原实现直接 `lstX[p] = ...` 后 `p += 1`，
-					# **没有越界检查**。`PackedInt32Array` 越界写会失败（静默或报错），
-					# 结果就是 buildList 被截断 —— 后面的建筑（含主角）不再绘制。
-					#
-					# 虽然实测视口内通常只有 131~528 个建筑格，但 `isPlayer`
-					# 无条件纳入后（round 45 的修复），极端密集地图上仍有溢出风险。
-					# 按倍扩容，`resize` 保留已有内容。
-					if p >= lstX.size():
-						var newCap := lstX.size() * 2
-						lstX.resize(newCap)
-						lstY.resize(newCap)
-						lstN.resize(newCap)
-					lstX[p] = ij3
-					lstY[p] = ij4
-					if isPlayer:
-						lstN[p] = ppic * 2
-					else:
-						var bi := ij4 * W + ij3
-						if bi >= 0 and bi < bld.size():
-							lstN[p] = bld[bi]
-						else:
-							lstN[p] = 0
-					p += 1
+				p += 1
 	var out := PackedStringArray()
 	for k in range(0, p):
 		out.append("%d,%d,%d" % [lstX[k], lstY[k], lstN[k]])
