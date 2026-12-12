@@ -1352,17 +1352,39 @@ local function build(bridge, sh)
                     --
                     -- 修法：直绘之后把 `last*` 更新到当前参数，与 capture 分支
                     -- 保持一致 ⇒ 下一帧 `changed=false` ⇒ 走缓存命中，画面不动。
+                    -- 直绘上屏（pad 必须为 0：屏幕坐标就是最终坐标）
+                    MR.setDrawPad(0, 0)
                     MR.drawScene(sceneId, x, y, offX, offY, playerPic)
-                    MapCache.lastScene = sceneId
-                    MapCache.lastX, MapCache.lastY = x, y
-                    MapCache.lastOffX, MapCache.lastOffY = offX, offY
-                    MapCache.lastPic = playerPic
                     return
                 end
                 MapCache.dynamicSignature = nil
-                if MapCache:capture({ 0, 0, w, h }, function()
-                    MR.drawScene(sceneId, x, y, offX, offY, playerPic)
-                end) then
+                -- **场景 capture 必须带 pad**（2026-12-12 round 76，用户报
+                -- 「小场景走停后画面向左上/右下移位一格」）
+                --
+                -- `MapCache` 的纹理是 (W+2*PAD)×(H+2*PAD)（为主地图平移复用而加），
+                -- `drawQuad` 从 (PAD,PAD) 处取 W×H 贴到屏幕。主地图 capture 时用
+                -- `setDrawPad(PAD)` 把内容画到纹理中央；**场景的 capture 漏了这一步**，
+                -- 内容被画在纹理左上角 ⇒ 贴出来比直绘偏 (36,18) = 一个等距格步长。
+                --
+                -- 直绘（dynamicOnly）与贴缓存（capture）交替时，两者相差正好一格，
+                -- 表现为「走动停下后画面移位一次」。pad 在 finally 恢复（模块级状态）。
+                local spx, spy = MapCache.PAD_X or 0, MapCache.PAD_Y or 0
+                -- pcall 保证 pad 一定被恢复（capture 内部抛错也不能把模块级偏移漏出去）
+                local okCap = false
+                local okRun, runErr = pcall(function()
+                    MR.setDrawPad(spx, spy)
+                    -- clip 要覆盖**整张带 PAD 的纹理**（不是屏幕大小）：
+                    -- 内容被 pad 推到 (PAD,PAD) 起，若 clip 只到屏幕右下角，
+                    -- 纹理最右/最下的 PAD 条带就画不到 ⇒ 贴出来右下缺一块
+                    -- （实测 x[610..1020] y[656..766] 共 11500px 的差异）。
+                    local tw, th = MapCache.w or w, MapCache.h or h
+                    okCap = MapCache:capture({ 0, 0, tw, th }, function()
+                        MR.drawScene(sceneId, x, y, offX, offY, playerPic)
+                    end)
+                end)
+                MR.setDrawPad(0, 0)
+                if not okRun then error(runErr, 0) end
+                if okCap then
                     MapCache.dirty = false
                     MapCache.lastScene = sceneId
                     MapCache.lastX, MapCache.lastY = x, y
