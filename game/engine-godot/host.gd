@@ -868,20 +868,35 @@ func _buildingsort_files(spec: String) -> String:
 	#
 	# 边界用 A/B 而不是更紧的值：宁可多留一格，也不能漏掉可见建筑
 	# （漏了就是建筑不显示/遮挡错乱）。
+	#
+	# **裁剪必须保持「每一格都走完整的 dy 推进语义」**（2026-12-13 修）：
+	#
+	# `dy` 是原版 BuildingSort 的列内游标，旋转回看窗口 `for m = j-1, dy, -1`
+	# 依赖它。把裁剪写成 `continue`（甚至 `dy = j + 1; continue`）都会改变
+	# 后续旋转窗口的宽度 —— 实测同一栋建筑 2826/2828 在 buildList 里被追加
+	# 了 2~4 份。
+	#
+	# 目前的取舍：**裁剪只用于「整列不可能可见」的快速跳过**（列级，而非格级），
+	# 列内仍逐格执行完整语义。这样既有大部分性能收益，又不改变排序结果。
 	var A_LIM: int = int(548.0 / 18.0) + 1
 	var B_LIM: int = int(402.0 / 9.0) + 1
 	for i in range(xmin, xmax + 1):
 		var dy := ymin
 		var d_i: int = i - ppx if ppx >= 0 else 0
+		# 列级快速跳过：本列的格子全部满足 |u| > A_LIM 时才可整列跳过。
+		# u = d_i - d_j，d_j ∈ [ymin-ppy, ymax-ppy]，取最接近 0 的那个端点。
+		# |d_i - d_j| 的最小值 = 0 若区间跨过 d_i，否则为到最近端点的距离。
+		if ppx >= 0 and A_LIM >= 0:
+			var dj_lo: int = ymin - ppy
+			var dj_hi: int = ymax - ppy
+			var u_min := 0
+			if d_i < dj_lo:
+				u_min = dj_lo - d_i
+			elif d_i > dj_hi:
+				u_min = d_i - dj_hi
+			if u_min > A_LIM:
+				continue
 		for j in range(ymin, ymax + 1):
-			if ppx >= 0:
-				var d_j: int = j - ppy
-				var u: int = d_i - d_j
-				var v: int = d_i + d_j
-				if u < 0: u = -u
-				if v < 0: v = -v
-				if u > A_LIM or v > B_LIM:
-					continue
 			var idx := j * W + i
 			if idx < 0 or idx >= bx.size():
 				continue
@@ -918,23 +933,33 @@ func _buildingsort_files(spec: String) -> String:
 				#     buildList 里出现 [8:0,0,n=0] [11:0,0,n=0]，
 				#     而主角 (413,250,n=5030) **完全不在列表里** ⇒ 人物消失。
 				#
-				# 修法：**先写 p 槽，再旋转**。这样 `lstX[p]` 就是当前项，
-				# 与 C 的 `Build[p-1]` 语义一致；`p` 无论如何都 +1。
+				# 早期「修法：先写 p 槽再旋转」**本身就是错的** —— 见下方
+				# 新注释：那种写法会让 k 循环把刚写进去的项当成已存在。
 				if p >= lstX.size():
 					var newCap := lstX.size() * 2
 					lstX.resize(newCap)
 					lstY.resize(newCap)
 					lstN.resize(newCap)
-				lstX[p] = ij3
-				lstY[p] = ij4
-				if isPlayer:
-					lstN[p] = ppic * 2
-				else:
-					var bi := ij4 * W + ij3
-					if bi >= 0 and bi < bld.size():
-						lstN[p] = bld[bi]
-					else:
-						lstN[p] = 0
+				# **与 Lua 慢路径逐字同构的 seenbefore / 旋转语义**
+				#
+				# Lua（framework/map_render.lua:224-266）是：
+				#   seenbefore = false
+				#   for k = 0, p-1 do
+				#       if buildList[k].x == ij3 and buildList[k].y == ij4 then
+				#           seenbefore = true
+				#           if k == p-1 then break end
+				#           ...（回看 j-1..dy，满足条件就右旋 k..p）
+				#           dy = j+1; break
+				#       end
+				#   end
+				#   if not seenbefore then buildList[p] = {...}; p = p+1 end
+				#
+				# **关键**：`buildList[p]` 只在「没找到过」时才写入。原实现
+				# 无条件先写 `lstX[p] = ij3` 再判定，于是 k 走到 p 附近时会
+				# 把「自己刚写进去的那份」当成已存在（误判 seenbefore），
+				# 旋转时又读回它 —— 同一栋建筑被追加进 2~4 份副本（实测
+				# 2828 出现 4 次），多余的副本排在主角之后 → 屋顶盖住主角
+				# 上半身；走一格换相对位置后遮挡恢复正确。
 				var seenbefore := false
 				for k in range(0, p):
 					if lstX[k] == ij3 and lstY[k] == ij4:
@@ -950,7 +975,7 @@ func _buildingsort_files(spec: String) -> String:
 							if im3 != 0 and im4 != 0:
 								if im3 != ij3 or im4 != ij4:
 									if im3 != lstX[k] or im4 != lstY[k]:
-										# 当前项在 p 槽，旋转 [k, p]
+										# 右旋 [k, p)：长度不变
 										var tX := lstX[p]
 										var tY := lstY[p]
 										var tN := lstN[p]
@@ -961,9 +986,21 @@ func _buildingsort_files(spec: String) -> String:
 										lstX[k] = tX
 										lstY[k] = tY
 										lstN[k] = tN
+						# 只在旋转分支里推进 dy，与 Lua 逐字一致
 						dy = j + 1
 						break
-				p += 1
+				if not seenbefore:
+					lstX[p] = ij3
+					lstY[p] = ij4
+					if isPlayer:
+						lstN[p] = ppic * 2
+					else:
+						var bi := ij4 * W + ij3
+						if bi >= 0 and bi < bld.size():
+							lstN[p] = bld[bi]
+						else:
+							lstN[p] = 0
+					p += 1
 	var out := PackedStringArray()
 	for k in range(0, p):
 		out.append("%d,%d,%d" % [lstX[k], lstY[k], lstN[k]])
